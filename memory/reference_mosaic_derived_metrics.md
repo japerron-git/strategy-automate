@@ -189,6 +189,15 @@ Then **commit**. On any failure, discard the changeset — the half-built metric
 filter go with it. The conditional metric composes like any derived metric: a tree `divide` of it
 over its unfiltered source (a filtered share of the total) evaluated correctly in the same run.
 
+**The report's filter: `;+` in the condition (verified live on two models, 2026-11-24 and 2026-11-30).** In
+an export, a conditional metric's expression ends `<[%Filter 1%];+>` or `<[%Filter 1%]>`. Studio-built
+metrics of both kinds were checked with a WHERE on another attribute: the `;+` ones applied it; the others
+returned their whole-model value (7 of 7), though grouping by the same attribute split them. Which REST field
+writes the `+` (the `conditionality` block above, `embedMethod` / `removeElements`) is not verified: after a
+`create-conditional-metric` or `--replace`, export the model and check the condition, or run `probe` (it
+compares the filtered total with the grouped row). `assess_model.py scope --model-export` lists the metrics
+without it (`export_checks.conditional_metrics`).
+
 **Rewriting a conditional metric in place (verified live, 2026-11-16).** A POST with an existing derived
 metric's name fails with `8004e409` ("object name ... is duplicated"), so a corrected definition must rewrite
 the metric. `create-conditional-metric --replace` does it in ONE changeset: `POST

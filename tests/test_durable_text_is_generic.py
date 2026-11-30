@@ -27,6 +27,7 @@ DENIED = {
     "f77d3486c161dd1f9174", "c1147d40c656dbcb7714", "9308a677eca8cd5b3ff0", "9b32e1a3c8f2acbba258",
     "9393e38cfee7959e9f04", "4ae91d48d71fabab31c3", "547af0b480ea0917be7c", "8e321a4f4fcdcbe581ab",
     "820977ad9a2eb501083f", "44d68cf298a2189d937e", "b90da840272d24e359fe", "6e61d8d781da8566903a",
+    "196372cf40a65d26b64f", "97897a111d485af1048b",
 }
 _WORD = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 

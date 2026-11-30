@@ -227,15 +227,18 @@ Aggregates of fact metrics run on the fact. So:
     latest-period flag lives there and filters work). Never from a lookup back into another fact through a
     shared key: that is the many-to-many path. Then the model's relationships (`hierarchy.relationships`): every
     parent, grandparent... of a reached attribute is reached (a status kept on a snapshot table keyed by the
-    loan reaches the disbursements of that loan; a month reaches applications through application date ->
-    date -> month). A child is not reached, even when Mosaic returns groups because the data happens to be one
+    account reaches the shipments of that account; a month reaches orders through order date -> date ->
+    month). A date's time attributes (Studio keeps them under the date's `smartAttributes`, with no table of
+    their own) reach what the date reaches; probe warns when an attribute has no reach entry at all, since it
+    then falls back to the model's anchor (seen 2026-11-24: three time attributes reported 9 false lost-row
+    warnings and 3 false blank-key suggestions that way). A child is not reached, even when Mosaic returns groups because the data happens to be one
     to one (it may not stay so); a many-to-many parent is not reached. Without the export: one 'alone' query per fact and attribute
     (probe's one-row shape, so replies are shared), one fact at a time; `--no-reach` skips them. Checked live
     2026-11-24 on a model with 4 facts and 4 entity tables carrying metrics: export reach agreed with all 33 live
     checks (cross joins, repeated rows, failed queries and real groups alike), and the query fallback found the
     same facts and entity tables in 13 queries (replay asks one key test per table per pass: 3 passes). On a
-    second model (4 facts; a loans table and a borrowers table carrying metrics, each the lookup of a larger
-    fact) the lookup rule alone missed 2 of 6 live reaches; with the relationships all agree but the one child.
+    second model (4 facts; two entity tables carrying metrics, each the lookup of a larger fact) the lookup rule
+    alone missed 2 of 6 live reaches; with the relationships all agree but the one child.
   - **No formulas from the connector:** some models' `get_semantics` lists metrics without formulas, and then
     there is no anchor and no fact table. `scope --model-export` fills each missing formula from the export in the
     connector's shape (a fact metric `sum(TABLE.COLUMN)`; a derived one `Sum({Metric})`, `Count(Order (ID))`):
@@ -260,6 +263,43 @@ Aggregates of fact metrics run on the fact. So:
     by `m` (the pattern the 2026-11-23 run's best answers used). A failed query
     ("intermediate rows") or the same count in every group is the evidence of no join path, not a data
     defect.
+  - **A fact metric can read several tables** (one column on a detail table and on a summary of it): Mosaic
+    answers from a table that has the query's attributes, so `COUNT(<metric>)` gave 972 ungrouped and 3,500
+    grouped by a detail attribute, with the same total (live 2026-11-24). The connector shows one table; the
+    export lists all (`scope` sets `reads_tables`). Such a metric is never a table's row count: a table whose
+    metrics all read several tables gets no `rows`, no anchor comparison in probe and no join-paths test, and
+    its row id is the attribute keyed on it with the most values. Probe lists them in one low-impact finding
+    (`M-several-tables`).
+- **Filters Mosaic ignores, read from the export** (verified live 2026-11-30 on two models: 5 of 5 predicted
+  ignored were ignored, 2 of 2 predicted applied were applied, and a second model predicted none and its 7
+  calendar filter tests passed). An attribute on a lookup table reaches a fact through the table's join column,
+  so grouping by it works; a WHERE on it is applied only through a parent-child relationship down to an
+  attribute the fact has. Without one, `WHERE <it> = x` returns the fact's full total with no error, and, seen
+  once, even `WHERE <it> IN (...) GROUP BY <it>` returned every group. So: count with a metric (the anchor), and
+  give every attribute that may be filtered a relationship path down to the fact's key. `scope --model-export`
+  lists such attributes (`export_checks.filter_path_gaps`, no query) with a proposed relationship: the attribute
+  as parent of its own table's row key that the fact maps (the coarsest when it sits on several tables: a year on
+  a daily and a monthly table goes to the month). Probe turns each into `J-filter-<attribute>` (join-paths' id);
+  a calendar filter test that passes overrides the prediction and is reported. `check --bank` warns on a WHERE
+  on such an attribute (two failed questions of the first model were exactly those).
+- **Conditional metrics that ignore the report's filter** (verified live 2026-11-24 and 2026-11-30 on two
+  models, 7 of 7 metrics): in the export a conditional metric's condition reads `<[%Filter 1%];+>` or
+  `<[%Filter 1%]>`. With `;+` a WHERE on another attribute applied; without it the metric returned its
+  whole-model value under any WHERE (grouping by that attribute still split it), so ratios on it read above
+  100% under a filter. Probe raises `M-conditional-report-filter` from the export and names the cause on the
+  metric's "ignores a filter" warning. Which REST setting writes the `+` is not verified: check the export after
+  any `create-conditional-metric --replace`.
+- **A fact metric that isn't a sum, read outside its aggregation** (live 2026-11-24): a Count of ids inside
+  `SUM(CASE ... THEN <count metric> END)` summed the ids (a rate of 776.7), and a LAG over a subquery's
+  `SUM(<count metric>)` read 267,821 for about 200. `check --bank` warns on a Count, Avg, Min or Max fact
+  metric inside CASE, CAST or a query with a window function (`wrapped_aggregate_lint`). Read it plain in a
+  subquery, or count rows with a Sum metric.
+- **Date-typed metrics** can't be summed or averaged ("Unexpected parameters (date) for function sum"); probe
+  reads them with MIN and MAX only, and flags a Count typed as a date.
+- **A listed column the connector can't query:** an attribute whose name ends in `_` is listed as
+  `<name>___<form>`, which the connector reads as `<name> (_<form>)` and can't find; `"<name>_ (<form>)"` works
+  (live 2026-11-24). Scope lists such columns (`notes.unqueryable_attributes`, with the spelling to try), probe
+  raises `A-unqueryable-columns`, and `check --bank` warns on the alias. Studio renames time attributes.
 - **A DATE attribute compared with a quoted text fails** ("Cannot apply operator: date = varchar(10)"): write
   `DATE 'yyyy-mm-dd'` (`TIMESTAMP '...'` for a timestamp). `probe` and `join-paths` write typed literals.
 - **Window functions** (verified live 2026-11-23):
@@ -553,10 +593,15 @@ Walk this list during step 5 even when questions passed. Details and fixes in th
 - Formula attributes stored as dates (year, month counts) — fix the form `dataType`.
 - Codes with no description lookup; descriptions that don't match the provider's dictionary.
 - Period attributes with no lookup table or no latest-period flag.
+- Attributes on a lookup table with no parent-child relationship down to the fact's key: their filters are
+  ignored (`scope --model-export` lists them; no query needed). Conditional metrics whose condition doesn't
+  apply the report's filter (no `;+` in the export).
 - Attributes keyed on the wrong table; isolated attributes (`build_mosaic.py validate-topology`).
 - Columns in the wrong role (`assess_model.py roles`): codes, flags and small counts read only as
   measures (users can't group or filter by them; summing a code means nothing), entity characteristics
-  summed across a snapshot's rows, continuous values held only as attributes. A column can need both
+  summed across a snapshot's rows (only a Sum fact metric on a fact table, with each metric's own rows per
+  entity: an average, or a metric on a table that describes the entity, already reads it once; corrected
+  2026-11-30 after two averages on an entity table were flagged), continuous values held only as attributes. A column can need both
   roles. Fix roles in phase 3, before metrics are built on them; add a question that groups by each
   confirmed column, so the fix is tested.
 
@@ -621,8 +666,11 @@ each round (assessment and every verification) tests two outcomes:
   is still tested. Verified live: a filter is dropped when the attribute has no parent-child
   relationship to the attribute its table joins the fact through (grouping still works through the
   shared column). Numbers come back with thousands separators ("201,812"), so filter values lose them.
-  With the export, an ignored-filter finding proposes the missing relationship (the attribute → the one
-  attribute of its table that joins the fact, through that table); a lost relationship is proposed back
+  With the export, an ignored-filter finding proposes the missing relationship (the attribute → its table's
+  row key that the fact maps, through that table), and with scope's export checks the filter test runs for
+  the attributes the export predicts ignored plus a sample of the others (`--filter-sample`, default 8 per
+  fact; an attribute on the fact's own table outside the sample isn't asked); `--estimate` prints the query
+  count first; a lost relationship is proposed back
   with its table. Findings from checks carry `checks` instead of tests: the next run lists them under
   `earlier_findings.resolved` (verified) or `still_present` (failed), and `add-findings` updates an
   unanswered one's proposal but never an answered one. A raw fact
