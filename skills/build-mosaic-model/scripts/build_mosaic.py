@@ -139,8 +139,8 @@ def encode_tb_id(ns: str, tbn: str) -> str:
 
 
 def _load_json_arg(value, file_path=None) -> Any:
-    if file_path:
-        with open(file_path, encoding="utf-8") as f:
+    if file_path:   # utf-8-sig: Windows PowerShell 5's Set-Content -Encoding UTF8 writes a BOM (seen 2026-12-01)
+        with open(file_path, encoding="utf-8-sig") as f:
             return json.load(f)
     if value:
         return json.loads(value)
@@ -151,7 +151,7 @@ def _load_yaml(path: str) -> Any:
     """Load YAML without making PyYAML a hard dependency on macOS workstations."""
     try:
         import yaml
-        with open(path, encoding="utf-8") as f:
+        with open(path, encoding="utf-8-sig") as f:
             return yaml.safe_load(f)
     except ModuleNotFoundError:
         ruby = shutil.which("ruby")

@@ -491,3 +491,16 @@ class DescriptionReadbackTests(unittest.TestCase):
                "metrics": [{"name": "orders", "description": "Contains a count."}]}
         self.assertEqual(am.semantics_descriptions(sem, export)["verbatim"], 1)
         self.assertIn("own text", am.semantics_descriptions(sem, export)["note"])
+
+
+class ByteOrderMarkTests(unittest.TestCase):
+    def test_spec_files_with_a_bom_load(self):
+        import tempfile
+        sys.path.insert(0, os.path.join(ROOT, "skills", "build-mosaic-model", "scripts"))
+        import build_mosaic as bm
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "spec.json")
+            with open(path, "w", encoding="utf-8-sig") as fh:
+                fh.write('{"metrics": []}')
+            self.assertEqual(bm._load_json_arg(None, path), {"metrics": []})
+            self.assertEqual(am._load_json(path), {"metrics": []})

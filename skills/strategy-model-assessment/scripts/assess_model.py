@@ -159,7 +159,7 @@ _TYPE_CHANGE_TEXT = re.compile(r"\b(data ?type|column type|varchar|utf8|retype)\
 
 def _load_json(path: str) -> Any:
     try:
-        with open(path, encoding="utf-8") as f:
+        with open(path, encoding="utf-8-sig") as f:   # a BOM from Windows PowerShell 5 is read past
             return json.load(f)
     except OSError as e:
         raise SystemExit(f"{path}: {e}") from e
