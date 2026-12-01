@@ -365,3 +365,52 @@ class IgnoredFilterLintTests(unittest.TestCase):
         self.assertIn("ignores that filter", warned[0])
         self.assertEqual(am.ignored_filter_lint('SELECT "year", SUM("revenue") FROM m GROUP BY 1',
                                                 mapping[am.IGNORED_FILTERS_KEY]), [])
+
+
+class CountTablePlanTests(unittest.TestCase):
+    """Item 91: a count of an attribute several fact tables hold names its table; item 89: the type-change risk."""
+
+    def _plan(self, **args):
+        scope, _ = several._structured("export")
+        cm = {"kind": "create_conditional_metric",
+              "args": {"name": "east stores", "count_attribute": "store id", "attribute": "region",
+                       "elements": ["East"], **args}}
+        return am.build_plan({"model": "m", "findings": [{"id": "F1", "category": "missing_metric", "status": "approved",
+                                                          "impact": "high", "effort": "small", "title": "t",
+                                                          "actions": [cm]}]},
+                             model_id="MID", scope=scope)
+
+    def test_a_count_on_several_fact_tables_needs_a_base_metric(self):
+        self.assertTrue(any("set args.base_metric" in p for p in self._plan()["problems"]))
+        self.assertEqual(self._plan(base_metric="ordered units")["problems"], [])
+        replaced = self._plan(replace=True)
+        self.assertEqual(replaced["problems"], [])
+        self.assertTrue(any("keeps the current one" in w for w in replaced["warnings"]))
+
+    def test_the_type_change_risk_only_with_a_type_change(self):
+        ta = {"kind": "add_time_attributes", "args": {"attribute": "order date", "intervals": ["month"]}}
+        doc = {"model": "m", "findings": [{"id": "F1", "category": "attribute", "status": "approved", "title": "t",
+                                           "impact": "high", "effort": "small", "actions": [ta]}]}
+        step = next(s for ph in am.build_plan(doc, model_id="MID")["phases"] for s in ph["steps"]
+                    if s["kind"] == "add_time_attributes")
+        self.assertEqual(step["risks"], [])
+        doc["findings"].append({"id": "F2", "category": "attribute", "status": "approved", "title": "t",
+                                "impact": "high", "effort": "small", "actions": [
+            {"kind": "change_column_type", "args": {"column": "order date", "type": "date", "date_format": "yyyyMMdd"}}]})
+        step = next(s for ph in am.build_plan(doc, model_id="MID")["phases"] for s in ph["steps"]
+                    if s["kind"] == "add_time_attributes")
+        self.assertIn("phase 2 type change", step["risks"][0])
+
+
+class ConnectorSuffixRenameTests(unittest.TestCase):
+    def test_a_metric_named_like_an_attribute_resolves_from_its_connector_name(self):
+        sys.path.insert(0, os.path.join(ROOT, "skills", "build-mosaic-model", "scripts"))
+        import build_mosaic as bm
+        model = {"attributes": [{"information": {"objectId": "A1", "name": "Credit Score"}}],
+                 "factMetrics": [{"information": {"objectId": "F1", "name": "Credit Score", "description": ""}}]}
+        items = bm.rename_describe_items({"items": [{"object_type": "fact_metric", "current_name": "credit score_1",
+                                                     "new_name": "Avg Credit Score"}]})
+        writes, notes = bm.rename_describe_writes(model, "MID", items)
+        self.assertEqual(writes[0][1], "/api/model/dataModels/MID/factMetrics/F1")
+        self.assertEqual(writes[0][2]["information"]["name"], "Avg Credit Score")
+        self.assertTrue(any("connector's name" in n for n in notes))

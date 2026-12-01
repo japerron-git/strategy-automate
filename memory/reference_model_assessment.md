@@ -287,8 +287,9 @@ Aggregates of fact metrics run on the fact. So:
   `<[%Filter 1%]>`. With `;+` a WHERE on another attribute applied; without it the metric returned its
   whole-model value under any WHERE (grouping by that attribute still split it), so ratios on it read above
   100% under a filter. Probe raises `M-conditional-report-filter` from the export and names the cause on the
-  metric's "ignores a filter" warning. Which REST setting writes the `+` is not verified: check the export after
-  any `create-conditional-metric --replace`.
+  metric's "ignores a filter" warning. `create-conditional-metric` writes the `;+` (4 of 4, 2026-12-01). A
+  conditional count of an attribute several fact tables hold also needs its guide (`MetricID`, `--base-metric`):
+  see reference_mosaic_derived_metrics.md; `plan --scope` and the dry run require one.
 - **A fact metric that isn't a sum, read outside its aggregation** (live 2026-11-24): a Count of ids inside
   `SUM(CASE ... THEN <count metric> END)` summed the ids (a rate of 776.7), and a LAG over a subquery's
   `SUM(<count metric>)` read 267,821 for about 200. `check --bank` warns on a Count, Avg, Min or Max fact

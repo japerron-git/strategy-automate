@@ -124,7 +124,9 @@ class _FakeMSTR:
         self.identity = identity
 
     def _call(self, method, path, **kw):
-        self.calls.append((method, path, kw, self.s.headers.get("X-MSTR-MS-Changeset")))
+        # POST .../export reads the model (no change): recorded as a read so the write lists stay as they were
+        shown = "GET" if method == "POST" and path.endswith("/export") else method
+        self.calls.append((shown, path, kw, self.s.headers.get("X-MSTR-MS-Changeset")))
         return self.routes.get((method, path), _Resp(404, {"message": "unrouted"}))
 
     def get(self, path, **kw):
@@ -403,13 +405,88 @@ class GuidedCountTests(unittest.TestCase):
         self.assertEqual(_writes(fake), [("POST", "/api/model/changesets"), ("POST", f"{MP}/metrics"),
                                          ("POST", "/api/model/changesets/CS1/commit")])
 
-    def test_a_base_metric_needs_an_unfiltered_count(self):
-        for kw in ({"count_attribute": None, "source_metric": "revenue"},
-                   {"attribute": "Region", "elements": ["East"]}):
-            base = dict(source_metric=None, count_attribute="Region", attribute=None, elements=None, function=None,
-                        name="Active Regions", base_metric="revenue")
-            base.update(kw)
-            fake = _FakeMSTR(self._routes())
-            with self.subTest(kw=kw), self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
-                bm.cmd_create_conditional_metric(fake, _args(**base))
-            self.assertEqual(_writes(fake), [])
+    def test_a_base_metric_needs_a_count(self):
+        fake = _FakeMSTR(self._routes())
+        args = _args(source_metric="revenue", count_attribute=None, function=None, name="Revenue East",
+                     base_metric="revenue")
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            bm.cmd_create_conditional_metric(fake, args)
+        self.assertEqual(_writes(fake), [])
+
+    def test_a_filtered_count_takes_the_guide_as_studio_writes_it(self):
+        fake = _FakeMSTR(self._routes())
+        args = _args(source_metric=None, count_attribute="Region", function=None, name="East Regions",
+                     base_metric="revenue")
+        with contextlib.redirect_stdout(io.StringIO()):
+            bm.cmd_create_conditional_metric(fake, args)
+        put = next(kw for method, _, kw, _ in fake.calls if method == "PUT")["json"]
+        self.assertEqual([t["value"] for t in put["expression"]["tokens"]], [
+            "Count", "<", "Distinct", "=", "True", ",", "UseLookupForAttributes", "=", "False", ",", "MetricID", "=",
+            "[Revenue]", ">", "(", "[Region]@[Region Code]", ")", "{", "~", "+", "}", "<", "", ">", ""])
+        self.assertEqual(put["conditionality"]["filter"]["objectId"], FILTER_ID)
+
+
+def _model_export(guided=True):
+    """Region sits on two tables that carry fact metrics (an orders fact and the region table)."""
+    return {"model": [{
+        "attributes": [{"information": {"name": "Region"}, "attributeLookupTable": {"name": "REGIONS"},
+                        "forms": [{"expressions": [{"tables": [{"name": "ORDERS"}, {"name": "REGIONS"}]}]}]}],
+        "factMetrics": [{"information": {"name": "Revenue"}, "fact": {"expressions": [{"tables": [{"name": "ORDERS"}]}]}},
+                        {"information": {"name": "Region Target"},
+                         "fact": {"expressions": [{"tables": [{"name": "REGIONS"}]}]}}],
+        "metrics": [{"information": {"name": "Revenue East"},
+                     "expression": {"text": "Count<Distinct=True,UseLookupForAttributes=False"
+                                            + (",MetricID=[Region Target]" if guided else "")
+                                            + ">(Region@ID){~+}<[%Filter 1%]>"}}]}]}
+
+
+class CountTableTests(unittest.TestCase):
+    """Item 91: a count of an attribute on several fact tables needs a guide."""
+
+    def _routes(self, guided=True):
+        routes = _routes(derived=[{"objectId": EXISTING_ID, "name": "Revenue East"}])
+        routes[("POST", f"{MP}/export")] = _Resp(200, _model_export(guided))
+        routes[("GET", f"{MP}/factMetrics")] = _Resp(200, {"factMetrics": [
+            {"information": {"objectId": SOURCE["objectId"], "name": "Revenue"}},
+            {"information": {"objectId": "F" * 32, "name": "Region Target"}}]})
+        routes[("GET", f"{MP}/attributes/{ATTR['objectId']}")] = _Resp(200, {"forms": [
+            {"id": bm._ID_FORM, "category": "ID", "name": "ID"}]})
+        return routes
+
+    def test_where_a_count_can_read(self):
+        model = _model_export()["model"][0]
+        self.assertEqual(bm.count_guide(model, "region"), {
+            "tables": ["ORDERS", "REGIONS"], "fact_tables": ["ORDERS", "REGIONS"], "lookup_table": "REGIONS",
+            "on_lookup": ["Region Target"]})
+        self.assertEqual(bm.metric_guide_name(model, "revenue east"), "Region Target")
+        self.assertIsNone(bm.metric_guide_name(_model_export(False)["model"][0], "Revenue East"))
+
+    def test_an_unguided_count_on_several_fact_tables_stops(self):
+        fake = _FakeMSTR(self._routes())
+        err = io.StringIO()
+        args = _args(source_metric=None, count_attribute="Region", function=None, name="West Regions")
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(err):
+            bm.cmd_create_conditional_metric(fake, args)
+        self.assertEqual(_writes(fake), [])
+        self.assertIn("--base-metric", err.getvalue())
+        self.assertIn("Region Target", err.getvalue())
+
+    def test_replace_keeps_the_guide_and_the_name(self):
+        fake = _FakeMSTR(self._routes())
+        out = io.StringIO()
+        args = _args(source_metric=None, count_attribute="Region", function=None, name="revenue east", replace=True)
+        with contextlib.redirect_stdout(out):
+            bm.cmd_create_conditional_metric(fake, args)
+        put = next(kw for method, _, kw, _ in fake.calls if method == "PUT")["json"]
+        self.assertIn("[Region Target]", [t["value"] for t in put["expression"]["tokens"]])
+        self.assertEqual(put["information"]["name"], "Revenue East")
+        self.assertIn("kept the current guide", json.loads(out.getvalue())["note"])
+
+    def test_unguided_ok_lets_mosaic_pick(self):
+        fake = _FakeMSTR(self._routes(guided=False))
+        args = _args(source_metric=None, count_attribute="Region", function=None, name="West Regions",
+                     unguided_ok=True)
+        with contextlib.redirect_stdout(io.StringIO()):
+            bm.cmd_create_conditional_metric(fake, args)
+        put = next(kw for method, _, kw, _ in fake.calls if method == "PUT")["json"]
+        self.assertNotIn("MetricID", [t["value"] for t in put["expression"]["tokens"]])

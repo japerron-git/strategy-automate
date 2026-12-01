@@ -326,8 +326,10 @@ class GuidedCountPlanTests(unittest.TestCase):
         self.assertEqual(plan["problems"], [])
         argv = plan["phases"][0]["steps"][0]["apply"]["argv"]
         self.assertEqual(argv[argv.index("--base-metric") + 1], "net sales")
-        cm["args"].update(attribute="region", elements=["East"])
-        self.assertTrue(any("base_metric guides an unfiltered" in p for p in
+        cm["args"].update(attribute="region", elements=["East"])   # a filtered count takes a guide too (item 91)
+        self.assertEqual(am.build_plan({"findings": [_f("F1", "missing_metric", [cm])]}, model_id="MID")["problems"], [])
+        cm["args"].update(count_attribute=None, source_metric="net sales")
+        self.assertTrue(any("base_metric guides a count_attribute count only" in p for p in
                             am.build_plan({"findings": [_f("F1", "missing_metric", [cm])]}, model_id="MID")["problems"]))
 
 

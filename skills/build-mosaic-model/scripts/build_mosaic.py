@@ -5517,10 +5517,15 @@ LEVEL_RULE_AGGREGATIONS = {"last": "last_in_fact", "first": "first_in_fact",
 
 
 def conditional_metric_tokens(function: str, source: dict, filter_id: str = "", *,
-                              distinct: bool = False) -> list[dict]:
+                              distinct: bool = False, guide: dict | None = None,
+                              id_form_name: str = "ID") -> list[dict]:
     """Tokens for `Fn<UseLookupForAttributes=False>([Source]){~+}`; with filter_id,
     the `<embedded filter>` binding goes just before end_of_text. distinct=True (Count only)
-    adds `Distinct=True` for a distinct count of an attribute.
+    adds `Distinct=True` for a distinct count of an attribute. guide (a fact metric ref, with distinct) adds
+    `MetricID=[guide]` and counts `[Attribute]@[ID form]`: the entities on the guide's table rows, as a
+    Studio-built filtered count reads (`Count<Distinct=True,UseLookupForAttributes=False,MetricID=[X]>(A@ID)
+    {~+}<[%Filter 1%]>`, seen in an export 2026-12-01). Without the guide Mosaic picks one of the tables that
+    hold the attribute: a rewrite counted a payments table's ids, 253 of 266 (item 91).
 
     source is {"objectId", "subType": "fact_metric" | "attribute", "name"}. Every token
     carries a "value", end_of_text included — omitting one fails with 8004cb04.
@@ -5540,11 +5545,22 @@ def conditional_metric_tokens(function: str, source: dict, filter_id: str = "", 
         {"type": "identifier", "value": "UseLookupForAttributes"},
         {"type": "function", "value": "="},
         {"type": "boolean", "value": "False"},
-        {"type": "character", "value": ">"},
-        {"type": "character", "value": "("},
-        {"type": "object_reference", "value": f"[{source['name']}]", "target": source},
-        {"type": "character", "value": ")"},
     ]
+    if guide is not None and distinct:
+        tokens += [{"type": "character", "value": ","},
+                   {"type": "other", "value": "MetricID"}, {"type": "function", "value": "="},
+                   {"type": "object_reference", "value": f"[{guide['name']}]", "target": guide},
+                   {"type": "character", "value": ">"}, {"type": "character", "value": "("},
+                   {"type": "object_at_form", "value": f"[{source['name']}]@[{id_form_name}]", "target": source,
+                    "attributeForm": {"objectId": _ID_FORM}},
+                   {"type": "character", "value": ")"}]
+    else:
+        tokens += [
+            {"type": "character", "value": ">"},
+            {"type": "character", "value": "("},
+            {"type": "object_reference", "value": f"[{source['name']}]", "target": source},
+            {"type": "character", "value": ")"},
+        ]
     tokens += [{"type": "character", "value": c} for c in "{~+}"]
     if filter_id:
         tokens += [
@@ -5593,7 +5609,8 @@ def level_rule_unit(attribute: dict, rule: str) -> dict:
 
 def conditional_metric_body(name: str, function: str, source: dict, fmt_values: list | None = None,
                             description: str = "", filter_id: str = "", *, distinct: bool = False,
-                            level: tuple[dict, str] | None = None) -> dict:
+                            level: tuple[dict, str] | None = None, guide: dict | None = None,
+                            id_form_name: str = "ID") -> dict:
     """/metrics body for a conditional metric. Without filter_id it is the
     unfiltered create (POST); with it, the binding update (PUT) — filter-bound
     tokens plus the conditionality block. level=(attribute ref, rule) adds a level rule."""
@@ -5607,7 +5624,8 @@ def conditional_metric_body(name: str, function: str, source: dict, fmt_values: 
     body = {
         "information": info,
         "expression": {"text": f"{function}({{{source['name']}}})",
-                       "tokens": conditional_metric_tokens(function, source, filter_id, distinct=distinct)},
+                       "tokens": conditional_metric_tokens(function, source, filter_id, distinct=distinct,
+                                                           guide=guide, id_form_name=id_form_name)},
         "dimty": {"dimtyUnits": units, "excludeAttribute": False, "allowAddingUnit": True},
         "format": {"header": [], "values": list(fmt_values or [])},
     }
@@ -5879,6 +5897,44 @@ def resolve_model_object_ref(m: MSTR, model_id: str, collection: str, sub_type: 
     return {"objectId": hits[0]["objectId"], "subType": sub_type, "name": hits[0]["name"]}
 
 
+def _export_names_tables(objs: list[dict], key: str = "forms") -> dict[str, set[str]]:
+    out: dict[str, set[str]] = {}
+    for o in objs or []:
+        name = str((o.get("information") or {}).get("name") or "")
+        parts = o.get(key) or []
+        exprs = [e for p in parts for e in p.get("expressions") or []] if key == "forms" else \
+            ((o.get("fact") or {}).get("expressions") or []) + (o.get("expressions") or [])
+        out[name] = {str(t.get("name")) for e in exprs for t in e.get("tables") or [] if t.get("name")}
+    return out
+
+
+def count_guide(model: dict, attribute: str) -> dict[str, Any]:
+    """Where a distinct count of `attribute` can read its ids, from a model export: the tables holding the
+    attribute's forms that also carry fact metrics, and the fact metrics on its lookup table (the table with one
+    row per entity, which counts every entity). With two or more such tables an unguided count reads whichever
+    Mosaic picks (item 91), so the count needs a guide (--base-metric)."""
+    attrs = {str((a.get("information") or {}).get("name") or "").casefold(): a for a in model.get("attributes") or []}
+    a = attrs.get(attribute.casefold())
+    if a is None:
+        return {"tables": [], "fact_tables": [], "on_lookup": []}
+    tables = _export_names_tables([a])[str(a["information"]["name"])]
+    fm_tables = _export_names_tables(model.get("factMetrics") or [], key="fact")
+    carrying = {t for ts in fm_tables.values() for t in ts}
+    lookup = str((a.get("attributeLookupTable") or {}).get("name") or "")
+    return {"tables": sorted(tables), "fact_tables": sorted(t for t in tables if t in carrying),
+            "lookup_table": lookup or None,
+            "on_lookup": sorted(n for n, ts in fm_tables.items() if ts == {lookup}) if lookup else []}
+
+
+def metric_guide_name(model: dict, metric_name: str) -> str | None:
+    """The fact metric a derived metric's count is guided by (`MetricID=[X]` in its export expression)."""
+    for mm in model.get("metrics") or []:
+        if str((mm.get("information") or {}).get("name") or "").casefold() == metric_name.casefold():
+            hit = _re.search(r"MetricID=\[([^\]]+)\]", str((mm.get("expression") or {}).get("text") or ""))
+            return hit.group(1) if hit else None
+    return None
+
+
 def cmd_create_conditional_metric(m: MSTR, args):
     """Create (or, with --replace, rewrite in place) a conditional (filtered) derived metric
     scoped by a filter embedded in the metric: one `<attribute> IN (<elements>)` condition,
@@ -5891,7 +5947,11 @@ def cmd_create_conditional_metric(m: MSTR, args):
     --count-attribute count reads the fact rows only when the query involves the fact (grouping or filtering by
     a fact attribute); otherwise the entity's own table (seen live 2026-11-20). --base-metric guides it to a fact
     metric's rows always (Count<Distinct=True, MetricID=[base], Null=False>). --and, --level-rule and --replace
-    need a filter.
+    need a filter. A filtered --count-attribute count takes --base-metric too (MetricID=[base], as Studio writes
+    it): when the attribute sits on two or more tables that carry fact metrics the command requires one, since
+    Mosaic would otherwise count whichever table it picks (item 91: 253 ids of a payments table, not the 266 loans
+    of the loans table); it names the fact metrics on the attribute's own lookup table. --replace keeps the
+    current guide when none is given, and keeps the metric's current name (its case included).
     Optional level rule: --level-rule last|first|last_lookup|first_lookup with
     --level-attribute P (a period-type attribute) makes the metric read the latest/first
     period's value — needed on periodic-snapshot facts, where a filtered metric over a
@@ -5941,8 +6001,8 @@ def cmd_create_conditional_metric(m: MSTR, args):
     if not filtered and getattr(args, "replace", False):
         die("--replace needs a filter: rewriting a metric without one isn't verified")
     base_name = getattr(args, "base_metric", None)
-    if base_name and (not count_attr or filtered):
-        die("--base-metric guides an unfiltered --count-attribute count (a filtered count already reads the fact)")
+    if base_name and not count_attr:
+        die("--base-metric guides a --count-attribute count (a --source-metric aggregate reads its own table)")
     description = _check_description(getattr(args, "description", "") or "")
     fmt_preset = getattr(args, "format", None)
 
@@ -5950,8 +6010,23 @@ def cmd_create_conditional_metric(m: MSTR, args):
     mp = f"/api/model/dataModels/{args.model_id}"
     base = None
     id_form_name = "ID"
+    guide_note = None
     if count_attr:
         source = resolve_model_object_ref(m, args.model_id, "attributes", "attribute", count_attr)
+        r = m.post(f"{mp}/export")
+        exported = ((_json_or(r, {}).get("model") or [{}])[0]) if r.ok else {}
+        if not base_name and getattr(args, "replace", False) and exported:
+            base_name = metric_guide_name(exported, args.name)   # keep the guide the metric has
+            if base_name:
+                guide_note = f"kept the current guide MetricID=[{base_name}]"
+        where = count_guide(exported, source["name"]) if exported else None
+        if not base_name and where and len(where["fact_tables"]) > 1 and not getattr(args, "unguided_ok", False):
+            die(f"'{source['name']}' sits on {len(where['fact_tables'])} tables that carry fact metrics "
+                f"({', '.join(where['fact_tables'])}): an unguided count reads whichever Mosaic picks. Pass "
+                f"--base-metric <a fact metric on the table to count>"
+                + (f"; on its own table ({where['lookup_table']}): {', '.join(where['on_lookup'])}"
+                   if where["on_lookup"] else "")
+                + ". (--unguided-ok to let Mosaic pick.)")
         if base_name:
             base = resolve_model_object_ref(m, args.model_id, "factMetrics", "fact_metric", base_name)
             r = m.get(f"{mp}/attributes/{source['objectId']}")
@@ -5983,6 +6058,7 @@ def cmd_create_conditional_metric(m: MSTR, args):
     if replace and not existing:
         die(f"--replace: no derived metric named '{args.name}' on this model")
     target_id = existing[0]["objectId"] if existing else None
+    name = (existing[0].get("name") or args.name) if replace and existing else args.name   # keep its case
     previous_filter = None
     cur: dict = {}
     if target_id:
@@ -6004,9 +6080,10 @@ def cmd_create_conditional_metric(m: MSTR, args):
     distinct = bool(count_attr)
 
     def body(filter_id=""):
-        out = conditional_metric_body(args.name, function, source, fmt_values, description,
-                                      filter_id=filter_id, distinct=distinct, level=level)
-        if base is not None:   # entities on the base metric's fact rows, whatever the query involves
+        out = conditional_metric_body(name, function, source, fmt_values, description,
+                                      filter_id=filter_id, distinct=distinct, level=level,
+                                      guide=base if filtered else None, id_form_name=id_form_name)
+        if base is not None and not filtered:   # entities on the base metric's fact rows, whatever the query involves
             out["expression"] = {"text": f"Count({{{source['name']}}})",
                                  "tokens": guided_count_tokens(source, id_form_name, base)}
         return out
@@ -6030,7 +6107,9 @@ def cmd_create_conditional_metric(m: MSTR, args):
                 {"step": "bind filter", "method": "PUT", "path": f"{mp}/metrics/<new metric id>", "params": q,
                  "body": body("<embedded filter id>")},
             ]
-        out = {"ok": True, "dry_run": True, "action": "replace" if target_id else "create", "plan": plan}
+        out = {"ok": True, "dry_run": True, "action": "replace" if target_id else "create", "plan": plan,
+               **({"counts_on": f"the rows of fact metric '{base['name']}'"} if base is not None else {}),
+               **({"note": guide_note} if guide_note else {})}
         if target_id:
             out["previous_embedded_filter_id"] = previous_filter
         print(json.dumps(out, indent=2))
@@ -6061,7 +6140,9 @@ def cmd_create_conditional_metric(m: MSTR, args):
     except BaseException:  # die() raises SystemExit; discard on every failure path
         discard_cs(m, cs)
         raise
-    result = {"ok": True, "metric_id": metric_id, "embedded_filter_id": filter_id}
+    result = {"ok": True, "metric_id": metric_id, "embedded_filter_id": filter_id,
+              **({"counts_on": f"the rows of fact metric '{base['name']}'"} if base is not None else {}),
+              **({"note": guide_note} if guide_note else {})}
     if target_id:
         result.update(action="replaced", previous_embedded_filter_id=previous_filter)
     print(json.dumps(result, indent=2))
@@ -7440,6 +7521,14 @@ def rename_describe_writes(model: dict, mid: str, items: list[dict]) -> tuple[li
                 smart_ids.add(str(si.get("objectId") or ""))
                 notes.append(f"{label}: its description is set on it (PATCH, verified live) and the connector shows "
                              f"it on every form")
+        if o is None and kind in ("fact_metric", "metric"):
+            # the connector lists a metric that shares its name with another object (an attribute, usually) as
+            # '<name>_1': the model's own name has no suffix (seen 2026-11-30)
+            dup = _re.match(r"^(.*\S)_(\d+)$", cur.strip())
+            if dup and dup.group(1).casefold() in names:
+                o = names[dup.group(1).casefold()]
+                notes.append(f"'{cur}' is the connector's name for {kind} '{o['information']['name']}' (the connector "
+                             f"adds '_{dup.group(2)}' when another object has the same name)")
         if o is None:
             if it["new_name"] and it["new_name"].casefold() in names:
                 notes.append(f"{cur}: already renamed to '{it['new_name']}'")
@@ -8736,9 +8825,12 @@ def build_parser():
                     help="attribute to filter on: name (case-insensitive) or objectId. Leave out with --elements for "
                          "a metric with no filter (a plain distinct count with --count-attribute)")
     sp.add_argument("--base-metric",
-                    help="with --count-attribute and no filter: count the entities on this fact metric's rows "
-                         "(Count<MetricID=...>), whatever the query groups or filters by. Without it an unfiltered "
-                         "count reads the entity's own table when the query involves no fact")
+                    help="with --count-attribute: count the entities on this fact metric's rows (MetricID=...), "
+                         "whatever the query groups or filters by. Required when the attribute sits on several "
+                         "tables that carry fact metrics; --replace keeps the current one when left out")
+    sp.add_argument("--unguided-ok", action="store_true",
+                    help="count an attribute that sits on several fact tables with no --base-metric (Mosaic picks "
+                         "the table)")
     sp.add_argument("--elements", nargs="+",
                     help="attribute ID-form values to keep (IN list); quote values that contain spaces")
     sp.add_argument("--and", dest="and_conditions", action="append", nargs="+", metavar="ATTR_OR_VALUE",

@@ -192,11 +192,21 @@ over its unfiltered source (a filtered share of the total) evaluated correctly i
 **The report's filter: `;+` in the condition (verified live on two models, 2026-11-24 and 2026-11-30).** In
 an export, a conditional metric's expression ends `<[%Filter 1%];+>` or `<[%Filter 1%]>`. Studio-built
 metrics of both kinds were checked with a WHERE on another attribute: the `;+` ones applied it; the others
-returned their whole-model value (7 of 7), though grouping by the same attribute split them. Which REST field
-writes the `+` (the `conditionality` block above, `embedMethod` / `removeElements`) is not verified: after a
-`create-conditional-metric` or `--replace`, export the model and check the condition, or run `probe` (it
-compares the filtered total with the grouped row). `assess_model.py scope --model-export` lists the metrics
-without it (`export_checks.conditional_metrics`).
+returned their whole-model value (7 of 7), though grouping by the same attribute split them.
+`create-conditional-metric` (and `--replace`) writes the `+`: the `conditionality` block above
+(`embedMethod: report_into_metric_filter`, `removeElements: false`) gave `<[%Filter 1%];+>` on 4 of 4 rewritten
+metrics, and a WHERE on another attribute then equalled the grouped row (live, 2026-12-01).
+`assess_model.py scope --model-export` lists the metrics without it (`export_checks.conditional_metrics`).
+
+**Which table a distinct count reads: the guide (verified live 2026-12-01).** A count of an attribute that sits
+on several tables carrying fact metrics reads whichever Mosaic picks unless the expression names one:
+`Count<Distinct=True,UseLookupForAttributes=False,MetricID=[<fact metric>]>(<Attribute>@ID){~+}<[%Filter 1%];+>`
+(Studio's form) counts the attribute's ids on that fact metric's table. A rewrite without `MetricID` counted a
+child table that lacks some entities (253 of 266). `create-conditional-metric --count-attribute` takes
+`--base-metric` with or without a filter, stops when the attribute sits on several fact tables and no guide is
+given (naming the fact metrics on the attribute's own lookup table, which counts every entity), and `--replace`
+keeps the current guide and name. The entity's own table is the usual choice; a fact's table counts only the
+entities with rows there. The filtered guided create is copied from Studio's text and not yet verified live.
 
 **Rewriting a conditional metric in place (verified live, 2026-11-16).** A POST with an existing derived
 metric's name fails with `8004e409` ("object name ... is duplicated"), so a corrected definition must rewrite

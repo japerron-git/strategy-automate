@@ -3541,8 +3541,9 @@ def conditional_report_filters(export: dict | None) -> dict[str, list[str]]:
     """Conditional metrics (an embedded filter, '<[%Filter 1%]...>' in the export's expression) by whether
     they apply the report's filter too. Seen live on two models (2026-11-24, 2026-11-30): a condition written
     '<[%Filter 1%];+>' kept a report filter on another attribute; one written '<[%Filter 1%]>' ignored it and
-    returned its whole-model value under any WHERE (7 of 7 metrics checked). Which REST setting writes the '+'
-    is not verified."""
+    returned its whole-model value under any WHERE (7 of 7 metrics checked). build_mosaic's
+    create-conditional-metric (conditionality embedMethod report_into_metric_filter, removeElements False) writes
+    the '+' (4 of 4 rewritten metrics, export and live filters checked 2026-12-01)."""
     model = _export_model(export)
     out: dict[str, list[str]] = {"applies_report_filter": [], "ignores_report_filter": []}
     for mm in (model or {}).get("metrics") or []:
@@ -6355,8 +6356,8 @@ def action_commands(action: dict, model_id: str, python: str = "python3") -> dic
         elif not a.get("attribute") and (a.get("and") or a.get("level_rule")):
             problems.append(f"{kind}: args.and and args.level_rule need a filter (args.attribute and args.elements); "
                             f"without one, give neither")
-        if a.get("base_metric") and (not a.get("count_attribute") or a.get("attribute")):
-            problems.append(f"{kind}: args.base_metric guides an unfiltered count_attribute count only")
+        if a.get("base_metric") and not a.get("count_attribute"):
+            problems.append(f"{kind}: args.base_metric guides a count_attribute count only")
         argv = base + ["create-conditional-metric", "--model-id", model_id, "--name", str(a.get("name", ""))]
         opt(argv, "--source-metric", "source_metric")
         opt(argv, "--count-attribute", "count_attribute")
@@ -6712,9 +6713,26 @@ def needs_studio_publish(step: dict) -> bool:
         kind == "patch_model_object" and str(step.get("object_kind") or "").lower() in STUDIO_PUBLISH_OBJECT_KINDS)
 
 
+def count_tables_problem(fid: str, args: dict, scope: dict | None) -> str | None:
+    """A distinct count of an attribute that several fact tables hold reads whichever table Mosaic picks unless
+    a base metric names it (item 91: 253 loans counted on a payments table, not the 266 of the loans table).
+    With a scope that has several facts, such a count needs args.base_metric."""
+    if not scope or not args.get("count_attribute") or args.get("base_metric"):
+        return None
+    tables = [f["table"] for f in scope.get("facts") or [] if reach_of(scope, str(args["count_attribute"]),
+                                                                       f["table"]) == "reaches"]
+    if len(tables) < 2:
+        return None
+    return (f"{fid}: '{args.get('name')}' counts '{args['count_attribute']}', which {len(tables)} fact tables hold "
+            f"({', '.join(tables)}): set args.base_metric to a fact metric on the table whose rows it should count "
+            f"(the attribute's own table counts every one; for a --replace, the metric's current MetricID). The dry "
+            f"run stops without one and lists the candidates")
+
+
 def build_plan(findings_doc: dict, *, model_id: str = "", statuses: tuple[str, ...] = PLANNED_STATUSES,
                python: str = "python3", quoting: str = "posix", project: str = "",
-               bank: str = "question_bank.json", bundle_dir: str | None = None) -> dict[str, Any]:
+               bank: str = "question_bank.json", bundle_dir: str | None = None,
+               scope: dict | None = None) -> dict[str, Any]:
     findings_doc = copy.deepcopy(findings_doc)    # inline specs become file paths below; leave the input alone
     bundle = default_bundle_dir(str(findings_doc.get("model") or "")) if bundle_dir is None else bundle_dir.rstrip("/")
     copies: dict[str, str] = {}                   # bundle path -> source: lookup CSVs the scripts load
@@ -6903,9 +6921,13 @@ def build_plan(findings_doc: dict, *, model_id: str = "", statuses: tuple[str, .
             {"finding": ", ".join(dict.fromkeys(c["finding"] for c in tas)),
              "title": "Add time attributes", "kind": "add_time_attributes",
              "dry_run": cmd(argv + ["--dry-run"]), "apply": cmd(argv), "manual": None,
+             # only when a date gets its time attributes after this plan's type change (item 89)
              "risks": ["Runs after the phase 2 type change and republish: a number stored as a date takes time "
                        "attributes only once it is a date. Analysts' filters on the number become filters on "
-                       "'<date> (month)__id' (same yyyyMM values)."]})
+                       "'<date> (month)__id' (same yyyyMM values)."]
+             if {str(c.get("attribute") or "").casefold() for c in tas} & {
+                 str(x or "").casefold() for c in merged["change_column_type"]
+                 for x in (c.get("column"), c.get("attribute"), c.get("name"))} - {""} else []})
     for c in merged["add_column_fact_metric"]:   # one step each, in plan order, after phase 3's merged steps
         cc = action_commands({"kind": "add_column_fact_metric",
                               "args": {k: v for k, v in c.items() if k != "finding"}}, mid, python)
@@ -6989,6 +7011,15 @@ def build_plan(findings_doc: dict, *, model_id: str = "", statuses: tuple[str, .
                 path = bundle_path(bundle, f"specs/{f['id']}_fact_metrics{'_' + str(i + 1) if i else ''}.json")
                 files[path] = {k: args[k] for k in ("presets", "metrics") if k in args}
                 a["args"] = {**args, "spec": path}
+
+    for f in ordered:   # item 91: a count the dry run would refuse (several fact tables, no base metric)
+        for a in f.get("actions") or []:
+            if a.get("kind") == "create_conditional_metric":
+                p = count_tables_problem(f["id"], a.get("args") or {}, scope)
+                if p and not (a.get("args") or {}).get("replace"):
+                    problems.append(p)
+                elif p:   # a rewrite keeps the metric's current guide: fine when it has one
+                    warnings.append(p + " (a --replace keeps the current one when the metric has it)")
 
     # A metric can filter on an attribute, not on a form: flag filters on columns the plan adds as forms.
     forms_added = {str(x).lower(): f["id"] for f in ordered for a in f.get("actions") or []
@@ -7730,6 +7761,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--python", default="python3", help="interpreter in the generated commands")
     sp.add_argument("--quoting", choices=["posix", "powershell"], default="posix",
                     help="quoting for the display form of each command")
+    sp.add_argument("--scope", default=None,
+                    help="scope.json: with several facts, a count of an attribute several fact tables hold needs "
+                         "args.base_metric")
     sp.add_argument("--bundle-dir", default=None,
                     help=f"where the plan's specs and lookup CSVs go, relative to the repo root (default "
                          f"{BUNDLE_ROOT}/<model-slug>; git ignores ignore/)")
@@ -8172,6 +8206,7 @@ def _offline(args: argparse.Namespace) -> int:
         before_id = (_load_json(args.out) or {}).get("plan_id") if os.path.isfile(args.out) else None
         out = build_plan(_load_json(args.findings), model_id=args.model_id, statuses=statuses,
                          python=args.python, quoting=args.quoting, project=args.project, bank=args.bank,
+                         scope=_load_json(args.scope) if args.scope else None,
                          bundle_dir=args.bundle_dir or (f"{BUNDLE_ROOT}/{slug}"
                                                         if (slug := assessment_slug(args.findings)) else None))
         _write_json(args.out, out)
