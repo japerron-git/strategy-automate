@@ -5524,8 +5524,10 @@ def conditional_metric_tokens(function: str, source: dict, filter_id: str = "", 
     adds `Distinct=True` for a distinct count of an attribute. guide (a fact metric ref, with distinct) adds
     `MetricID=[guide]` and counts `[Attribute]@[ID form]`: the entities on the guide's table rows, as a
     Studio-built filtered count reads (`Count<Distinct=True,UseLookupForAttributes=False,MetricID=[X]>(A@ID)
-    {~+}<[%Filter 1%]>`, seen in an export 2026-12-01). Without the guide Mosaic picks one of the tables that
-    hold the attribute: a rewrite counted a payments table's ids, 253 of 266 (item 91).
+    {~+}<[%Filter 1%]>`, seen in an export 2026-12-01; this form verified live the same day: 266 again, filters
+    applied). Without the guide Mosaic picks one of the tables that hold the attribute: a rewrite counted a
+    payments table's ids, 253 of 266 (item 91). Studio's form also carries `Null=False`; this one doesn't (counts
+    matched where no id was blank).
 
     source is {"objectId", "subType": "fact_metric" | "attribute", "name"}. Every token
     carries a "value", end_of_text included — omitting one fails with 8004cb04.

@@ -206,7 +206,11 @@ child table that lacks some entities (253 of 266). `create-conditional-metric --
 `--base-metric` with or without a filter, stops when the attribute sits on several fact tables and no guide is
 given (naming the fact metrics on the attribute's own lookup table, which counts every entity), and `--replace`
 keeps the current guide and name. The entity's own table is the usual choice; a fact's table counts only the
-entities with rows there. The filtered guided create is copied from Studio's text and not yet verified live.
+entities with rows there. The filtered guided create was verified live 2026-12-01 (a `--replace`: 266 counted, as
+before the unguided rewrite; filters still applied; the export shows `MetricID`, `@ID` and `;+`). Studio's own
+filtered guided counts also carry `Null=False` among the parameters; the engine's filtered form doesn't (its
+unfiltered form does). Counts matched on a model with no blank ids; what `Null=False` changes where the entity
+id is blank isn't known yet.
 
 **Rewriting a conditional metric in place (verified live, 2026-11-16).** A POST with an existing derived
 metric's name fails with `8004e409` ("object name ... is duplicated"), so a corrected definition must rewrite
