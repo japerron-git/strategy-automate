@@ -7943,13 +7943,14 @@ def cmd_show_forms(m: MSTR, args):
                               "'<attribute>__<form>'"}, indent=2))
 
 
-FACT_DATA_TYPES = {"double": {"type": "double", "precision": 0, "scale": 0},
-                   "int64": {"type": "int64", "precision": 8, "scale": 0},
+FACT_DATA_TYPES = {"float": {"type": "float", "precision": 0, "scale": 0},     # Studio's "Double" (export 2026-12-01)
+                   "double": {"type": "double", "precision": 0, "scale": 0},   # a double source column
+                   "int64": {"type": "int64", "precision": 8, "scale": 0},     # Studio's "Big Integer"
                    "integer": {"type": "integer", "precision": 4, "scale": 0}}   # shapes seen in model exports
 
 
 def fact_data_type(name: str) -> dict:
-    key = {"bigint": "int64", "big integer": "int64", "float": "double", "int": "integer"}.get(name.lower(), name.lower())
+    key = {"bigint": "int64", "big integer": "int64", "int": "integer"}.get(name.lower(), name.lower())
     if key not in FACT_DATA_TYPES:
         die(f"data_type '{name}': use one of {sorted(FACT_DATA_TYPES)}")
     return dict(FACT_DATA_TYPES[key])
@@ -7965,7 +7966,7 @@ def cmd_patch_fact_metrics(m: MSTR, args):
       metrics: [{"name": "<fact metric name or id>", "function": "avg", "format": "currency",
                  "data_type": "double"}]
 
-    data_type (double | int64 | integer) sets the fact's `dataType` (an average of whole numbers typed int64
+    data_type (float = Studio's Double | double | int64 = Big Integer | integer) sets the fact's `dataType` (an average of whole numbers typed int64
     truncates: SUM showed 136,916 for 136,916.185). UNVERIFIED as a REST write: needs --unverified-ok.
 
     Logs in WITHOUT the identity token (memory/feedback_mosaic_identity_token_
@@ -7991,7 +7992,9 @@ def cmd_patch_fact_metrics(m: MSTR, args):
         info = by_key.get(str(it.get("name") or "").lower())
         if not info:
             missing.append(it.get("name")); continue
-        r = m.get(f"{mp}/factMetrics/{info['objectId']}")
+        # tokens: a PATCH that carries the fact back needs its expressions as tokens ("The tree or token is required
+        # for expression", 8004ccde, seen 2026-12-01)
+        r = m.get(f"{mp}/factMetrics/{info['objectId']}", params={"showExpressionAs": "tokens"})
         if not r.ok: die(f"GET factMetric {info['name']}: {format_mstr_error(r)}")
         cur = r.json() or {}
         body = {}

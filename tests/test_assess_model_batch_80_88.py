@@ -461,6 +461,7 @@ class ScratchWriteTests(unittest.TestCase):
     def test_fact_data_types(self):
         self.assertEqual(self.bm.fact_data_type("Double"), {"type": "double", "precision": 0, "scale": 0})
         self.assertEqual(self.bm.fact_data_type("bigint")["type"], "int64")
+        self.assertEqual(self.bm.fact_data_type("float")["type"], "float")
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
             self.bm.fact_data_type("text")
 
