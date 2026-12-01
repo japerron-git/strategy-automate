@@ -477,8 +477,21 @@ class DescriptionReadbackTests(unittest.TestCase):
         self.assertEqual((by["Rate Type"]["show_columns"], by["Rate Type"]["get_semantics"]), ("form_text", "paraphrased"))
         self.assertEqual(by["Rate Type"]["shown_instead"], {"rate type": "Older form text."})
         self.assertEqual(by["orders"]["show_columns"], "verbatim")
-        self.assertEqual(by["orders"]["lost_in_get_semantics"], ["Read with SUM() only."])
+        self.assertEqual([x["sentence"] for x in by["orders"]["lost_in_get_semantics"]], ["Read with SUM() only."])
+        self.assertIn("sum()", by["orders"]["lost_in_get_semantics"][0]["missing"])
         self.assertEqual((by["Region"]["show_columns"], by["Region"]["get_semantics"]), ("missing", "not_listed"))
+
+    def test_a_caveat_is_judged_against_one_generated_sentence(self):
+        got = ("Identifies the type of interest rate for a product (e.g., fixed vs. variable). Average credit score "
+               "of borrowers. Read with care.")
+        lost = am._missing_sentences("Fixed or variable rate. In this data every product is Fixed.", got)
+        self.assertEqual([(x["sentence"], x["missing"], x["lost"]) for x in lost],
+                         [("In this data every product is Fixed.", ["caveat: every"], "likely")])
+        self.assertEqual(am._missing_sentences("Read with AVG().", got)[0]["missing"], ["avg()", "avg"])
+        cut = am._missing_sentences("Denominator of the % ... loans share metrics. Second one.", "x")
+        self.assertEqual(cut[0]["sentence"], "Denominator of the % ... loans share metrics.")
+        kept = am._missing_sentences("Use Payment Month for cash.", "For cash, use payment month.", ["payment month"])
+        self.assertEqual(kept, [])
 
     def test_scope_notes_whether_get_semantics_passes_descriptions(self):
         export = {"model": {"attributes": [{"information": {"name": "Rate Type", "description": "Fixed or variable."}}],

@@ -38,7 +38,7 @@ import subprocess
 import shlex
 import sys
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _SKILLS = os.path.normpath(os.path.join(_HERE, os.pardir, os.pardir))
@@ -2254,15 +2254,58 @@ def _norm_text(t: str) -> str:
     return re.sub(r"\s+", " ", str(t or "").replace("\u2019", "'")).strip().casefold()
 
 
-def _missing_sentences(want: str, got: str) -> list[str]:
-    """Sentences of `want` whose content words (4+ letters) are mostly absent from `got`: a caveat dropped by a
-    paraphrase."""
-    have = set(re.findall(r"[a-z0-9]{4,}", _norm_text(got)))
+_SENTENCE_SPLIT = re.compile(r"(?<=[.;!?])\s+(?=[A-Z0-9'\"(])")   # not inside "e.g., x" or "% ... loans"
+_CAVEAT_MARKERS = {"every", "all", "only", "never", "not", "no", "none", "excludes", "excluding", "excluded",
+                   "without", "each", "blank", "ignore", "ignores", "ignoring", "drop", "drops", "unweighted",
+                   "instead", "do", "don't", "use", "included", "includes", "including"}
+_COMMON_WORDS = {"the", "a", "an", "of", "and", "or", "for", "in", "on", "to", "by", "with", "is", "are", "it", "its",
+                 "this", "that", "as", "at", "be", "from", "data", "value", "values", "column", "record", "records",
+                 "when", "which", "these", "those", "their", "there", "into", "than", "then", "also", "may", "can"}
+
+
+def _sentence_tokens(sentence: str, objects: Iterable[str] = ()) -> dict[str, set[str]]:
+    """The parts of a description sentence a rewrite must keep for its meaning to survive: function calls,
+    numbers, quoted literals, capitalised values or names (not the first word), names of other model objects, and
+    caveat markers (every, only, not, excludes...)."""
+    low = _norm_text(sentence)
+    first = (re.match(r"\s*([A-Za-z]+)", sentence) or [None, ""])[1]
+    caps = {w.casefold() for w in re.findall(r"\b[A-Z][A-Za-z]+(?:\s+[A-Z][A-Za-z]+)*", sentence)
+            if w != first and len(w) > 2}
+    return {"functions": {f.casefold() for f in re.findall(r"\b([A-Za-z_]+)\s*\(\s*\)", sentence)},
+            "numbers": set(re.findall(r"\d+(?:[.,]\d+)*%?", sentence)),
+            "quoted": {q.casefold() for q in re.findall(r"'([^']{2,})'|\"([^\"]{2,})\"", sentence) for q in q if q},
+            "capitals": caps,
+            # names of two or more words: one-word names (loans, date) are ordinary words too
+            "objects": {o for o in (x.casefold() for x in objects) if " " in o.strip() and re.search(rf"\b{re.escape(o)}\b", low)},
+            "markers": {w for w in re.findall(r"[a-z']+", low) if w in _CAVEAT_MARKERS},
+            "words": {w for w in re.findall(r"[a-z0-9]{3,}", low) if w not in _COMMON_WORDS and w not in _CAVEAT_MARKERS}}
+
+
+def _missing_sentences(want: str, got: str, objects: Iterable[str] = ()) -> list[dict[str, Any]]:
+    """Sentences of a description that the generated text possibly lost (item 93). Each is compared with the one
+    generated sentence closest to it, not with the whole text (common words are always somewhere in it): its
+    function calls (AVG()), numbers, quoted values, capitalised values and names of other model objects must
+    appear there, and when it states a caveat (every, only, not, excludes...) one of those markers too; else at
+    least half its other words. Doubtful ones are reported, with what is missing."""
+    generated = [_norm_text(x) for x in _SENTENCE_SPLIT.split(str(got or "")) if x.strip()] or [""]
     out = []
-    for sent in re.split(r"(?<=[.;!?])\s+", str(want or "").strip()):
-        words = set(re.findall(r"[a-z0-9]{4,}", _norm_text(sent)))
-        if words and len(words & have) < 0.5 * len(words):
-            out.append(sent.strip())
+    for sent in _SENTENCE_SPLIT.split(str(want or "").strip()):
+        if not sent.strip():
+            continue
+        t = _sentence_tokens(sent, objects)
+        best = max(generated, key=lambda g: len(t["words"] & set(re.findall(r"[a-z0-9]{3,}", g))))
+        best_words = set(re.findall(r"[a-z0-9]{3,}", best))
+        missing = sorted(f"{f}()" for f in t["functions"] if not re.search(rf"\b{re.escape(f)}\s*\(", best))
+        missing += sorted(n for n in t["numbers"] if n not in best)
+        missing += sorted(x for x in t["quoted"] | t["capitals"] | t["objects"]
+                          if not re.search(rf"\b{re.escape(x)}\b", best))
+        if t["markers"] and not t["markers"] & set(re.findall(r"[a-z']+", best)):
+            missing.append("caveat: " + "/".join(sorted(t["markers"])))
+        if t["words"] and len(t["words"] & best_words) < 0.5 * len(t["words"]):
+            missing.append("most words")
+        if missing:   # "likely": a distinctive part or the caveat is gone; "possible": only its wording is
+            out.append({"sentence": sent.strip(), "missing": missing,
+                        "lost": "possible" if missing == ["most words"] else "likely"})
     return out
 
 
@@ -2310,7 +2353,8 @@ def description_readback(items: list[dict], show_rows: list[dict] | None, semant
             entry["get_semantics"] = "verbatim"
         else:
             entry["get_semantics"] = "paraphrased"
-            entry["lost_in_get_semantics"] = _missing_sentences(it["description"], sd)
+            entry["lost_in_get_semantics"] = _missing_sentences(
+                it["description"], sd, [n for n in sem if n not in (name.casefold(), _base_name(name))])
         out.append(entry)
     return out
 
@@ -8115,9 +8159,12 @@ def _live(args: argparse.Namespace, runner: Callable[[], Runner], log: Callable[
     if args.cmd == "check-descriptions":
         spec = _load_json(args.spec)
         out = check_descriptions(runner(), args.project, args.model, spec.get("items") if isinstance(spec, dict) else spec)
+        if out.get("pending"):   # no counts until both replies are in (they would read as all missing)
+            print(json.dumps({"ok": False, "pending": True, "out": None}, indent=2))
+            return 3
         _write_json(args.out, out)
         print(json.dumps({"ok": not out.get("error"), "counts": out["counts"], "out": args.out}, indent=2))
-        return 3 if _pending(runner) else 0
+        return 0
     if args.cmd == "lookups":
         scope = _load_json(args.scope)
         rel = _load_json(args.relationships) if args.relationships else None
