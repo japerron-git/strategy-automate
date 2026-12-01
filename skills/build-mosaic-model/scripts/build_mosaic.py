@@ -5671,6 +5671,8 @@ def attribute_name_candidates(name: str) -> list[str]:
     out = [n]
     if "__" in n:
         out.append(n.split("__", 1)[0].strip())
+        out.append(n.rsplit("__", 1)[0].strip())   # a name ending in '_': 'month___id' is 'month_' + '__id'
+        out.append(n.rsplit("__", 1)[0])
     hit = _re.match(r"^(.*\S)\s+\(([^()]+)\)$", n)
     if hit:
         out.append(hit.group(1))
@@ -7455,7 +7457,21 @@ def rename_describe_items(spec: dict | list) -> list[dict]:
     return out
 
 
-def rename_describe_writes(model: dict, mid: str, items: list[dict]) -> tuple[list[tuple], list[str]]:
+def _form_description_updates(o: dict, desc: str) -> tuple[list[dict] | None, list[str]]:
+    """An attribute's forms can carry their own description, and the connector's SHOW COLUMNS shows a form's text
+    in place of the attribute's (seen 2026-12-01: 9 of 10 described attributes kept their key form's older text).
+    -> (the full forms list with each such form's description replaced, or None when no form has other text;
+    the forms changed)."""
+    forms = o.get("forms") or []
+    changed = [f for f in forms if str(f.get("description") or "").strip() and str(f.get("description")) != desc]
+    if not changed:
+        return None, []
+    return ([{**f, "description": desc} if f in changed else f for f in forms],
+            [str(f.get("name") or f.get("id")) for f in changed])
+
+
+def rename_describe_writes(model: dict, mid: str, items: list[dict], *,
+                           unverified_ok: bool = False) -> tuple[list[tuple], list[str]]:
     """-> (writes [(label, path, body)], notes). Already-applied items are skipped, so a rerun is harmless.
 
     A connector form name ('<attribute>__<form>', '<attribute> (<form>)') describes its attribute: a form has
@@ -7515,9 +7531,10 @@ def rename_describe_writes(model: dict, mid: str, items: list[dict]) -> tuple[li
                 si = sa.get("information") or {}
                 label = (f"'{cur}' is a time attribute ('{si.get('name') or sa.get('name')}', objectId "
                          f"{si.get('objectId')}) of date attribute '{(base.get('information') or {}).get('name')}'")
-                if it["new_name"]:
+                if it["new_name"] and not unverified_ok:
                     problems.append(f"{label}: renaming a time attribute isn't verified (it changes every connector "
-                                    f"name of its forms); rename it in Studio, or leave new_name out")
+                                    f"name of its forms); rename it in Studio, pass --unverified-ok, or leave "
+                                    f"new_name out")
                     continue
                 o, via_form = sa, False
                 smart_ids.add(str(si.get("objectId") or ""))
@@ -7569,17 +7586,31 @@ def rename_describe_writes(model: dict, mid: str, items: list[dict]) -> tuple[li
                 and names[name.casefold()] is not o:
             problems.append(f"{info['name']}: another {kind} is already named '{name}'")
             continue
-        if name == info["name"] and desc == info.get("description", ""):
+        forms, forms_changed = _form_description_updates(o, desc) if kind == "attribute" and w["desc"] is not None \
+            else (None, [])
+        if forms is not None and not unverified_ok:
+            shown = next(str(f.get("description")) for f in o.get("forms") or []
+                         if str(f.get("name") or f.get("id")) == forms_changed[0])
+            notes.append(f"attribute '{info['name']}': form(s) {', '.join(forms_changed)} have their own description, "
+                         f"which SHOW COLUMNS shows instead of the attribute's (\"{shown[:80]}\"). --unverified-ok "
+                         f"also writes the new description to them")
+            forms = None
+        if name == info["name"] and desc == info.get("description", "") and forms is None:
             notes.append(f"{info['name']}: unchanged")
             continue
         names[name.casefold()] = o
         what = " + ".join(x for x in ((f"rename -> '{name}'" if name != info["name"] else ""),
-                                       ("description" if desc != info.get("description", "") else "")) if x)
+                                       ("description" if desc != info.get("description", "") else ""),
+                                       (f"{len(forms_changed)} form description(s)" if forms is not None else ""))
+                          if x)
         body = {"information": {"name": name, "description": desc}}
         if info["objectId"] in smart_ids:
-            # a time attribute: PATCH /attributes/<its id> with the description only, as verified live 2026-11-18
-            # (scratch model; the connector showed it on the __id, __start and __desc columns, no republish)
-            body = {"information": {"description": desc}}
+            # a time attribute: PATCH /attributes/<its id> with the description, as verified live 2026-11-18
+            # (scratch model; the connector showed it on the __id, __start and __desc columns, no republish); a
+            # rename (--unverified-ok) sends the name the same way
+            body = {"information": {"description": desc, **({"name": name} if name != info["name"] else {})}}
+        if forms is not None:   # UNVERIFIED as a REST write (--unverified-ok): the full forms list, texts replaced
+            body["forms"] = forms
         if kind == "metric":
             body["_full_put"] = True   # a derived metric takes no PATCH: its whole body is read and PUT back
         writes.append((f"{kind} '{info['name']}': {what}",
@@ -7607,7 +7638,8 @@ def cmd_rename_describe(m: MSTR, args):
     if not r.ok:
         die(f"export model: {format_mstr_error(r)}")
     model = (r.json().get("model") or [{}])[0]
-    writes, notes = rename_describe_writes(model, args.model_id, items)
+    writes, notes = rename_describe_writes(model, args.model_id, items,
+                                           unverified_ok=bool(getattr(args, "unverified_ok", False)))
     for n in notes:
         print(f"  = {n}", file=sys.stderr)
     for w in writes:
@@ -7911,6 +7943,18 @@ def cmd_show_forms(m: MSTR, args):
                               "'<attribute>__<form>'"}, indent=2))
 
 
+FACT_DATA_TYPES = {"double": {"type": "double", "precision": 0, "scale": 0},
+                   "int64": {"type": "int64", "precision": 8, "scale": 0},
+                   "integer": {"type": "integer", "precision": 4, "scale": 0}}   # shapes seen in model exports
+
+
+def fact_data_type(name: str) -> dict:
+    key = {"bigint": "int64", "big integer": "int64", "float": "double", "int": "integer"}.get(name.lower(), name.lower())
+    if key not in FACT_DATA_TYPES:
+        die(f"data_type '{name}': use one of {sorted(FACT_DATA_TYPES)}")
+    return dict(FACT_DATA_TYPES[key])
+
+
 def cmd_patch_fact_metrics(m: MSTR, args):
     """Set aggregation function and/or number format on many fact metrics in ONE
     changeset: list → per-metric GET (diff) → PATCH only what differs → commit →
@@ -7918,7 +7962,11 @@ def cmd_patch_fact_metrics(m: MSTR, args):
     session cap. Spec (JSON or YAML):
 
       presets: {"<name>": [<format.values tokens>]}   # optional; adds to METRIC_FORMAT_PRESETS
-      metrics: [{"name": "<fact metric name or id>", "function": "avg", "format": "currency"}]
+      metrics: [{"name": "<fact metric name or id>", "function": "avg", "format": "currency",
+                 "data_type": "double"}]
+
+    data_type (double | int64 | integer) sets the fact's `dataType` (an average of whole numbers typed int64
+    truncates: SUM showed 136,916 for 136,916.185). UNVERIFIED as a REST write: needs --unverified-ok.
 
     Logs in WITHOUT the identity token (memory/feedback_mosaic_identity_token_
     privilege_downgrade.md). See memory/reference_mosaic_fact_metric_aggregation.md.
@@ -7953,16 +8001,25 @@ def cmd_patch_fact_metrics(m: MSTR, args):
             want = _resolve_metric_format(it["format"], presets)
             if not _format_matches(cur.get("format"), want):
                 body["format"] = {"header": (cur.get("format") or {}).get("header") or [], "values": want}
+        if it.get("data_type"):
+            dt = fact_data_type(str(it["data_type"]))
+            have = ((cur.get("fact") or {}).get("dataType") or {})
+            if str(have.get("type") or "").lower() != dt["type"]:
+                _require_unverified_ok(args, "patch-fact-metrics data_type",
+                                       "a fact metric's data type change by PATCH has not been confirmed live.")
+                body["fact"] = {**(cur.get("fact") or {}), "dataType": dt}
         plan.append({"name": info["name"], "id": info["objectId"],
                      "function": f"{cur.get('function')}→{body['function']}" if "function" in body else cur.get("function"),
-                     "format": "change" if "format" in body else "ok", "body": body})
+                     "format": "change" if "format" in body else "ok",
+                     "data_type": f"{((cur.get('fact') or {}).get('dataType') or {}).get('type')}→{body['fact']['dataType']['type']}"
+                     if "fact" in body else ((cur.get("fact") or {}).get("dataType") or {}).get("type"), "body": body})
     if missing: die(f"spec names not on model: {missing}")
 
     todo = [p for p in plan if p["body"]]
     print(f"→ {len(plan)} metric(s) in spec, {len(todo)} need a PATCH", file=sys.stderr)
     for p in plan:
-        print(f"  {'→' if p['body'] else '·'} {p['name']}: function {p['function']}, format {p['format']}",
-              file=sys.stderr)
+        print(f"  {'→' if p['body'] else '·'} {p['name']}: function {p['function']}, format {p['format']}, "
+              f"type {p['data_type']}", file=sys.stderr)
     if args.dry_run or not todo:
         return
 
@@ -7979,9 +8036,11 @@ def cmd_patch_fact_metrics(m: MSTR, args):
     report = []
     for p in todo:
         cur = m.get(f"{mp}/factMetrics/{p['id']}").json() or {}
+        got_type = ((cur.get("fact") or {}).get("dataType") or {}).get("type")
         ok = (("function" not in p["body"] or cur.get("function") == p["body"]["function"])
-              and ("format" not in p["body"] or _format_matches(cur.get("format"), p["body"]["format"]["values"])))
-        report.append({"name": p["name"], "ok": ok, "function": cur.get("function")})
+              and ("format" not in p["body"] or _format_matches(cur.get("format"), p["body"]["format"]["values"]))
+              and ("fact" not in p["body"] or str(got_type).lower() == p["body"]["fact"]["dataType"]["type"]))
+        report.append({"name": p["name"], "ok": ok, "function": cur.get("function"), "data_type": got_type})
     print(json.dumps({"ok": all(x["ok"] for x in report), "patched": len(todo), "verify": report}, indent=2))
     if not all(x["ok"] for x in report):
         die("read-back does not match the spec for at least one metric")
@@ -8909,6 +8968,9 @@ def build_parser():
     sp.add_argument("--spec", required=True, help="JSON file with the items")
     sp.add_argument("--dry-run", action="store_true", help="print the changes; open no changeset")
     sp.add_argument("--from-export", help="offline dry run against a model export file (export-model): no sign-in, nothing written")
+    sp.add_argument("--unverified-ok", action="store_true",
+                    help="also send what isn't confirmed live: a time attribute's rename, and an attribute's "
+                         "description written to its forms that carry their own text")
 
     sp = sub.add_parser("add-time-attributes",
         help="Time attributes (year, quarter, month, week, day intervals) on date or timestamp attributes, in one "
@@ -9027,7 +9089,10 @@ def build_parser():
              "then verify by read-back (see memory/reference_mosaic_fact_metric_aggregation.md).")
     sp.add_argument("--model-id", required=True)
     sp.add_argument("--spec", required=True,
-                    help="JSON/YAML: {presets?: {name: [format tokens]}, metrics: [{name, function?, format?}]}")
+                    help="JSON/YAML: {presets?: {name: [format tokens]}, metrics: [{name, function?, format?, "
+                         "data_type?}]}")
+    sp.add_argument("--unverified-ok", action="store_true",
+                    help="send a data_type change (not yet confirmed live)")
     sp.add_argument("--dry-run", action="store_true", help="print the diff plan; open no changeset")
     sp.add_argument("--release-locks", action="store_true",
                     help="if the changeset open hits 8004cc41 and GET /api/model/schema/lock says you own "

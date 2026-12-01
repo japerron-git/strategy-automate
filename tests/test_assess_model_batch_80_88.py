@@ -9,7 +9,9 @@ import sys as _sys
 _sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
 import _hermetic  # noqa: E402,F401  (scrub MSTR_*/proxy env, private secret store)
 
+import contextlib
 import copy
+import io
 import os
 import re
 import sys
@@ -414,3 +416,50 @@ class ConnectorSuffixRenameTests(unittest.TestCase):
         self.assertEqual(writes[0][1], "/api/model/dataModels/MID/factMetrics/F1")
         self.assertEqual(writes[0][2]["information"]["name"], "Avg Credit Score")
         self.assertTrue(any("connector's name" in n for n in notes))
+
+
+class ScratchWriteTests(unittest.TestCase):
+    """Item 92 and the phase-6 manual steps: form descriptions, a time attribute's rename, a fact metric's type."""
+
+    def setUp(self):
+        sys.path.insert(0, os.path.join(ROOT, "skills", "build-mosaic-model", "scripts"))
+        import build_mosaic
+        self.bm = build_mosaic
+        self.model = {"attributes": [
+            {"information": {"objectId": "A1", "name": "Rate Type", "description": "Old text."},
+             "forms": [{"id": "f1", "name": "ID", "description": "Old text."}, {"id": "f2", "name": "DESC"}]},
+            {"information": {"objectId": "A2", "name": "Order Date"},
+             "smartAttributes": [{"information": {"objectId": "S1", "name": "Order Month_"},
+                                  "forms": [{"id": "g1", "name": "ID"}]}]}]}
+
+    def _writes(self, items, ok=False):
+        return self.bm.rename_describe_writes(self.model, "MID", self.bm.rename_describe_items({"items": items}),
+                                              unverified_ok=ok)
+
+    def test_a_form_with_its_own_text_is_reported_or_written(self):
+        item = [{"object_type": "attribute", "current_name": "rate type", "description": "New text."}]
+        writes, notes = self._writes(item)
+        self.assertNotIn("forms", writes[0][2])
+        self.assertTrue(any("SHOW COLUMNS shows instead" in n and "Old text." in n for n in notes))
+        writes, _ = self._writes(item, ok=True)
+        self.assertEqual([f.get("description") for f in writes[0][2]["forms"]], ["New text.", None])
+
+    def test_an_applied_description_still_writes_its_shadowing_forms(self):
+        self.model["attributes"][0]["information"]["description"] = "New text."
+        item = [{"object_type": "attribute", "current_name": "rate type", "description": "New text."}]
+        self.assertEqual(self._writes(item)[0], [])
+        self.assertIn("form description", self._writes(item, ok=True)[0][0][0])
+
+    def test_a_time_attribute_rename_needs_unverified_ok(self):
+        item = [{"object_type": "attribute", "current_name": "order month___id", "new_name": "Order Month"}]
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            self._writes(item)
+        writes, _ = self._writes(item, ok=True)
+        self.assertEqual(writes[0][1], "/api/model/dataModels/MID/attributes/S1")
+        self.assertEqual(writes[0][2]["information"]["name"], "Order Month")
+
+    def test_fact_data_types(self):
+        self.assertEqual(self.bm.fact_data_type("Double"), {"type": "double", "precision": 0, "scale": 0})
+        self.assertEqual(self.bm.fact_data_type("bigint")["type"], "int64")
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            self.bm.fact_data_type("text")
