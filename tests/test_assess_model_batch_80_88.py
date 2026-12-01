@@ -439,10 +439,10 @@ class ScratchWriteTests(unittest.TestCase):
     def test_a_form_with_its_own_text_is_reported_or_written(self):
         item = [{"object_type": "attribute", "current_name": "rate type", "description": "New text."}]
         writes, notes = self._writes(item)
-        self.assertNotIn("forms", writes[0][2])
+        self.assertNotIn("_form_descriptions", writes[0][2])
         self.assertTrue(any("SHOW COLUMNS shows instead" in n and "Old text." in n for n in notes))
         writes, _ = self._writes(item, ok=True)
-        self.assertEqual([f.get("description") for f in writes[0][2]["forms"]], ["New text.", None])
+        self.assertEqual(writes[0][2]["_form_descriptions"], {"f1": "New text."})
 
     def test_an_applied_description_still_writes_its_shadowing_forms(self):
         self.model["attributes"][0]["information"]["description"] = "New text."
@@ -505,3 +505,25 @@ class ByteOrderMarkTests(unittest.TestCase):
                 fh.write('{"metrics": []}')
             self.assertEqual(bm._load_json_arg(None, path), {"metrics": []})
             self.assertEqual(am._load_json(path), {"metrics": []})
+
+
+class FormDescriptionWriteTests(unittest.TestCase):
+    def test_forms_are_read_as_tokens_and_written_whole(self):
+        sys.path.insert(0, os.path.join(ROOT, "skills", "build-mosaic-model", "scripts"))
+        import build_mosaic as bm
+        from test_build_mosaic_conditional_metric import _FakeMSTR, _Resp
+        path = "/api/model/dataModels/MID/attributes/A1"
+        forms = [{"id": "f1", "name": "ID", "description": "Old.", "expressions": [{"expression": {"tokens": [1]}}]},
+                 {"id": "f2", "name": "DESC"}]
+        fake = _FakeMSTR({("GET", path): _Resp(200, {"forms": forms}), ("PATCH", path): _Resp(200, {}),
+                          ("POST", "/api/model/changesets"): _Resp(201, {"id": "CS1"}),
+                          ("POST", "/api/model/changesets/CS1/commit"): _Resp(204)})
+        fake.patch = lambda p, **kw: fake._call("PATCH", p, **kw)
+        bm._patch_in_changeset(fake, [("attribute 'X'", path, {"information": {"name": "X", "description": "New."},
+                                                                "_form_descriptions": {"f1": "New."}})], "t")
+        get = next(kw for method, p, kw, _ in fake.calls if method == "GET" and p == path)
+        self.assertEqual(get["params"], {"showExpressionAs": "tokens"})
+        sent = next(kw for method, p, kw, _ in fake.calls if method == "PATCH")["json"]
+        self.assertEqual([f.get("description") for f in sent["forms"]], ["New.", None])
+        self.assertEqual(sent["forms"][0]["expressions"], forms[0]["expressions"])
+        self.assertNotIn("_form_descriptions", sent)

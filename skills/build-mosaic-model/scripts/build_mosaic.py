@@ -6784,6 +6784,14 @@ def _patch_in_changeset(m: MSTR, writes: list[tuple], label: str) -> None:
     cs = open_cs(m)
     try:
         for what, path, body in writes:
+            if body.get("_form_descriptions"):   # the full forms list, as tokens, with these descriptions replaced
+                cur = m.get(path, params={"showExpressionAs": "tokens"})
+                if not cur.ok:
+                    die(f"{label}: GET {what}: {format_mstr_error(cur)}")
+                texts = body["_form_descriptions"]
+                body = {k: v for k, v in body.items() if k != "_form_descriptions"}
+                body["forms"] = [{**f, "description": texts[str(f.get("id"))]} if str(f.get("id")) in texts else f
+                                 for f in (cur.json() or {}).get("forms") or []]
             if body.get("_full_put"):
                 cur = m.get(path, params={"showExpressionAs": "tokens"})
                 if not cur.ok:
@@ -7609,8 +7617,10 @@ def rename_describe_writes(model: dict, mid: str, items: list[dict], *,
             # (scratch model; the connector showed it on the __id, __start and __desc columns, no republish); a
             # rename (--unverified-ok) sends the name the same way
             body = {"information": {"description": desc, **({"name": name} if name != info["name"] else {})}}
-        if forms is not None:   # UNVERIFIED as a REST write (--unverified-ok): the full forms list, texts replaced
-            body["forms"] = forms
+        if forms is not None:   # UNVERIFIED as a REST write (--unverified-ok): the forms are read again with their
+            # expressions as tokens when written (the PATCH refuses text-only expressions, 8004ccde, 2026-12-01)
+            body["_form_descriptions"] = {str(f.get("id")): desc for f in o.get("forms") or []
+                                          if str(f.get("name") or f.get("id")) in forms_changed}
         if kind == "metric":
             body["_full_put"] = True   # a derived metric takes no PATCH: its whole body is read and PUT back
         writes.append((f"{kind} '{info['name']}': {what}",
