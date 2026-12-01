@@ -835,8 +835,19 @@ label column is listed as an attribute that no metric filters on.
   form name or objectId and sets the description with `PATCH .../attributes/<time attribute id>`
   `{"information": {"description": ...}}` (verified live 2026-11-18, probe 4 on the scratch model: read back,
   and the connector showed it on the `__id`, `__start` and `__desc` columns with no republish; re-certify).
-  Renaming a time attribute is refused (not verified; it changes every connector name of its forms).
-  `current_name` may also be an objectId.
+  A rename goes the same way, `{"information": {"name": ...}}` on its own id (verified live 2026-12-01, probe 10,
+  both ways on a scratch copy: the connector's columns became `<new name> (id)` / `(start)` / `(desc)` and
+  grouped the same counts, no republish; re-certify). Queries on the old column names stop working, so the
+  bank's SQL needs `references`. `current_name` may also be an objectId; a connector name `<name>___id` (a
+  name ending in `_`) resolves too.
+- **Descriptions analysts see (item 92, live 2026-12-01).** An attribute's forms can carry their own
+  description, and SHOW COLUMNS shows a form's text in place of the attribute's (9 of 10 described attributes
+  kept their key form's older text). `rename-describe` writes an attribute's new description to every form
+  that has other text too (the forms read as tokens and sent whole; verified live: SHOW COLUMNS then showed it,
+  the forms otherwise unchanged). get_semantics shows text the connector generates, not the model's
+  descriptions, on the tenant seen (0 of 20 verbatim; caveats dropped, two reversed): scope notes the share
+  (`notes.semantics_descriptions`), `plan --scope` warns next to description-only fixes, and
+  `check-descriptions` reads each written description back from SHOW COLUMNS and get_semantics.
 - **No change** (`actions: []`): a finding decided as "leave the model as it is" (ignore, assume correct).
   `plan` writes a note for it, not a manual step; a phase with nothing else to run gets no republish or
   re-certify, and its script only shows the notes and exits 0. A finding with no `actions` key at all still

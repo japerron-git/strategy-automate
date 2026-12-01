@@ -66,11 +66,10 @@ class WriteTests(unittest.TestCase):
         self.assertEqual(report["skipped"], ["Region: unchanged"])           # only items not written
         self.assertTrue(report["notes"] and all("time attribute" in n for n in report["notes"]))
         self.assertEqual(report["changed"], [writes[0][0]])
-        err = io.StringIO()
-        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit):
-            bm.rename_describe_writes(model, "M1", bm.rename_describe_items(
-                [{"object_type": "attribute", "current_name": "month", "new_name": "Start Month"}]))
-        self.assertIn("renaming a time attribute isn't verified", err.getvalue())
+        writes, notes = bm.rename_describe_writes(model, "M1", bm.rename_describe_items(   # verified 2026-12-01
+            [{"object_type": "attribute", "current_name": "month", "new_name": "Start Month"}]))
+        self.assertEqual(writes[0][1], f"{MP}/attributes/S1")
+        self.assertEqual(writes[0][2]["information"]["name"], "Start Month")
         writes, _ = bm.rename_describe_writes(model, "M1", bm.rename_describe_items(
             [{"object_type": "attribute", "current_name": "a1", "description": "Sales region."}]))   # by objectId
         self.assertEqual(writes[0][1], f"{MP}/attributes/A1")

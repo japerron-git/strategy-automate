@@ -26,6 +26,12 @@ Body (partial; the server keeps every field you omit):
 - A column stored as 0–100 must not use category 4, which multiplies by 100 (94.44 → "9444%"). Use Fixed with a literal suffix: `#,##0.0"%"` (preset `percent_0_100`).
 - `metricFormatType: "reserved"` was sent in May 2026 runs because a format PATCH seemed to no-op without it. The September 2026 runs patched formats without it and the change rendered. Add it only if a format PATCH reads back unchanged.
 - Function and format edits apply at query time. No republish is needed (`reference_mosaic_publish_path.md`).
+- **Data type** (verified live 2026-12-01, both ways on a scratch copy): PATCH `{"fact": {<the fact as read with
+  `?showExpressionAs=tokens`>, "dataType": {...}}}`. Read without tokens, the fact's expressions are text and
+  the PATCH fails `8004ccde` ("The tree or token is required for expression"). Studio's "Double" is stored as
+  `{"type": "float", "precision": 0, "scale": 0}`, "Big Integer" as `{"type": "int64", "precision": 8,
+  "scale": 0}`. The connector read the new type after a re-certify with no republish: an Avg of whole numbers
+  typed int64 summed to 136,916, as float to 136,916.185. `patch-fact-metrics` spec: `"data_type": "float"`.
 
 ## Picking `function`
 

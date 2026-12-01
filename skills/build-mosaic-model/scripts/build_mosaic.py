@@ -7478,8 +7478,7 @@ def _form_description_updates(o: dict, desc: str) -> tuple[list[dict] | None, li
             [str(f.get("name") or f.get("id")) for f in changed])
 
 
-def rename_describe_writes(model: dict, mid: str, items: list[dict], *,
-                           unverified_ok: bool = False) -> tuple[list[tuple], list[str]]:
+def rename_describe_writes(model: dict, mid: str, items: list[dict]) -> tuple[list[tuple], list[str]]:
     """-> (writes [(label, path, body)], notes). Already-applied items are skipped, so a rerun is harmless.
 
     A connector form name ('<attribute>__<form>', '<attribute> (<form>)') describes its attribute: a form has
@@ -7539,11 +7538,9 @@ def rename_describe_writes(model: dict, mid: str, items: list[dict], *,
                 si = sa.get("information") or {}
                 label = (f"'{cur}' is a time attribute ('{si.get('name') or sa.get('name')}', objectId "
                          f"{si.get('objectId')}) of date attribute '{(base.get('information') or {}).get('name')}'")
-                if it["new_name"] and not unverified_ok:
-                    problems.append(f"{label}: renaming a time attribute isn't verified (it changes every connector "
-                                    f"name of its forms); rename it in Studio, pass --unverified-ok, or leave "
-                                    f"new_name out")
-                    continue
+                if it["new_name"]:   # verified live 2026-12-01 (probe 10, both ways): the connector's columns follow
+                    notes.append(f"{label}: renaming it renames its connector columns ('<new name> (id)' ...): "
+                                 f"queries on the old names stop working")
                 o, via_form = sa, False
                 smart_ids.add(str(si.get("objectId") or ""))
                 notes.append(f"{label}: its description is set on it (PATCH, verified live) and the connector shows "
@@ -7596,13 +7593,9 @@ def rename_describe_writes(model: dict, mid: str, items: list[dict], *,
             continue
         forms, forms_changed = _form_description_updates(o, desc) if kind == "attribute" and w["desc"] is not None \
             else (None, [])
-        if forms is not None and not unverified_ok:
-            shown = next(str(f.get("description")) for f in o.get("forms") or []
-                         if str(f.get("name") or f.get("id")) == forms_changed[0])
-            notes.append(f"attribute '{info['name']}': form(s) {', '.join(forms_changed)} have their own description, "
-                         f"which SHOW COLUMNS shows instead of the attribute's (\"{shown[:80]}\"). --unverified-ok "
-                         f"also writes the new description to them")
-            forms = None
+        if forms is not None:   # SHOW COLUMNS shows a form's own text in place of the attribute's: write both
+            notes.append(f"attribute '{info['name']}': form(s) {', '.join(forms_changed)} carried their own description "
+                         f"(SHOW COLUMNS shows it in place of the attribute's); the new one is written to them too")
         if name == info["name"] and desc == info.get("description", "") and forms is None:
             notes.append(f"{info['name']}: unchanged")
             continue
@@ -7617,8 +7610,8 @@ def rename_describe_writes(model: dict, mid: str, items: list[dict], *,
             # (scratch model; the connector showed it on the __id, __start and __desc columns, no republish); a
             # rename (--unverified-ok) sends the name the same way
             body = {"information": {"description": desc, **({"name": name} if name != info["name"] else {})}}
-        if forms is not None:   # UNVERIFIED as a REST write (--unverified-ok): the forms are read again with their
-            # expressions as tokens when written (the PATCH refuses text-only expressions, 8004ccde, 2026-12-01)
+        if forms is not None:   # verified live 2026-12-01 (probe 10): the forms are read again with their expressions
+            # as tokens when written (the PATCH refuses text-only expressions, 8004ccde), and sent whole
             body["_form_descriptions"] = {str(f.get("id")): desc for f in o.get("forms") or []
                                           if str(f.get("name") or f.get("id")) in forms_changed}
         if kind == "metric":
@@ -7648,8 +7641,7 @@ def cmd_rename_describe(m: MSTR, args):
     if not r.ok:
         die(f"export model: {format_mstr_error(r)}")
     model = (r.json().get("model") or [{}])[0]
-    writes, notes = rename_describe_writes(model, args.model_id, items,
-                                           unverified_ok=bool(getattr(args, "unverified_ok", False)))
+    writes, notes = rename_describe_writes(model, args.model_id, items)
     for n in notes:
         print(f"  = {n}", file=sys.stderr)
     for w in writes:
@@ -7977,7 +7969,8 @@ def cmd_patch_fact_metrics(m: MSTR, args):
                  "data_type": "double"}]
 
     data_type (float = Studio's Double | double | int64 = Big Integer | integer) sets the fact's `dataType` (an average of whole numbers typed int64
-    truncates: SUM showed 136,916 for 136,916.185). UNVERIFIED as a REST write: needs --unverified-ok.
+    truncates: SUM showed 136,916 for 136,916.185). Verified live 2026-12-01 both ways; re-certify after, no
+    republish.
 
     Logs in WITHOUT the identity token (memory/feedback_mosaic_identity_token_
     privilege_downgrade.md). See memory/reference_mosaic_fact_metric_aggregation.md.
@@ -8017,10 +8010,8 @@ def cmd_patch_fact_metrics(m: MSTR, args):
         if it.get("data_type"):
             dt = fact_data_type(str(it["data_type"]))
             have = ((cur.get("fact") or {}).get("dataType") or {})
-            if str(have.get("type") or "").lower() != dt["type"]:
-                _require_unverified_ok(args, "patch-fact-metrics data_type",
-                                       "a fact metric's data type change by PATCH has not been confirmed live.")
-                body["fact"] = {**(cur.get("fact") or {}), "dataType": dt}
+            if str(have.get("type") or "").lower() != dt["type"]:   # verified live 2026-12-01 (probe 10, both ways):
+                body["fact"] = {**(cur.get("fact") or {}), "dataType": dt}   # SUM reads the new type, no republish
         plan.append({"name": info["name"], "id": info["objectId"],
                      "function": f"{cur.get('function')}→{body['function']}" if "function" in body else cur.get("function"),
                      "format": "change" if "format" in body else "ok",
@@ -8981,9 +8972,6 @@ def build_parser():
     sp.add_argument("--spec", required=True, help="JSON file with the items")
     sp.add_argument("--dry-run", action="store_true", help="print the changes; open no changeset")
     sp.add_argument("--from-export", help="offline dry run against a model export file (export-model): no sign-in, nothing written")
-    sp.add_argument("--unverified-ok", action="store_true",
-                    help="also send what isn't confirmed live: a time attribute's rename, and an attribute's "
-                         "description written to its forms that carry their own text")
 
     sp = sub.add_parser("add-time-attributes",
         help="Time attributes (year, quarter, month, week, day intervals) on date or timestamp attributes, in one "
@@ -9104,8 +9092,6 @@ def build_parser():
     sp.add_argument("--spec", required=True,
                     help="JSON/YAML: {presets?: {name: [format tokens]}, metrics: [{name, function?, format?, "
                          "data_type?}]}")
-    sp.add_argument("--unverified-ok", action="store_true",
-                    help="send a data_type change (not yet confirmed live)")
     sp.add_argument("--dry-run", action="store_true", help="print the diff plan; open no changeset")
     sp.add_argument("--release-locks", action="store_true",
                     help="if the changeset open hits 8004cc41 and GET /api/model/schema/lock says you own "

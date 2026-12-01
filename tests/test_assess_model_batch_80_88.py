@@ -432,31 +432,26 @@ class ScratchWriteTests(unittest.TestCase):
              "smartAttributes": [{"information": {"objectId": "S1", "name": "Order Month_"},
                                   "forms": [{"id": "g1", "name": "ID"}]}]}]}
 
-    def _writes(self, items, ok=False):
-        return self.bm.rename_describe_writes(self.model, "MID", self.bm.rename_describe_items({"items": items}),
-                                              unverified_ok=ok)
+    def _writes(self, items):
+        return self.bm.rename_describe_writes(self.model, "MID", self.bm.rename_describe_items({"items": items}))
 
-    def test_a_form_with_its_own_text_is_reported_or_written(self):
+    def test_a_form_with_its_own_text_gets_the_description_too(self):
         item = [{"object_type": "attribute", "current_name": "rate type", "description": "New text."}]
         writes, notes = self._writes(item)
-        self.assertNotIn("_form_descriptions", writes[0][2])
-        self.assertTrue(any("SHOW COLUMNS shows instead" in n and "Old text." in n for n in notes))
-        writes, _ = self._writes(item, ok=True)
         self.assertEqual(writes[0][2]["_form_descriptions"], {"f1": "New text."})
+        self.assertTrue(any("carried their own description" in n for n in notes))
 
     def test_an_applied_description_still_writes_its_shadowing_forms(self):
         self.model["attributes"][0]["information"]["description"] = "New text."
         item = [{"object_type": "attribute", "current_name": "rate type", "description": "New text."}]
-        self.assertEqual(self._writes(item)[0], [])
-        self.assertIn("form description", self._writes(item, ok=True)[0][0][0])
+        self.assertIn("form description", self._writes(item)[0][0][0])
 
-    def test_a_time_attribute_rename_needs_unverified_ok(self):
+    def test_a_time_attribute_rename_goes_on_its_own_id(self):
         item = [{"object_type": "attribute", "current_name": "order month___id", "new_name": "Order Month"}]
-        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
-            self._writes(item)
-        writes, _ = self._writes(item, ok=True)
+        writes, notes = self._writes(item)
         self.assertEqual(writes[0][1], "/api/model/dataModels/MID/attributes/S1")
         self.assertEqual(writes[0][2]["information"]["name"], "Order Month")
+        self.assertTrue(any("renames its connector columns" in n for n in notes))
 
     def test_fact_data_types(self):
         self.assertEqual(self.bm.fact_data_type("Double"), {"type": "double", "precision": 0, "scale": 0})
