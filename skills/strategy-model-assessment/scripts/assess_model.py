@@ -588,6 +588,9 @@ def scope_model(runner: Runner, project: str, model: str, *, profile: bool = Tru
     bad = unqueryable_attributes(semantics["attributes"])
     if bad:
         out["notes"]["unqueryable_attributes"] = bad
+    passed = semantics_descriptions(semantics, export)
+    if passed:
+        out["notes"]["semantics_descriptions"] = passed
     out["anchor"] = choose_anchor(runner, project, model, semantics["metrics"], where, profile_batch)
     reused = reuse_fact_structure(out, reuse_from) if reuse_from and not export else None
     out.update(reused or fact_structure(runner, project, out, export=export, where=where, reach=reach, log=log))
@@ -617,6 +620,33 @@ def connector_spelling(name: str) -> str | None:
     is then read as 'month (_id)', seen 2026-11-24); its plain form '<attribute> (<form>)' works."""
     m = re.match(r"^(?P<base>.*_)__(?P<form>[^_]\w*)$", name)
     return f"{m.group('base')} ({m.group('form')})" if m else None
+
+
+def semantics_descriptions(semantics: dict, export: dict | None) -> dict[str, Any] | None:
+    """How many of the model's own descriptions (export) get_semantics shows verbatim. A connector can show
+    generated text instead (seen 2026-12-01: 0 of 20), so a description is then a weak fix for a caveat."""
+    model = _export_model(export)
+    if not model:
+        return None
+    own = {}
+    for kind in ("attributes", "factMetrics", "metrics"):
+        for o in model.get(kind) or []:
+            info = o.get("information") or {}
+            if str(info.get("description") or "").strip():
+                own[str(info.get("name") or "").casefold()] = _norm_text(info["description"])
+    listed = {}
+    for sec in ("attributes", "metrics"):
+        for e in semantics.get(sec) or []:
+            listed.setdefault(_base_name(e["name"]), _norm_text(e.get("description") or ""))
+            listed.setdefault(_DEDUP_SUFFIX.sub("", e["name"].casefold()), _norm_text(e.get("description") or ""))
+    both = [n for n in own if n in listed]
+    if not both:
+        return None
+    verbatim = sum(1 for n in both if own[n] and own[n] in listed[n])
+    return {"compared": len(both), "verbatim": verbatim,
+            "note": ("get_semantics shows the model's descriptions" if verbatim >= 0.8 * len(both) else
+                     "get_semantics shows its own text for most descriptions: a caveat written only in a description "
+                     "may not reach analysts there (SHOW COLUMNS shows the model's text)")}
 
 
 def unqueryable_attributes(attrs: list[dict]) -> list[dict[str, Any]]:
@@ -2218,6 +2248,86 @@ def _semantics_text(runner: Runner, project: str, model: str) -> str | None:
     if reply.get("isError"):
         return None
     return tool_text(reply)
+
+
+def _norm_text(t: str) -> str:
+    return re.sub(r"\s+", " ", str(t or "").replace("\u2019", "'")).strip().casefold()
+
+
+def _missing_sentences(want: str, got: str) -> list[str]:
+    """Sentences of `want` whose content words (4+ letters) are mostly absent from `got`: a caveat dropped by a
+    paraphrase."""
+    have = set(re.findall(r"[a-z0-9]{4,}", _norm_text(got)))
+    out = []
+    for sent in re.split(r"(?<=[.;!?])\s+", str(want or "").strip()):
+        words = set(re.findall(r"[a-z0-9]{4,}", _norm_text(sent)))
+        if words and len(words & have) < 0.5 * len(words):
+            out.append(sent.strip())
+    return out
+
+
+def description_readback(items: list[dict], show_rows: list[dict] | None, semantics: dict | None) -> list[dict]:
+    """What analysts see of each description a change wrote (item 92). SHOW COLUMNS: "verbatim" when every
+    column of the object shows it, "form_text" when a form shows its own text instead (an attribute's forms can
+    carry one), "missing" when no column shows it. get_semantics: "verbatim", or "paraphrased" with the
+    sentences whose words it lost (seen 2026-12-01: 0 of 20 descriptions verbatim; caveats dropped, two reversed).
+    items: [{object_type, name, description}] (rename_describe items: the new name when there is one)."""
+    comments = []
+    for r in show_rows or []:
+        raw = r.get("Comment") or r.get("comment") or ""
+        try:
+            c = json.loads(raw) if str(raw).strip().startswith("{") else {"description": raw}
+        except ValueError:
+            c = {"description": raw}
+        comments.append({"column": str(r.get("Column") or r.get("column") or ""), **c})
+    sem = {}
+    for sec in ("attributes", "metrics"):
+        for e in (semantics or {}).get(sec) or []:
+            sem.setdefault(_base_name(e["name"]), e.get("description") or "")
+            sem.setdefault(e["name"].casefold(), e.get("description") or "")
+    out = []
+    for it in items:
+        if it.get("description") is None:
+            continue
+        name = str(it.get("new_name") or it.get("current_name") or it.get("name") or "")
+        want = _norm_text(it["description"])
+        if it.get("object_type") == "attribute":
+            cols = [c for c in comments if str(c.get("attributeName") or "").casefold() == name.casefold()
+                    or _base_name(c["column"]) == name.casefold()]
+        else:
+            cols = [c for c in comments if c["column"].casefold() == name.casefold()]
+        shown = {c["column"]: c.get("description") or "" for c in cols}
+        # a metric's comment is its description, a newline, its formula: contained, not equal
+        other = {k: v for k, v in shown.items() if want not in _norm_text(v)}
+        verdict = "missing" if not shown else "verbatim" if not other else "form_text"
+        sd = sem.get(name.casefold(), sem.get(_base_name(name)))
+        entry = {"object_type": it.get("object_type"), "name": name, "show_columns": verdict}
+        if other:
+            entry["shown_instead"] = {k: v[:160] for k, v in list(other.items())[:4]}
+        if sd is None:
+            entry["get_semantics"] = "not_listed"
+        elif want and want in _norm_text(sd):
+            entry["get_semantics"] = "verbatim"
+        else:
+            entry["get_semantics"] = "paraphrased"
+            entry["lost_in_get_semantics"] = _missing_sentences(it["description"], sd)
+        out.append(entry)
+    return out
+
+
+def check_descriptions(runner: Runner, project: str, model: str, items: list[dict]) -> dict[str, Any]:
+    """Two calls: SHOW COLUMNS and get_semantics; description_readback() of each item."""
+    res = _execute(runner, project, f'SHOW COLUMNS FROM "{model}"', 5000)
+    text = _semantics_text(runner, project, model)
+    rows = res.get("rows") if res.get("ok") else None
+    checked = description_readback(items, rows, parse_semantics(text) if text else None)
+    counts: dict[str, dict[str, int]] = {"show_columns": {}, "get_semantics": {}}
+    for c in checked:
+        for k in counts:
+            counts[k][c[k]] = counts[k].get(c[k], 0) + 1
+    pending = bool(res.get("pending")) or text is None
+    return {"version": 1, "model": model, "checked": checked, "counts": counts, "pending": pending,
+            **({"error": str(res.get("error") or "")[:300]} if not res.get("ok") and not res.get("pending") else {})}
 
 
 def model_description_cost(runner: Runner, project: str, model: str, text: str | None = None) -> dict[str, int] | None:
@@ -7012,6 +7122,16 @@ def build_plan(findings_doc: dict, *, model_id: str = "", statuses: tuple[str, .
                 files[path] = {k: args[k] for k in ("presets", "metrics") if k in args}
                 a["args"] = {**args, "spec": path}
 
+    passed = ((scope or {}).get("notes") or {}).get("semantics_descriptions") or {}
+    if passed and passed.get("verbatim", 0) < 0.8 * passed.get("compared", 1):
+        described = sorted({f["id"] for f in ordered for a in f.get("actions") or [] if a.get("kind") == "rename_describe"
+                            and any((i or {}).get("description") for i in (a.get("args") or {}).get("items") or [])})
+        if described:
+            warnings.append(f"{', '.join(described)}: get_semantics showed {passed['verbatim']} of {passed['compared']} of "
+                            f"this model's descriptions verbatim (scope notes), so a caveat that lives only in a "
+                            f"description may not reach analysts; SHOW COLUMNS shows it. Where a caveat must reach "
+                            f"them, prefer a name, a hidden object or a guided metric too. verify-changes reads the "
+                            f"descriptions back (check-descriptions)")
     for f in ordered:   # item 91: a count the dry run would refuse (several fact tables, no base metric)
         for a in f.get("actions") or []:
             if a.get("kind") == "create_conditional_metric":
@@ -7750,6 +7870,14 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--findings", required=True)
     sp.add_argument("--from", dest="sources", action="append", required=True, help="references or join-paths output")
 
+    sp = sub.add_parser("check-descriptions",
+                        help="read back the descriptions a change wrote: SHOW COLUMNS and get_semantics (2 calls)")
+    sp.add_argument("--project", required=True)
+    sp.add_argument("--model", required=True)
+    sp.add_argument("--spec", required=True,
+                    help="a rename_describe spec ({items: [{object_type, current_name, new_name?, description}]})")
+    sp.add_argument("--out", required=True)
+
     sp = sub.add_parser("plan", help="order approved findings into phases with commands and test plans")
     sp.add_argument("--findings", required=True)
     sp.add_argument("--out", required=True)
@@ -7984,6 +8112,12 @@ def _live(args: argparse.Namespace, runner: Callable[[], Runner], log: Callable[
                           "findings": [f["id"] for f in out["findings"]],
                           **({"earlier_findings": out["earlier_findings"]} if args.findings else {})}, indent=2))
         return _pending(runner)
+    if args.cmd == "check-descriptions":
+        spec = _load_json(args.spec)
+        out = check_descriptions(runner(), args.project, args.model, spec.get("items") if isinstance(spec, dict) else spec)
+        _write_json(args.out, out)
+        print(json.dumps({"ok": not out.get("error"), "counts": out["counts"], "out": args.out}, indent=2))
+        return 3 if _pending(runner) else 0
     if args.cmd == "lookups":
         scope = _load_json(args.scope)
         rel = _load_json(args.relationships) if args.relationships else None
@@ -8021,7 +8155,7 @@ def _live(args: argparse.Namespace, runner: Callable[[], Runner], log: Callable[
     return 2
 
 
-LIVE_COMMANDS = ("scope", "run", "relationships", "roles", "probe", "lookups", "join-paths")   # commands that query the model
+LIVE_COMMANDS = ("scope", "run", "relationships", "roles", "probe", "lookups", "join-paths", "check-descriptions")   # commands that query the model
 
 
 def _pending(runner: Callable[[], Runner]) -> bool:

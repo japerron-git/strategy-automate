@@ -463,3 +463,31 @@ class ScratchWriteTests(unittest.TestCase):
         self.assertEqual(self.bm.fact_data_type("bigint")["type"], "int64")
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
             self.bm.fact_data_type("text")
+
+
+class DescriptionReadbackTests(unittest.TestCase):
+    """Item 92: what analysts see of a written description."""
+
+    ITEMS = [{"object_type": "attribute", "current_name": "Rate Type", "description": "Fixed or variable. Every row is Fixed."},
+             {"object_type": "fact_metric", "current_name": "orders", "description": "Number of orders. Read with SUM() only."},
+             {"object_type": "attribute", "current_name": "Region", "description": "Sales region."}]
+    ROWS = [{"Column": "rate type", "Comment": '{"description":"Older form text.","keyForm":true,"attributeName":"Rate Type","form":"ID"}'},
+            {"Column": "orders", "Comment": '{"description":"Number of orders. Read with SUM() only.\\ncount(T.ID)","factMetric":true}'}]
+    SEM = {"attributes": [{"name": "rate type", "description": "Identifies the rate structure."}],
+           "metrics": [{"name": "orders", "description": "Contains a count of orders placed."}]}
+
+    def test_verdicts(self):
+        by = {r["name"]: r for r in am.description_readback(self.ITEMS, self.ROWS, self.SEM)}
+        self.assertEqual((by["Rate Type"]["show_columns"], by["Rate Type"]["get_semantics"]), ("form_text", "paraphrased"))
+        self.assertEqual(by["Rate Type"]["shown_instead"], {"rate type": "Older form text."})
+        self.assertEqual(by["orders"]["show_columns"], "verbatim")
+        self.assertEqual(by["orders"]["lost_in_get_semantics"], ["Read with SUM() only."])
+        self.assertEqual((by["Region"]["show_columns"], by["Region"]["get_semantics"]), ("missing", "not_listed"))
+
+    def test_scope_notes_whether_get_semantics_passes_descriptions(self):
+        export = {"model": {"attributes": [{"information": {"name": "Rate Type", "description": "Fixed or variable."}}],
+                            "factMetrics": [{"information": {"name": "Orders", "description": "Number of orders."}}]}}
+        sem = {"attributes": [{"name": "rate type", "description": "Fixed or variable."}],
+               "metrics": [{"name": "orders", "description": "Contains a count."}]}
+        self.assertEqual(am.semantics_descriptions(sem, export)["verbatim"], 1)
+        self.assertIn("own text", am.semantics_descriptions(sem, export)["note"])
