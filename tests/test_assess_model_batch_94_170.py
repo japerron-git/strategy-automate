@@ -242,6 +242,10 @@ class FilterGapTests(unittest.TestCase):
         self.assertIn("up to 6 Year values", f["evidence"]["observed"])
         doc = {"findings": [{"id": "J-filter-year", "checks": [{"command": "probe"}]}]}
         self.assertEqual(am.resolved_findings(doc, out["findings"], command="probe")["still_present"], ["J-filter-year"])
+        mine = {"findings": [{"id": i, "source": "probe", "checks": [{"command": "join-paths"}]}
+                             for i in ("J-filter-year", "J-filter-gone")]}
+        self.assertEqual(am.resolved_findings(mine, out["findings"], command="probe"),
+                         {"resolved": [], "still_present": ["J-filter-year"], "not_checked": ["J-filter-gone"]})
         asked = [q for q in runner.calls if "COUNT(DISTINCT" in q and " AS m0" in q or "MAX(n0)" in q]
         self.assertTrue(asked and all("ORDER BY 1 LIMIT" in q for q in asked))
 

@@ -4011,6 +4011,11 @@ def resolved_findings(findings_doc: dict, current: list[dict],
     out: dict[str, list[str]] = {"resolved": [], "still_present": [], "not_checked": []}
     for f in findings_doc.get("findings") or []:
         named = any(c.get("command") == command for c in f.get("checks") or [])
+        if not named and command == "probe" and f.get("source") == "probe":
+            # probe's own filter findings name join-paths as their check (one id for both): raised again, it is still
+            # there; not raised, this run may not have tested it
+            out["still_present" if f["id"] in now else "not_checked"].append(f["id"])
+            continue
         if not named and (command != "join-paths" or f.get("source") not in ("join-paths", "references")):
             continue
         rel = _relationship_check(f)
