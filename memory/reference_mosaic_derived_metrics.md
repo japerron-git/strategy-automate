@@ -296,8 +296,10 @@ value (no per-entity aggregation). Use rule 4 instead.
 "form":{"objectId":"45C11FA478E745FEA08D781CEA190FE5","subType":"attribute_form_system"},
 "parameters":[{"parameterType":"constant","constant":{"type":"date","value":"2026-01-01"}}, {... "2026-12-31"}]}}`;
 `greater_equal` takes one parameter. `create-conditional-metric --range <attribute> between <from> <to>` (or ge, gt,
-le, lt, eq) writes it. Not yet verified live: the REST create itself, the other operators and number constants (the
-dry run lists those under `not_yet_verified_live`).
+le, lt, eq) writes it. Verified live (2026-12-15, one tenant: created through REST, equal to a WHERE in SQL, shown
+without a republish): between, ge, gt and le on dates; between and eq on integers; two ranges ANDed; a range with an
+element list; and a range on an attribute of another table, which filters through the entity both tables share. The
+dry run lists any other pair under `not_yet_verified_live`.
 
 **6c. Don't Sum a count.** A fact metric whose own function is count (over a key column) must be counted again:
 `Sum({Count Metric})` reads blank in every group, and a ratio over it reads 0, which looks like an answer (live
@@ -310,7 +312,8 @@ assessment saw SUM of a count fact metric read 1 per group inside a filtered sub
 **6d. A level must hold the value's whole grain.** With a value stored per customer and survey, `Max(...)
 {~+,[Customer]+}` takes the largest value and the largest weight across surveys separately, so a weighted average is
 wrong in any report that doesn't split by survey (live 2026-12-10: 86.3 against 83.3 in SQL; per survey both were
-right, so tests that filter one survey pass). `{~+,[Customer]+,[Survey]+}` matched SQL in every shape.
+right, so tests that filter one survey pass). `{~+,[Customer]+,[Survey]+}` matched SQL in every shape, also when
+written by `create-weighted-average` with two `--entity-attribute` (2026-12-15).
 
 **7. Compound join type.** Tree compounds accept `"formulaJoinType": "outer"` in the POST/PUT body (read-back
 shows `formulaJoinType`; the default is `default`). With the default, a row whose operand has no data

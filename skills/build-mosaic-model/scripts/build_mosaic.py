@@ -5703,11 +5703,12 @@ def _element_list_predicate(attribute: dict, elements: list[str]) -> dict:
                 "function": "in"}}
 
 
-# A range on an attribute's ID form, as Studio saves it inside a metric (read back 2026-12-12 and 2026-12-14:
-# `between` and `greater_equal` with date constants; the other operators are the same predicate's documented names).
+# A range on an attribute's ID form, as Studio saves it inside a metric (read back 2026-12-12 and 2026-12-14). The
+# pairs in RANGE_VERIFIED were created by this command and read the same as a WHERE in SQL (live 2026-12-15).
 RANGE_FUNCTIONS = {"between": "between", "ge": "greater_equal", "gt": "greater", "le": "less_equal", "lt": "less",
                    "eq": "equals"}
-RANGE_VERIFIED = ("between", "greater_equal")   # with date constants
+RANGE_VERIFIED = {("between", "date"), ("greater_equal", "date"), ("greater", "date"), ("less_equal", "date"),
+                  ("between", "int32"), ("equals", "int32")}
 _RANGE_SYMBOLS = {">=": "ge", ">": "gt", "<=": "le", "<": "lt", "=": "eq"}
 _RANGE_TYPES = {"date": "date", "integer": "number", "int32": "number", "int64": "number", "big_decimal": "number",
                 "decimal": "number", "numeric": "number", "double": "number", "float": "number"}
@@ -5781,7 +5782,7 @@ def unverified_ranges(predicates: list[dict]) -> list[str]:
     for p in predicates:
         tree = p["predicateTree"]
         kinds = {x["constant"]["type"] for x in tree["parameters"]}
-        if tree["function"] not in RANGE_VERIFIED or kinds != {"date"}:
+        if any((tree["function"], k) not in RANGE_VERIFIED for k in kinds):
             out.append(f"{tree['attribute']['name']} {tree['function']} ({', '.join(sorted(kinds))})")
     return out
 
