@@ -281,7 +281,22 @@ Aggregates of fact metrics run on the fact. So:
   as parent of its own table's row key that the fact maps (the coarsest when it sits on several tables: a year on
   a daily and a monthly table goes to the month). Probe turns each into `J-filter-<attribute>` (join-paths' id);
   a calendar filter test that passes overrides the prediction and is reported. `check --bank` warns on a WHERE
-  on such an attribute (two failed questions of the first model were exactly those).
+  on such an attribute (two failed questions of the first model were exactly those), only when the query reads a
+  metric of a fact the attribute can't filter (a saved bank of 285 questions: 35 warnings before, 1 after, the
+  right one).
+- **A proposed parent is tested before it is proposed** (a multi-fact model, live 2026-12-09 to 15). Being on the
+  same table doesn't make an attribute a parent of its key: with several values per key, a one_to_many
+  relationship makes the filter "work" and return every row of any key that has the value. More values than the
+  child rules it out with no query; else probe asks the most parent values one child has (one query per child).
+  What fails is one low finding, `J-partial-filters` (`covers` lists the J-filter ids): the fact is stored at
+  another grain, so describe it. A path through a many_to_many relationship only is a note to test (it applied in
+  the one case tried).
+- **Time attributes can stop a date's filter** (one tenant, live 2026-12-09, three dates; not seen or ruled out
+  elsewhere). A date that is a declared parent of an entity, on a table with several rows per entity, filters other
+  facts through that entity. After time attributes were added to it, `WHERE <date> ...` left the other facts'
+  metrics unfiltered, with no error; removing them restored it, hiding them didn't. Dates on tables with one
+  row per entity kept filtering. `scope --model-export` lists such dates
+  (`export_checks.dates_filtering_through_an_entity`) and `plan --scope` warns on `add_time_attributes`.
 - **Conditional metrics that ignore the report's filter** (verified live 2026-11-24 and 2026-11-30 on two
   models, 7 of 7 metrics): in the export a conditional metric's condition reads `<[%Filter 1%];+>` or
   `<[%Filter 1%]>`. With `;+` a WHERE on another attribute applied; without it the metric returned its
@@ -352,7 +367,9 @@ Resolved:
   datasets; publish reloads from the existing source), so the reload stays manual. The phase script
   exports the model before and after it (a lookup reload or the phase-1 source rebuild) and runs
   `relationship-diff`, which stops the script when a
-  relationship was lost and lists the actions that restore it.
+  relationship was lost and lists the actions that restore it, or when one changed type
+  (`--stop-on-type-change`). It also lists status changes (`relationshipStatus`: Mosaic marks a relationship
+  `invalid` at the next Studio publish; an export taken right after a REST write has none).
 - *Which export and scope each output used:* `lookups`, `join-paths`, `probe` and `roles` record
   `sources` (file name and a short hash); the workbook shows them, warns when outputs were made from
   different exports, and marks a lookup "out of date" when its table is no longer in the model.
@@ -411,7 +428,10 @@ Resolved:
   actions, publish/certify and description-only `rename_describe`, `scope --reuse-profiles
   <scope_round<N-1>.json>` keeps last round's profiles for attributes with the same name and type, and
   `join-paths --phases` carries the previous join_paths.json forward (`carried`) when no attribute it would
-  test is new (`--always` re-runs). A data reload between rounds isn't seen in such a round.
+  test is new (`--always` re-runs); with none to carry it runs nothing and says so (`not_run`). Pass `--plan
+  <the applied change_plan.json>` to both: its steps say what ran, where the findings also list declined ones,
+  other rounds and renames the plan moved to another phase. A data reload between rounds isn't seen in such a
+  round.
 - *Renamed time attributes (seen 2026-11-18):* `month__id` with a timestamp `month__start` beside it is a
   Studio time attribute, not a date stored as a number, whatever its description says ("coded yyyyMM").
   It belongs to the date its description names, or to the model's only date. Maturity and the
@@ -674,7 +694,8 @@ each round (assessment and every verification) tests two outcomes:
   count first; a lost relationship is proposed back
   with its table. Findings from checks carry `checks` instead of tests: the next run lists them under
   `earlier_findings.resolved` (verified) or `still_present` (failed), and `add-findings` updates an
-  unanswered one's proposal but never an answered one. A raw fact
+  unanswered one's proposal but never an answered one. While replies are missing, neither join-paths nor probe
+  lists earlier findings (one not raised yet would read as resolved), and join_paths.json says `incomplete`. A raw fact
   metric names a table before its column; `Sum({Other Metric})` is derived and never an anchor. Exports
   keep fact-metric expressions under `fact` and relationships under `hierarchy.relationships`. With the export it also checks which tables each attribute reaches and compares the declared
   relationships with the last round (lost ones are findings). In a model with several fact tables an
@@ -844,10 +865,24 @@ label column is listed as an attribute that no metric filters on.
   description, and SHOW COLUMNS shows a form's text in place of the attribute's (9 of 10 described attributes
   kept their key form's older text). `rename-describe` writes an attribute's new description to every form
   that has other text too (the forms read as tokens and sent whole; verified live: SHOW COLUMNS then showed it,
-  the forms otherwise unchanged). get_semantics shows text the connector generates, not the model's
-  descriptions, on the tenant seen (0 of 20 verbatim; caveats dropped, two reversed): scope notes the share
-  (`notes.semantics_descriptions`), `plan --scope` warns next to description-only fixes, and
-  `check-descriptions` reads each written description back from SHOW COLUMNS and get_semantics.
+  the forms otherwise unchanged).
+- **Caveats and their carriers (live 2026-12-01/02).** On some models get_semantics serves text the connector
+  generates, rewritten when the model is published, that drops or reverses caveats (0 of 20 verbatim); a copy
+  of the same model in the same project passed every description through word for word. So it is detected per
+  model, never assumed: `scope --model-export` compares the two (`notes.semantics_descriptions`, with the
+  `rewritten` names); without the export it isn't checked, and `plan` says so. Names reach readers word for word
+  either way. On such a model each planned description that states a caveat (how not to read it: only, not,
+  excludes, use ..., or a function to read it with) needs a `carrier` on its `rename_describe` item, or a list of
+  them: `{"kind": "name"}` (the item's name says it), `{"kind": "metric", "metric": "<name>"}` (a metric
+  that is right however it is used) or `{"kind": "show_columns_only"}` (decided: only SHOW COLUMNS readers get
+  it). `"caveat": "<part of the sentence>"` limits one to a sentence. `plan --scope` lists every caveat under
+  `caveats`, warns on those `without_carrier` and refuses a carrier that names no metric; `check-descriptions` reads
+  the descriptions and the carriers back (`reached`, `missing`, `show_columns_only`) and lists a caveat the
+  rewrite dropped with no carrier under `needs_carrier`.
+- **Planning a finding again.** `plan` leaves out the actions of an approved or modified finding whose phase is in
+  its `applied_phases`, and any rename that already ran ahead of the phase that took its name (run again, it would
+  rename the new object). It names what it left out. A rework that changes something in an applied phase marks
+  that action `"reapply": true`.
 - **No change** (`actions: []`): a finding decided as "leave the model as it is" (ignore, assume correct).
   `plan` writes a note for it, not a manual step; a phase with nothing else to run gets no republish or
   re-certify, and its script only shows the notes and exits 0. A finding with no `actions` key at all still
@@ -909,13 +944,17 @@ source) runs `add-source-table` instead of joining the phase's CSV checklist: `k
 `key_column`, `new_attributes` (matched to columns by letters and digits); no `new_forms` or `extends_table`
 yet. The key's type is checked by the command, so no retype step follows.
 `args` use the CLI option names without dashes (`source_metric`, `count_attribute`, `base_metric`,
-`attribute`, `elements`, `and` as a list of lists, `level_rule`, `level_attribute`, `formula`,
+`attribute`, `elements`, `and` as a list of lists, `ranges` as a list of `[attribute, between, from, to]` or
+`[attribute, ge | gt | le | lt | eq, value]`, `level_rule`, `level_attribute`, `formula`,
 `join`, `format`, `description`, `replace`, `kind`, `object_id`, `json_file`, `spec`; for
 `add_lookup_table`: `csv`, `key_attribute`, `new_attributes`, `new_forms`; for `change_column_type`:
 `column`, `type`, `date_format`, `table`; for `source_change`: `table`, `column`, `change`; for
 `wire_relationships`: `relationships`; for `create_formula_attribute`: see above; for `rename_describe`: `items`; for `patch_fact_metrics`: `spec` or inline `metrics` / `presets`; for `create_level_metric`: `name`, `source_metric`, `entity_attribute`, `inner`, `outer`;
 for `create_weighted_average`: `name`, exactly one of `value_attribute` / `value_metric`, `weight_metric`,
-`entity_attribute`, `numerator_name`, `denominator_name`).
+`entity_attribute`, `numerator_name`, `denominator_name`). `entity_attribute` takes a list when the value is stored
+per combination (customer and survey). `patch_model_object` takes its request as `body`: `plan` writes it into the
+bundle, copies in a `json_file` from elsewhere and refuses one that doesn't exist; `object_name` names the object at
+the prompt. A re-plan without `--bundle-dir` stays in the previous plan's folder.
 `replace: true` rewrites the derived metric of the same name in place, keeping its objectId. Only
 `create_conditional_metric` and `create_compound_metric` take it (`plan` reports it as a problem on any other
 kind); without it an existing name stops the step, dry run included.

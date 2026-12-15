@@ -98,6 +98,8 @@ class _AnyRunner:
     """Answers any query with one plausible row (three for a grouped one): enough for probe to run end to end.
     Records the SQL."""
 
+    parents = "1"   # how many values of a proposed parent one child value has
+
     def __init__(self):
         self.calls = []
 
@@ -111,7 +113,7 @@ class _AnyRunner:
         if " AS g," in outer:
             return _table([cols, ["a"] + ["1"] * (len(cols) - 1), ["b"] + ["2"] * (len(cols) - 1),
                            ["c"] + ["3"] * (len(cols) - 1)])
-        return _table([cols, ["10"] * len(cols)])
+        return _table([cols, [self.parents if re.fullmatch(r"m\d+", c) else "10" for c in cols]])
 
 
 class ExportFilterPathTests(unittest.TestCase):

@@ -168,7 +168,8 @@ says why, and a filter that fails (a date compared with text) is reported once. 
 (year, quarter, month, week, day, date, period) is also filtered on one value and compared with that value's
 group: an ignored filter is a finding with join-paths' id (`J-filter-<attribute>`; `--no-calendar-filters`
 skips it). `--cross-check [N]` asks the full value lists of a sample (default 8, flagged attributes first) to
-compare with the one-row checks. Each confirmed warning is a finding. After a phase, probe only what it touched:
+compare with the one-row checks. Attributes that can't filter a fact and that no relationship would fix are one low
+finding (`J-partial-filters`). Each confirmed warning is a finding. After a phase, probe only what it touched:
 `--changed-since <previous scope.json> --findings findings.json --phases <N>`.
 
 ### 1b4. Join paths → `join_paths.json`
