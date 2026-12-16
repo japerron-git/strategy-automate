@@ -6758,40 +6758,68 @@ def action_label(f: dict, a: dict) -> str:
     return f"phase {action_phase(f, a)} {a.get('kind')}" + (f" '{name}'" if name else "")
 
 
-def not_yet_applied(f: dict) -> tuple[dict | None, list[dict]]:
-    """(the finding with only the actions still to run, the actions left out) for an approved or modified finding.
-    Its actions in a phase of `applied_phases` are in the model already: running them again renames or creates
-    over what they made. A rework that must change an applied phase marks that action `"reapply": true`. None
-    when nothing is left."""
-    done = applied_phase_set(f)
+def scope_names(scope: dict | None) -> set[str] | None:
+    """Names of the model's attributes and metrics, casefolded, '__form' and dedup suffixes off; None with no scope.
+    'orders (2026)' stays itself: it says nothing about an object named 'orders'."""
+    if not scope:
+        return None
+    listed = [str(o.get("name") or "").casefold().split("__", 1)[0] for k in ("attributes", "metrics")
+              for o in scope.get(k) or []]
+    return {n for x in listed for n in (x, _DEDUP_SUFFIX.sub("", x)) if n} or None
+
+
+def applied_state(f: dict, a: dict, names: set[str] | None) -> str:
+    """'applied', 'to run' or 'unclear' for an action of an approved or modified finding. The phase alone can't say:
+    a rework keeps actions that ran in an applied phase and can add new ones to that same phase. Marks decide
+    first (`"applied": true`, `"reapply": true`); then whether the model has the object a create makes. A create with
+    `replace` writes its object in place, so it runs. rename_describe is decided item by item (settle_renames)."""
+    args = a.get("args") or {}
+    if a.get("reapply") is True or action_phase(f, a) not in applied_phase_set(f):
+        return "to run"
+    if a.get("applied") is True:
+        return "applied"
+    if a.get("kind") == "rename_describe" or (a.get("kind") in NAMED_CREATE_KINDS and args.get("replace")):
+        return "to run"
+    if a.get("kind") in NAMED_CREATE_KINDS and args.get("name") and names is not None:
+        return "applied" if str(args["name"]).casefold() in names else "to run"
+    return "unclear"
+
+
+def not_yet_applied(f: dict, names: set[str] | None = None) -> tuple[dict | None, list[dict], list[dict]]:
+    """(the finding with only the actions still to run, the ones left out as applied, the ones nobody can tell) for an
+    approved or modified finding. An action that ran must not run again (it would create or rename over what it
+    made), and a new one must not be dropped, so the unclear ones stay in and are the caller's to refuse. The
+    finding is None when nothing is left."""
     acts = f.get("actions") or []
-    if not done or not acts:
-        return f, []
-    gone = [a for a in acts if action_phase(f, a) in done and a.get("reapply") is not True]
-    if not gone:
-        return f, []
-    rest = [a for a in acts if not any(a is g for g in gone)]
-    if not rest:
-        return None, gone
+    if not applied_phase_set(f) or not acts:
+        return f, [], []
+    state = [applied_state(f, a, names) for a in acts]
+    gone = [a for a, st in zip(acts, state) if st == "applied"]
+    unclear = [a for a, st in zip(acts, state) if st == "unclear"]
+    rest = [a for a, st in zip(acts, state) if st != "applied"]
+    if not gone or not rest:
+        return (f if rest else None), gone, unclear
     phases_left = [p for p in (action_phase(f, a) for a in rest) if p is not None]
     republish = bool(f.get("republish")) and any(a.get("kind") not in NO_REPUBLISH_MERGED for a in rest)
     return {**f, "actions": rest, "phase": min(phases_left) if phases_left else f.get("phase"),
-            "republish": republish}, gone
+            "republish": republish}, gone, unclear
 
 
-def drop_renames_already_run(chosen: list[dict], every: list[dict]) -> list[str]:
-    """A rename that frees a name runs with the phase that creates the new object, not in the rename phase (see
-    free_names_ahead), so `applied_phases` lists the creating phase only. Planned again later, it would rename
-    the new object. Drops those items from `chosen` (in place); returns what was dropped."""
+def settle_renames(chosen: list[dict], every: list[dict], names: set[str] | None) -> tuple[list[str], list[str]]:
+    """Drop, in place, the renames of partly applied findings that already ran: (dropped, unclear). One that frees a
+    name runs with the phase that creates the new object, not in the rename phase (see free_names_ahead), so
+    `applied_phases` lists the creating phase only; run again, it would rename the new object. The model having the
+    new name says it ran. If it doesn't, and the current name now belongs to an object an applied phase created,
+    an approved or modified finding is unclear (the rename may be new); an applied or verified one ran it."""
     created: dict[str, set[int]] = {}
     for f in every:
-        done = applied_phase_set(f)
         for a in f.get("actions") or []:
             args, phase = a.get("args") or {}, action_phase(f, a)
             if a.get("kind") in NAMED_CREATE_KINDS and args.get("name") and not args.get("replace") and \
-                    phase in done and phase < MERGED_KINDS["rename_describe"]:
+                    not a.get("reapply") and phase in applied_phase_set(f) and phase < MERGED_KINDS["rename_describe"]:
                 created.setdefault(str(args["name"]).casefold(), set()).add(phase)
     dropped: list[str] = []
+    unclear: list[str] = []
     emptied: list[dict] = []
     for f in chosen:
         acts: list[dict] = []
@@ -6805,17 +6833,24 @@ def drop_renames_already_run(chosen: list[dict], every: list[dict]) -> list[str]
             for it in items:
                 cur = str((it or {}).get("current_name") or "").casefold() if isinstance(it, dict) else ""
                 new = str((it or {}).get("new_name") or "").casefold() if isinstance(it, dict) else ""
-                if new and new != cur and created.get(cur, set()) & done:
-                    dropped.append(f"{f['id']}: '{it['current_name']}' -> '{it['new_name']}'")
+                taken = bool(created.get(cur, set()) & done)
+                if not new or new == cur or not (taken or action_phase(f, a) in done):
+                    keep.append(it)
+                    continue
+                what = f"{f['id']}: '{it['current_name']}' -> '{it['new_name']}'"
+                if (names is not None and new in names) or a.get("applied") is True or \
+                        (taken and f.get("status") in ("applied", "verified")):
+                    dropped.append(what)
                 else:
                     keep.append(it)
+                    unclear += [what] if taken else []
             if keep or not items:
                 acts.append({**a, "args": {**a["args"], "items": keep}} if len(keep) != len(items) else a)
         if f.get("actions") and acts != f["actions"]:
             f["actions"] = acts
             emptied += [f] if not acts else []
     chosen[:] = [f for f in chosen if not any(f is e for e in emptied)]
-    return dropped
+    return dropped, unclear
 
 
 def _arg_list(value: Any) -> list[str]:
@@ -7447,16 +7482,23 @@ def build_plan(findings_doc: dict, *, model_id: str = "", statuses: tuple[str, .
     every = findings_doc.get("findings") or []
     by_id = {f.get("id"): f for f in every}
     chosen = []
+    in_model = scope_names(scope)
+    marks = ('mark each action (beside kind) "applied": true if it ran, or "reapply": true to run it'
+             + ("" if scope else "; with --scope, read after the last applied phase, the model itself tells most of them"))
     for f in every:
         if f.get("status") not in statuses:
             continue
-        left, gone = not_yet_applied(f)
+        left, gone, unclear = not_yet_applied(f, in_model)
         if left is not None:
             chosen.append(dict(left))
         if gone:
             warnings.append(f"{f['id']} is {f.get('status')}, and phase(s) {sorted(applied_phase_set(f))} already "
                             f"reached the model: left out {', '.join(action_label(f, a) for a in gone)}. To run one "
                             f"again on purpose, mark that action \"reapply\": true")
+        if unclear:
+            problems.append(f"{f['id']}: phase(s) {sorted(applied_phase_set(f))} already ran, and nothing says whether "
+                            f"these did: {', '.join(action_label(f, a) for a in unclear)}. Run again they could change "
+                            f"what they made; left out, a new one would be lost: {marks}")
     for f in every:   # applied or verified, with actions in phases not applied yet: plan the rest
         rest = pending_actions(f)
         if rest:
@@ -7475,7 +7517,10 @@ def build_plan(findings_doc: dict, *, model_id: str = "", statuses: tuple[str, .
                 warnings.append(f"{f['id']} is {f.get('status')} and has actions in phases {spans}, but no "
                                 f"applied_phases: if a phase isn't applied yet, record applied_phases (the phases "
                                 f"that are) so the plan includes the rest")
-    rerun = drop_renames_already_run(chosen, every)
+    rerun, maybe_rerun = settle_renames(chosen, every, in_model)
+    if maybe_rerun:
+        problems.append(f"rename(s) whose current name an applied phase gave to a new object: {'; '.join(maybe_rerun)}. "
+                        f"If the rename ran, running it again renames the new object: {marks}")
     if rerun:
         warnings.append(f"left out rename(s) that already ran ahead of the phase that took their name: "
                         f"{'; '.join(rerun)}")

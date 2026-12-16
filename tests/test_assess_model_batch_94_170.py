@@ -52,7 +52,7 @@ class ReplanTests(unittest.TestCase):
     def _doc(self, **kw):
         return {"model": "Retail", "findings": [_finding("F1", "missing_metric", [
             _rename(self.FREE), _cond("Buyers", "Buyers"), {"kind": "create_compound_metric", "args": {
-                "name": "Orders per Buyer", "formula": "{Orders} / {Buyers}"}, "phase": 5}], **kw)]}
+                "name": "Orders per Buyer", "formula": "[Orders] / [Buyers]"}, "phase": 5}], **kw)]}
 
     def test_the_first_plan_renames_ahead_and_says_where(self):
         plan = am.build_plan(self._doc(), model_id="M")
@@ -62,23 +62,55 @@ class ReplanTests(unittest.TestCase):
         self.assertIn("this phase's first step", note)
         self.assertNotIn("phase 6", note)
 
+    AFTER = {"attributes": [], "metrics": [{"name": n} for n in ("buyers", "buyers (all)", "orders per buyer", "orders")]}
+
     def test_a_modified_finding_does_not_run_its_applied_phase_again(self):
         for status in ("modified", "approved"):
             doc = self._doc(status=status, applied_phases=[5])
-            new = _cond("Repeat Buyers", "Buyers (all)")
-            new["reapply"] = True
-            doc["findings"][0]["actions"].append(new)
-            plan = am.build_plan(doc, model_id="M")
+            doc["findings"][0]["actions"].append(_cond("Repeat Buyers", "Buyers (all)"))   # the rework, same phase
+            plan = am.build_plan(doc, model_id="M", scope=self.AFTER)
             with self.subTest(status=status):
                 self.assertEqual(_steps(plan), [(5, "create_conditional_metric", "F1")])
                 self.assertIn("Repeat Buyers", json.dumps(plan["phases"]))
-                self.assertNotIn("Buyers (all)\", \"new_name", json.dumps(plan["files"]))
-                self.assertTrue(any("already reached the model" in w and "reapply" in w for w in plan["warnings"]))
-                self.assertTrue(any("already ran ahead" in w for w in plan["warnings"]))   # 'Buyers' is the new one now
+                self.assertEqual((plan["files"], plan["problems"]), ({}, []))   # the rename isn't run on the new 'Buyers'
+                self.assertTrue(any("left out phase 5" in w and "reapply" in w for w in plan["warnings"]))
+                self.assertTrue(any("already ran ahead" in w for w in plan["warnings"]))
+
+    def test_what_cannot_be_told_blocks_instead_of_being_dropped_or_rerun(self):
+        doc = self._doc(status="modified", applied_phases=[5])
+        doc["findings"][0]["actions"].append({"kind": "manual", "args": {"steps": "In Studio, ..."}, "phase": 5})
+        plan = am.build_plan(doc, model_id="M", scope=self.AFTER)
+        self.assertTrue(any("phase 5 manual" in p and '"applied": true' in p for p in plan["problems"]))
+        doc["findings"][0]["actions"][-1]["applied"] = True
+        self.assertEqual(am.build_plan(doc, model_id="M", scope=self.AFTER)["problems"], [])
+        doc["findings"][0]["actions"][-1] = {**doc["findings"][0]["actions"][-1], "applied": False, "reapply": True}
+        self.assertEqual([s["kind"] for p in am.build_plan(doc, model_id="M", scope=self.AFTER)["phases"]
+                          for s in p["steps"]], ["manual"])
+        # no scope: the creates and the rename they need can't be told either
+        bare = am.build_plan(self._doc(status="modified", applied_phases=[5]), model_id="M")["problems"]
+        self.assertTrue(any("create_compound_metric" in p and "--scope" in p for p in bare))
+        self.assertTrue(any("'Buyers' -> 'Buyers (all)'" in p for p in bare))
+
+    def test_a_scope_read_before_the_phase_blocks_the_rename(self):
+        before = {"attributes": [], "metrics": [{"name": "buyers"}, {"name": "orders"}]}
+        plan = am.build_plan(self._doc(status="modified", applied_phases=[5]), model_id="M", scope=before)
+        self.assertTrue(any("renames the new object" in p for p in plan["problems"]))
+
+    def test_a_rework_adds_to_a_phase_that_ran(self):
+        doc = {"model": "Retail", "findings": [_finding("F1", "description", [
+            _rename({"object_type": "attribute", "current_name": "Region", "description": "Sales region, all levels."}),
+            _cond("Regions with Orders", "Orders")], status="modified", phase=6, applied_phases=[6])]}
+        plan = am.build_plan(doc, model_id="M", scope=self.AFTER)
+        self.assertEqual([k for _, k, _ in _steps(plan)], ["rename_describe", "create_conditional_metric"])
+        self.assertEqual(plan["problems"], [])
+
+    def test_a_longer_name_is_not_the_object(self):
+        names = am.scope_names({"attributes": [{"name": "region__code"}], "metrics": [{"name": "Orders (2026)"}]})
+        self.assertEqual(names, {"region", "orders (2026)"})
 
     def test_nothing_left_plans_nothing(self):
-        plan = am.build_plan(self._doc(status="modified", applied_phases=[5]), model_id="M")
-        self.assertEqual(plan["phases"], [])
+        plan = am.build_plan(self._doc(status="modified", applied_phases=[5]), model_id="M", scope=self.AFTER)
+        self.assertEqual((plan["phases"], plan["problems"]), ([], []))
 
     def test_a_later_finding_may_rename_what_the_first_one_created(self):
         doc = self._doc(status="verified", applied_phases=[5])

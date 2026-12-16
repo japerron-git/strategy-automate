@@ -879,10 +879,12 @@ label column is listed as an attribute that no metric filters on.
   `caveats`, warns on those `without_carrier` and refuses a carrier that names no metric; `check-descriptions` reads
   the descriptions and the carriers back (`reached`, `missing`, `show_columns_only`) and lists a caveat the
   rewrite dropped with no carrier under `needs_carrier`.
-- **Planning a finding again.** `plan` leaves out the actions of an approved or modified finding whose phase is in
-  its `applied_phases`, and any rename that already ran ahead of the phase that took its name (run again, it would
-  rename the new object). It names what it left out. A rework that changes something in an applied phase marks
-  that action `"reapply": true`.
+- **Planning a finding again.** A reworked finding (approved or modified, with `applied_phases`) can hold actions
+  that ran and new ones for the same phase, so the phase alone can't tell them apart. Pass `plan` a `--scope`
+  read after the last applied phase: a create whose object the model has is left out, as is a rename whose new
+  name it has (one that frees a name runs ahead of its phase; run again, it would rename the new object). What
+  the model can't tell (a manual step, a patch, a stale or missing scope) is a problem, not a guess: mark the
+  action, beside `kind`, `"applied": true` if it ran or `"reapply": true` to run it.
 - **No change** (`actions: []`): a finding decided as "leave the model as it is" (ignore, assume correct).
   `plan` writes a note for it, not a manual step; a phase with nothing else to run gets no republish or
   re-certify, and its script only shows the notes and exits 0. A finding with no `actions` key at all still
