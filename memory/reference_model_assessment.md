@@ -288,7 +288,9 @@ Aggregates of fact metrics run on the fact. So:
   same table doesn't make an attribute a parent of its key: with several values per key, a one_to_many
   relationship makes the filter "work" and return every row of any key that has the value. More values than the
   child rules it out with no query; else probe asks the most parent values one child has (one query per child).
-  What fails is one low finding, `J-partial-filters` (`covers` lists the J-filter ids): the fact is stored at
+  The filter itself is then tried on each fact the export names: one that applies raises nothing (a country on a
+  table joined one row per key filtered correctly with no declared relationship, live 2026-12-16). What has no
+  possible parent is one low finding, `J-partial-filters` (`covers` lists the J-filter ids): the fact is stored at
   another grain, so describe it. A path through a many_to_many relationship only is a note to test (it applied in
   the one case tried).
 - **Time attributes can stop a date's filter** (one tenant, live 2026-12-09, three dates; not seen or ruled out

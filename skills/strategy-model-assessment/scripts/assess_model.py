@@ -1964,6 +1964,8 @@ def probe_objects(runner: Runner, project: str, scope: dict, *, attributes: list
     export_gaps = checks.get("filter_path_gaps") or []
     several_parents = parent_counts(ask, M, base, export_gaps, testable)
     partial: list[dict] = []
+    export_filters: dict[str, list[dict]] = {}
+    fact_anchor = {str(f.get("table")).casefold(): f["anchor"] for f in fact_anchors(scope)}
     for g in export_gaps:
         n = testable.get(g["attribute"].casefold(), g["attribute"])
         live = calendar.get(n)
@@ -1981,12 +1983,18 @@ def probe_objects(runner: Runner, project: str, scope: dict, *, attributes: list
             continue
         if refuted:
             g = {**g, "proposal": None}
-        if live and live.get("verdict") == "ok":
-            warnings.append(f"attribute '{n}': the export predicts its filter is ignored (no relationship down to "
-                            f"the key of {', '.join(g['facts'])}), but the filter test applied it: send probes.json to "
-                            f"the dev chat")
+        tests = [live] if live else []
+        if not live and len(export_filters) < EXPORT_FILTER_TESTS:   # the export only predicts: ask each fact it names
+            tests = [r for r in (filter_check(ask, model, n, str((attrs_by.get(n) or {}).get("type") or ""),
+                                              fact_anchor[t.casefold()], where)
+                                 for t in g["facts"] if t.casefold() in fact_anchor) if r]
+            export_filters[n] = tests
+        if tests and all(r.get("verdict") == "ok" for r in tests):
+            warnings.append(f"attribute '{n}': the export predicts its filter is ignored (no relationship down to the "
+                            f"key of {', '.join(g['facts'])}), but a live filter test applied it: no finding")
             continue
-        f = filter_finding(n, [live] if live and live.get("verdict") in ("ignored", "mismatch") else [],
+        live = next((r for r in tests if r.get("verdict") in ("ignored", "mismatch")), None)
+        f = filter_finding(n, [r for r in tests if r.get("verdict") in ("ignored", "mismatch")],
                            rel_note=(". From the model export: " if live else "From the model export, no query: ")
                            + f"'{g['attribute']}' reaches {', '.join(g['facts'])} through its table's join column but "
                              f"has no parent-child relationship down to an attribute those facts have, so a WHERE on "
@@ -4097,6 +4105,9 @@ def partial_reach_finding(gaps: list[dict], columns: dict[str, str], round_no: i
         checks=[{"command": "probe", "expect": "no such attribute, or described"}])
     f["covers"] = [f"J-filter-{_slug(columns.get(g['attribute'].casefold(), g['attribute']))}" for g in gaps]
     return f
+
+
+EXPORT_FILTER_TESTS = 12   # attributes the export predicts ignored whose filter the probe tries (two or three queries each)
 
 
 def filter_check(ask: Callable[[str], dict | None], model: str, name: str, typ: str, anchor: str,

@@ -99,6 +99,7 @@ class _AnyRunner:
     Records the SQL."""
 
     parents = "1"   # how many values of a proposed parent one child value has
+    ignored = False   # True: a WHERE changes nothing (the filtered count is the total)
 
     def __init__(self):
         self.calls = []
@@ -110,6 +111,8 @@ class _AnyRunner:
         cols = re.findall(r" AS (\w+)", outer) or ["n"]
         if re.search(r'SELECT "[^"]+" AS v, COUNT', sql):
             return _table([["v", "n"], ["a", "10"], ["b", "20"]])
+        if self.ignored and re.match(r'SELECT COUNT\("[^"]+"\) AS n FROM', sql):
+            return _table([["n"], ["30"]])
         if " AS g," in outer:
             return _table([cols, ["a"] + ["1"] * (len(cols) - 1), ["b"] + ["2"] * (len(cols) - 1),
                            ["c"] + ["3"] * (len(cols) - 1)])
@@ -131,7 +134,9 @@ class ExportFilterPathTests(unittest.TestCase):
 
     def test_probe_turns_the_export_checks_into_findings(self):
         scope = _scope()
-        out = am.probe_objects(_AnyRunner(), "retail", scope, attributes=[], calendar_filters=False, round_no=1)
+        runner = _AnyRunner()
+        runner.ignored = True
+        out = am.probe_objects(runner, "retail", scope, attributes=[], calendar_filters=False, round_no=1)
         ids = {f["id"] for f in out["findings"]}
         self.assertTrue({"J-filter-year", "J-filter-weekday", "J-filter-customer_city", "M-conditional-report-filter",
                          "M-several-tables"} <= ids, ids)
@@ -139,13 +144,19 @@ class ExportFilterPathTests(unittest.TestCase):
         self.assertEqual(year["actions"][0]["args"]["relationships"][0],
                          {"parent_attribute": "Year", "child_attribute": "Month Start", "type": "one_to_many",
                           "relationship_table": "MONTHS"})
-        self.assertIn("no query", year["evidence"]["observed"])
+        self.assertIn("From the model export", year["evidence"]["observed"])
+        self.assertTrue(any('WHERE "year" = ' in q for q in runner.calls))   # tried live, on the fact it names
+
+    def test_a_predicted_filter_that_works_live_raises_nothing(self):
+        out = am.probe_objects(_AnyRunner(), "retail", _scope(), attributes=[], calendar_filters=False, round_no=1)
+        self.assertFalse([f["id"] for f in out["findings"] if f["id"].startswith("J-")])
+        self.assertEqual(sum("a live filter test applied it" in w for w in out["warnings"]), 3)
 
     def test_a_calendar_filter_test_that_passes_overrides_the_prediction(self):
         out = am.probe_objects(_AnyRunner(), "retail", _scope(), attributes=["year"], metrics=[], round_no=1)
         self.assertEqual(out["calendar_filters"]["year"]["verdict"], "ok")
         self.assertNotIn("J-filter-year", {f["id"] for f in out["findings"]})
-        self.assertTrue(any("the filter test applied it" in w for w in out["warnings"]))
+        self.assertTrue(any("live filter test applied it" in w for w in out["warnings"]))
 
     def test_earlier_probe_findings_resolve_when_the_export_no_longer_raises_them(self):
         doc = {"findings": [{"id": "M-conditional-report-filter", "source": "probe",
