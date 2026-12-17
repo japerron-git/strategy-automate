@@ -31,6 +31,7 @@ import hashlib
 import datetime
 import io
 import json
+import math
 import os
 import re
 import shutil
@@ -68,7 +69,7 @@ PHASES = {1: "Source data and tables", 2: "Types and lookups", 3: "Attributes an
           4: "Fixes to existing objects", 5: "New objects", 6: "Names, descriptions, formats",
           7: "Publish, certify, permissions"}
 CATEGORY_PHASE = {"source_data": 1, "table": 1, "data_type": 2, "lookup": 2, "attribute": 3,
-                  "relationship": 3, "metric_defect": 4, "missing_metric": 5, "description": 6,
+                  "relationship": 3, "metric_defect": 4, "metric": 4, "missing_metric": 5, "description": 6,
                   "format": 6, "discoverability": 6, "governance": 7, "performance": 7}
 REPUBLISH_PHASES = (1, 2, 3)
 ACTION_KINDS = ("create_conditional_metric", "create_compound_metric", "delete_derived_metric",
@@ -1179,8 +1180,17 @@ def classify_roles(scope: dict, profiles: dict[str, dict], variation: dict[str, 
         ev = {"min": lo, "max": hi, "non_blank": n, "integer": integer,
               "entities_with_several_values": varying, "rows_per_entity": round(rpe, 2) if rpe else None}
         role, reason, acts = None, "", []
+        table = _metric_table({"formula": formulas.get(name, "")})
+        if entity and table and reach_of(scope, entity, table) not in (None, "reaches"):
+            constant = False   # the entity reaches this fact many to many (or not at all): its rows per entity are noise
         if span == 0:   # all zero (or all one value): no role can be read from it; say so in its description
             value = int(lo) if float(lo).is_integer() else lo
+            if value == 1 and agg == "sum":   # a flag on a table that holds only flagged rows: its sum is their count
+                out.append({"name": name, "object": "metric", "role": "row_count",
+                            "reason": f"1 on every row, so its sum counts the rows of {table or 'its table'}: right when "
+                                      f"that table holds only the rows it names. Nothing to change",
+                            "evidence": ev, "suggested_actions": []})
+                continue
             out.append({"name": name, "object": "metric", "role": "constant",
                         "reason": f"every non-blank row is {value} in this data: nothing to add up, group or filter "
                                   f"by here. Say so in its description (and whether the source fills it elsewhere)",
@@ -1495,6 +1505,8 @@ def _companion_attributes(scope: dict, period: str = "", split: str = "",
         flag = next((a["name"] for a in attrs if _LATEST_FLAG.search(_words(a["name"]))
                      and _num((a.get("profile") or {}).get("distinct_values")) == 2), "")
         filt = flag or period or split or (small[0] if small else "")
+    if split and filt == split and not filter_spec:   # --split names the partner, so it can't be the filter as well
+        filt = next((n for n in small if n not in (split, period)), "")
     partner = split if split and split != filt else next((n for n in small if n not in (filt, period)), "")
     return filt, value, partner
 
@@ -1541,13 +1553,15 @@ def _metric_table(m: dict) -> str:
 
 PROBE_GROUPS_KEPT = 60   # grouped values kept per metric and grouping, for the blank-to-0 checks
 _OPERAND = re.compile(r"\{([^{}~+]+)\}")
+_OPERAND_OR_WORD = re.compile(r"\{([^{}~+]+)\}|\{[^{}]*\}|(?<![\w.{\[])([A-Za-z_]\w*)(?![\w.}\]]|\s*\()")
 
 
 def formula_operands(formula: str, metric_names: list[str]) -> list[str]:
-    """Metrics a derived metric's formula reads ({Net Margin} -> 'net margin'), by the model's own names."""
+    """Metrics a derived metric's formula reads ({Net Margin} -> 'net margin'), by the model's own names, in
+    order. The connector shows a one-word name without braces ("{Vacant Posts} / ZeroToNull(posts)")."""
     by = {n.casefold(): n for n in metric_names}
-    return list(dict.fromkeys(by[x.strip().casefold()] for x in _OPERAND.findall(formula or "")
-                              if x.strip().casefold() in by))
+    found = [m.group(1) or m.group(2) or "" for m in _OPERAND_OR_WORD.finditer(formula or "")]
+    return list(dict.fromkeys(by[x.strip().casefold()] for x in found if x.strip().casefold() in by))
 
 
 def blank_zero_changes(groups: dict[str, list], previous: dict[str, list]) -> dict[str, list[str]]:
@@ -1867,8 +1881,9 @@ def probe_objects(runner: Runner, project: str, scope: dict, *, attributes: list
                                           f"of '{anchor_n}'. Its metrics repeat the full total in every group")
                 else:
                     item["issues"].append(f"{label}: its groups hold {kept:,.0f} rows for {expected:,.0f} fact rows "
-                                          f"({times:.1f}x): rows repeat, so the fact of '{anchor_n}' reaches it through a "
-                                          f"many-to-many path and its metrics are counted more than once per group")
+                                          f"({times:.1f}x): the fact of '{anchor_n}' reaches it through a many-to-many "
+                                          f"path, so a fact row sits in every group it has a value in. Each group is "
+                                          f"right on its own; the groups overlap and don't add up to the total")
         listed = _num(listed_r[0].get("listed")) if listed_r else None
         with_rows = _num(alone_r[0].get("with_rows")) if alone_r else None
         if listed is not None and with_rows is not None:
@@ -2014,6 +2029,41 @@ def probe_objects(runner: Runner, project: str, scope: dict, *, attributes: list
         findings.append(partial_reach_finding(partial, testable, round_no))
         warnings.append(f"{len(partial)} attribute(s) can't filter every fact: no relationship fits the data (finding "
                         f"{findings[-1]['id']}, low)")
+    for k in scope.get("undercounted_keys") or []:
+        findings.append(undercounted_finding(k, scope, round_no))
+        warnings.append(f"attribute '{k['attribute']}': COUNT(DISTINCT) reads {k['alone']:,.0f} of {k['most']:,.0f} "
+                        f"(finding {findings[-1]['id']})")
+    for g in checks.get("filters_through_shared_key") or []:   # one attribute tried per table, on one other fact
+        seen_live = None
+        names_g = [testable[a.casefold()] for a in g["attributes"] if a.casefold() in testable]
+        other = next((fact_anchor[t.casefold()] for t in g["facts"] if t.casefold() in fact_anchor), None)
+        for n in names_g[:3] if other else []:
+            r = filter_check(ask, model, n, str((attrs_by.get(n) or {}).get("type") or ""), other, where)
+            if r and r.get("verdict") in ("ok", "ignored", "mismatch"):
+                seen_live = {**r, "attribute": n}
+                break
+        if seen_live and seen_live["verdict"] == "ok":
+            warnings.append(f"attributes of {g['table']}: a filter on '{seen_live['attribute']}' does reach "
+                            f"'{seen_live['anchor']}', though the export shows no relationship: no finding")
+            continue
+        findings.append(shared_key_finding(g, seen_live, round_no))
+        warnings.append(f"{len(g['attributes'])} attribute(s) of {g['table']} don't filter the other facts that hold "
+                        f"{g['key']} (finding {findings[-1]['id']}, medium)")
+    inflated = []
+    for c in (scope.get("several_parents") or [])[:CASE_FANOUT_TESTS]:   # item 112: seen on one tenant of two
+        f = next((x for x in scope.get("facts") or [] if x["table"] != c["table"] and x.get("anchor")
+                  and not x.get("anchor_reads_several_tables") and values_on(scope, c["child"], x["table"])), None)
+        if not f:
+            continue
+        S, K, Q = quote_ident(f["anchor"]), quote_ident(c["child"]), quote_ident(c["parent"])
+        one = rows_of(ask(f"SELECT SUM({S}) AS n FROM {M}{base}"))  # nosec B608
+        two = rows_of(ask(f"SELECT SUM({S}) AS n, COUNT(DISTINCT CASE WHEN {Q} IS NOT NULL THEN {K} END) AS k FROM {M}{base}"))  # nosec B608
+        x, y = (_num(one[0].get("n")) if one else None), (_num(two[0].get("n")) if two else None)
+        if x is not None and y is not None and not _close(x, y):
+            inflated.append({"metric": f["anchor"], "attribute": c["parent"], "alone": x, "beside_case": y})
+            warnings.append(f"metric '{f['anchor']}': {x:,.0f} alone but {y:,.0f} beside COUNT(DISTINCT CASE ... "
+                            f"\"{c['parent']}\" ...): an attribute with several values per {c['child']} inside a CASE "
+                            f"repeats the other metrics of the query. Ask for the two in separate queries")
     ignores = set((checks.get("conditional_metrics") or {}).get("ignores_report_filter") or [])
     applies = (checks.get("conditional_metrics") or {}).get("applies_report_filter") or []
 
@@ -2063,9 +2113,10 @@ def probe_objects(runner: Runner, project: str, scope: dict, *, attributes: list
             mfact, mdim = fact_by_table.get(mkey), dim_by_table.get(mkey)
             tab = str((mfact or mdim or {}).get("table") or mkey)
             strict = mfact is None   # a dimension table (or one scope doesn't know): only what is known to reach it
-            own_period = "" if strict else str((mfact or {}).get("period") or "")
+            home = mfact or (mdim if (mdim or {}).get("anchor") else None) or {}
+            own_period = str(home.get("period") or "")
             new_period = period if fits(period, tab, strict=strict) else own_period
-            anchor_c = (mfact or {}).get("anchor") or anchor
+            anchor_c = home.get("anchor") or anchor
             A_c = quote_ident(anchor_c)
             if fcond and not fits(filt, tab, strict=strict):
                 fcond, filt, filt_rows, ent_total, ent_filtered = "", "", None, None, None
@@ -2289,11 +2340,14 @@ def probe_objects(runner: Runner, project: str, scope: dict, *, attributes: list
             hit = [str(g) for g, v in rows if v == 0 and all(ov.get(str(g)) is None for ov in op_vals)]
             if hit:
                 label = (it.get("grouped_by") or {}).get(dim) or dims[dim]
+                scaled = bool(compound_constant_warnings(compound_from_display(mets_by[n].get("formula") or "")))
+                cause = ("a constant times a blank operand reads 0 in Mosaic. Rebuild it so those groups stay blank, or "
+                         "say in its description that 0 means no data" if scaled else
+                         "no constant multiplies an operand, so the 0 comes from how Mosaic combines blanks here. If "
+                         "there is nothing to measure in those groups, say in its description that 0 means no data")
                 it["issues"].append(f"reads 0 in {len(hit)} group(s) of '{label}' where {', '.join(repr(o) for o in ops)} "
                                     f"{'is' if len(ops) == 1 else 'are'} blank ({', '.join(hit[:5])}"
-                                    f"{', ...' if len(hit) > 5 else ''}): a constant times a blank operand reads 0 in "
-                                    f"Mosaic. Rebuild it so those groups stay blank, or say in its description that 0 "
-                                    f"means no data")
+                                    f"{', ...' if len(hit) > 5 else ''}): {cause}")
                 warnings.append(f"metric '{n}': {it['issues'][-1]}")
         changes = blank_zero_changes(it["groups"], (prev_items.get(n) or {}).get("groups") or {})
         if changes:
@@ -2317,6 +2371,7 @@ def probe_objects(runner: Runner, project: str, scope: dict, *, attributes: list
             "partner": partner or None, "gaps": gaps, "pending_queries": pending,
             **({"facts": [{"table": f["table"], "anchor": f["anchor"], "rows": total_of(f["anchor"])} for f in facts]}
                if multi else {}),
+            **({"inflated_beside_case": inflated} if inflated else {}),
             **({"calendar_filters": calendar} if calendar else {}), "findings": findings,
             "attributes": attr_out, "metrics": met_out, "warnings": warnings,
             "notes": ["Each object is checked in several query shapes (alone, filtered, with a second attribute) "
@@ -2699,21 +2754,41 @@ def relationship_pairs(scope: dict, *, entity: str = "", levels: dict[str, str] 
                                                          max_parent_values=max_parent_values)
 
 
-def relationship_queries(model: str, pairs: list[dict], *, where: str = "", batch: int = 10) -> list[dict[str, Any]]:
+def pair_fact(scope: dict, child: str, parent: str) -> dict[str, Any] | None:
+    """The table whose rows a pair is tested on, with several facts: one that both reach, where the child has the
+    most values (its counted ones, else the table's rows). None with one fact, or when the scope doesn't say."""
+    if reached_facts(scope, child) is None or reached_facts(scope, parent) is None:
+        return None
+    tables = [t for t in [*(scope.get("facts") or []), *(scope.get("dimension_tables") or [])]
+              if t.get("anchor") and not t.get("anchor_reads_several_tables")
+              and reach_of(scope, child, t["table"]) == reach_of(scope, parent, t["table"]) == "reaches"]
+    return max(tables, key=lambda t: (values_on(scope, child, t["table"]) or 0, t.get("rows") or 0), default=None)
+
+
+def relationship_queries(model: str, pairs: list[dict], *, where: str = "", batch: int = 10,
+                         scope: dict | None = None) -> list[dict[str, Any]]:
+    """Distinct children, parents and pairs, several pairs per query. With several facts (`scope`) each query reads
+    one fact's rows: attributes of different facts in one attribute-only query change each other's counts (seen
+    2026-12-08: 134,250 events read 109,954 and 7,697 beside other columns), and made pairs look dependent."""
     clause = f" WHERE {where}" if where else ""
+    by_fact: dict[str, tuple[dict | None, list[dict]]] = {}
+    for pr in pairs:
+        fact = pair_fact(scope, pr["child"], pr["parent"]) if scope else None
+        by_fact.setdefault(str((fact or {}).get("table") or ""), (fact, []))[1].append(pr)
     queries = []
-    for start in range(0, len(pairs), max(batch, 1)):
-        chunk = pairs[start:start + max(batch, 1)]
+    for fact, chunk in [(f, ps[i:i + max(batch, 1)]) for f, ps in by_fact.values() for i in range(0, len(ps), max(batch, 1))]:
+        def count(expr: str, _fact: dict | None = fact) -> str:
+            return distinct_on_rows(_fact["anchor"], expr) if _fact else f"COUNT(DISTINCT {expr})"
         attrs: list[str] = []
         for pr in chunk:
             for n in (pr["child"], pr["parent"]):
                 if n not in attrs:
                     attrs.append(n)
-        cols = [f"COUNT(DISTINCT {_key_expr(n)}) AS a{i}" for i, n in enumerate(attrs)]
-        cols += [f"COUNT(DISTINCT {_key_expr(pr['child'])} || '|' || {_key_expr(pr['parent'])}) AS p{j}"
-                 for j, pr in enumerate(chunk)]
+        cols = [f"{count(_key_expr(n))} AS a{i}" for i, n in enumerate(attrs)]
+        both = [f"{_key_expr(pr['child'])} || '|' || {_key_expr(pr['parent'])}" for pr in chunk]
+        cols += [f"{count(x)} AS p{j}" for j, x in enumerate(both)]
         sql = f"SELECT {', '.join(cols)} FROM {quote_model(model)}{clause}"  # nosec B608  # identifiers are quoted; the connector is read-only
-        queries.append({"sql": sql, "attributes": attrs, "pairs": chunk})
+        queries.append({"sql": sql, "attributes": attrs, "pairs": chunk, "fact": fact["table"] if fact else None})
     return queries
 
 
@@ -2748,7 +2823,7 @@ def review_relationships(runner: Runner, project: str, scope: dict, *, entity: s
 
     def run(pairs: list[dict]) -> None:
         nonlocal pending
-        queries = relationship_queries(model, pairs, where=where, batch=batch)
+        queries = relationship_queries(model, pairs, where=where, batch=batch, scope=scope)
         for i, q in enumerate(queries):
             log(f"relationships {i + 1}/{len(queries)}")
             try:
@@ -2766,7 +2841,8 @@ def review_relationships(runner: Runner, project: str, scope: dict, *, entity: s
                 if counts.get(pr["child"]) is None or pv is None:
                     tests.append({**pr, "verdict": "error", "error": "missing counts in reply"})
                     continue
-                tests.append({**pr, **classify_pair(counts[pr["child"]], counts[pr["parent"]] or 0, pv, pr["kind"])})
+                tests.append({**pr, **classify_pair(counts[pr["child"]], counts[pr["parent"]] or 0, pv, pr["kind"]),
+                              **({"fact": q["fact"]} if q["fact"] else {})})
 
     # Phase 1: the entity key against every attribute; phase 2: same-level candidate pairs.
     run(entity_pairs(scope, entity))
@@ -2807,7 +2883,11 @@ def review_relationships(runner: Runner, project: str, scope: dict, *, entity: s
                            "data": found.get(key, "not_tested")})
         declared_keys = {(str(d.get("child", "")).lower(), str(d.get("parent", "")).lower()) for d in declared}
         out["declared"] = {"checks": checks,
-                           "contradicted": [c for c in checks if c["data"] == "no_dependency"],
+                           "contradicted": [c for c in checks if c["data"] in ("no_dependency", "varies_within_entity")],
+                           "contradicted_note": "a declared parent with several values per child: the child's other "
+                                                "facts repeat when grouped by it (the groups overlap). Often meant, so "
+                                                "that a filter on it keeps the children with any such row: then say "
+                                                "so in its description. Remove it only if nobody filters that way",
                            "supported_but_undeclared": [d for d in direct
                                                         if (d["child"].lower(), d["parent"].lower()) not in declared_keys]}
     return out
@@ -3173,6 +3253,118 @@ def _base_name(name: str) -> str:
     return (m.group("base") if m else name).casefold()
 
 
+def distinct_on_rows(anchor: str, expr: str) -> str:
+    """The distinct values of `expr` on the rows of one table: those where `anchor`, a fact metric of that table,
+    is filled. A bare COUNT(DISTINCT key) counts the key in one table Mosaic picks, whatever its lookup table is,
+    so a key held by several tables reads low with no error, and other columns in the same query change the pick
+    (verified live 2026-12-17 on two tenants: 972 of 1,495 and 6,840 of 110,289; this shape read every table
+    right, several columns and pairs per query)."""
+    return f"COUNT(DISTINCT CASE WHEN {quote_ident(anchor)} IS NOT NULL THEN {expr} END)"
+
+
+def values_on(scope: dict, name: str, table: str) -> float | None:
+    """An attribute's distinct values on one metric table's own rows (scope.json `table_counts`), or None."""
+    counts = scope.get("table_counts") or {}
+    per = next((v for t, v in counts.items() if t.casefold() == table.casefold()), None) or {}
+    return _num(per.get(name))
+
+
+def table_count_plan(scope: dict, export: dict | None, tables: dict[str, dict],
+                     reach: dict[str, dict] | None = None) -> dict[str, dict[str, Any]]:
+    """What to count on each metric table's rows: the attributes several tables hold (their bare count is one
+    table's) and, with the export, the declared parent -> child pairs both on that table whose child other tables
+    hold too (a 'parent' with several values per child repeats the other tables' rows). Without an export the
+    tables an attribute sits on aren't known: attributes with 30 values or more that reach two tables."""
+    names = {t["attribute"]: t["name"] for t in _testable_attributes(scope, export)}
+    out: dict[str, dict[str, Any]] = {}
+    model = _export_model(export)
+    if model:
+        graph = _export_table_graph(model)
+        smart = _smart_attributes(model)
+        shared = {a for a, ts in graph["attr_tables"].items() if len(ts) > 1 and a in names and a not in smart}
+        rels = [(r["child"], r["parent"]) for r in _export_relationships(model, export)
+                if "many_to_many" not in str(r.get("type") or "").lower()]
+        for t in tables:
+            on = graph["on_table"].get(t, set())
+            out[t] = {"attributes": [names[a] for a in sorted(shared & on)],
+                      "pairs": [(names[c], names[p]) for c, p in rels
+                                if c in shared and {c, p} <= on and p in names and p not in smart]}
+    else:
+        distinct = {a["name"]: _distinct(a) or 0 for a in scope.get("attributes") or []}
+        for t, e in tables.items():
+            picks = []
+            for base, name in sorted(names.items()):
+                on_t = [x for x, v in ((reach or {}).get(base) or {}).items() if v.get("verdict") == "reaches"]
+                if len(on_t) > 1 and e["table"] in on_t and distinct.get(name, 0) >= 30:
+                    picks.append(name)
+            out[t] = {"attributes": picks, "pairs": []}
+    return {t: p for t, p in out.items() if p["attributes"]}
+
+
+def count_on_tables(ask: Callable[[str], dict | None], scope: dict, plan: dict[str, dict], tables: dict[str, dict],
+                    where: str = "", batch: int = 8) -> dict[str, Any]:
+    """{"counts": {table: {attribute: n}}, "contradicted": [{child, parent, table, values, pairs}], "errors",
+    "pending"}. One query per table and batch, keys first: a child with one row per value there has one parent
+    value by construction, so only the pairs of the others are asked. A table whose anchor reads several tables
+    can't be told apart and is left out."""
+    M, clause = quote_model(scope["model"]), f" WHERE {where}" if where else ""
+    counts: dict[str, dict[str, float]] = {}
+    contradicted: list[dict[str, Any]] = []
+    errors: list[dict[str, str]] = []
+    pending = 0
+
+    def read(e: dict, cols: list[tuple[Any, str]]) -> dict[Any, float]:
+        nonlocal pending
+        got: dict[Any, float] = {}
+        for i in range(0, len(cols), max(batch, 1)):
+            part = cols[i:i + max(batch, 1)]
+            res = ask("SELECT " + ", ".join(f"{distinct_on_rows(e['anchor'], x)} AS d{j}"  # nosec B608  # identifiers are quoted; the connector is read-only
+                                            for j, (_, x) in enumerate(part)) + f" FROM {M}{clause}")
+            if res is None:
+                pending += 1
+                continue
+            if not res.get("ok") or not res.get("rows"):
+                errors.append({"table": e["table"], "error": str(res.get("error") or "no rows")[:200]})
+                continue
+            for j, (key, _) in enumerate(part):
+                n = _num(res["rows"][0].get(f"d{j}"))
+                if n is not None:
+                    got[key] = n
+        return got
+
+    for t, p in plan.items():
+        e = tables[t]
+        if not e.get("anchor") or e.get("anchor_reads_several_tables"):
+            continue
+        got = read(e, [(n, quote_ident(n)) for n in p["attributes"]])
+        if not got:
+            continue
+        counts[e["table"]] = got
+        repeats = [(c, q) for c, q in p["pairs"] if c in got and e["rows"] and got[c] < 0.99 * e["rows"]]
+        pairs = read(e, [((c, q), f"{_key_expr(c)} || '|' || {_key_expr(q)}") for c, q in repeats])
+        for (c, q), n in pairs.items():
+            if n > got[c] * 1.01:   # as classify_pair: up to 1% are exceptions
+                contradicted.append({"child": c, "parent": q, "table": e["table"], "values": got[c], "pairs": n})
+    return {"counts": counts, "contradicted": contradicted, "errors": errors, "pending": pending}
+
+
+def correct_distinct_counts(scope: dict, counts: dict[str, dict[str, float]]) -> list[dict[str, Any]]:
+    """Raise each shared attribute's `distinct_values` to the most any one table holds (the bare count stays as
+    `distinct_alone`), and list those whose bare count reads low: analysts' COUNT(DISTINCT ...) does too."""
+    out = []
+    for a in scope.get("attributes") or []:
+        per = {t: n for t, v in counts.items() for x, n in v.items() if x == a["name"]}
+        prof = a.get("profile") or {}
+        alone = _num(prof.get("distinct_alone", prof.get("distinct_values")))
+        if not per or alone is None:
+            continue
+        table = max(per, key=lambda t: per[t])
+        if per[table] > alone + 0.5:
+            prof.update(distinct_alone=alone, distinct_values=per[table])
+            out.append({"attribute": a["name"], "alone": alone, "most": per[table], "table": table, "by_table": per})
+    return out
+
+
 def metric_tables(scope: dict) -> dict[str, dict[str, Any]]:
     """Tables the raw fact metrics read, largest first: their metrics, their rows (the fullest metric's non-blank
     rows, from scope's anchor counts) and their anchor (the model's anchor when it reads the table, else the
@@ -3252,11 +3444,12 @@ def _export_table_graph(model: dict) -> dict[str, Any]:
     return {"attr_tables": attr_tables, "lookup": lookup, "on_table": on_table, "parents": parents}
 
 
-def reached_attributes(table: str, graph: dict[str, Any], metric_tables: set[str] | None = None) -> set[str]:
+def reached_attributes(table: str, graph: dict[str, Any], metric_tables: set[str] | None = None,
+                       many: set[tuple[str, str]] | None = None) -> set[str]:
     """Attributes a fact table reaches: those mapped on the tables it reaches through lookups, then each one's
     parents, grandparents... in the model's relationships (one-to-many or one-to-one; never many-to-many). A
     child of a reached attribute is not reached: grouping by it repeats or splits the fact's rows."""
-    seen = {a for t in _reached_tables(table, graph, metric_tables) for a in graph["on_table"].get(t, ())}
+    seen = {a for t in _reached_tables(table, graph, metric_tables, many) for a in graph["on_table"].get(t, ())}
     todo = list(seen)
     while todo:
         for p in graph["parents"].get(todo.pop(), ()):
@@ -3266,19 +3459,22 @@ def reached_attributes(table: str, graph: dict[str, Any], metric_tables: set[str
     return seen
 
 
-def _reached_tables(table: str, graph: dict[str, Any], metric_tables: set[str] | None = None) -> set[str]:
+def _reached_tables(table: str, graph: dict[str, Any], metric_tables: set[str] | None = None,
+                    many: set[tuple[str, str]] | None = None) -> set[str]:
     """Tables a fact table reaches the way Mosaic joins: from a table to the lookup table of each attribute
     mapped on it (many rows to one), then on from that lookup (a snowflake). Also, from a table some metric
     reads, to a table with no metric that shares one of its own attributes (an attribute whose lookup is that
     table: a period mapping table keyed on the fact's own period). Never from a lookup back to the other tables
-    its key is mapped on: that is how a fact reaches another fact's rows, many to many."""
+    its key is mapped on: that is how a fact reaches another fact's rows, many to many. `many`: (attribute,
+    table) pairs counted to have several rows per value there (a department looked up on the employees' table):
+    no path either, as the department's facts would repeat per employee."""
     metric_tables = metric_tables or set()
     seen, todo = {table}, [table]
     while todo:
         t = todo.pop()
         for a in sorted(graph["on_table"].get(t, ())):
             lt = graph["lookup"].get(a)
-            nxt = {lt} if lt else set()
+            nxt = {lt} if lt and (a, lt) not in (many or set()) else set()
             if lt == t and t in metric_tables:
                 nxt |= {x for x in graph["attr_tables"].get(a, set()) if x not in metric_tables}
             for x in sorted(nxt - seen):
@@ -3291,37 +3487,83 @@ def _rows(e: dict) -> float:
     return float(e.get("rows") or 0)
 
 
-def tables_from_export(scope: dict, export: dict | None) -> dict[str, Any] | None:
+def _own_dates(table: str, graph: dict[str, Any], scope: dict, metric_tabs: set[str]) -> set[str]:
+    """The attributes that can be a table's own period: its own dates and calendar attributes, what a calendar
+    table keyed on one of them holds, and their parents and time attributes. A date reached through another key
+    (an entity's start date, from that entity's table) is that entity's, not the table's period."""
+    dated = {_base_name(a["name"]) for a in scope.get("attributes") or []
+             if (a.get("type") or "").lower() in ("date", "timestamp") or looks_like_stored_date(a)
+             or _CALENDAR_NAME.search(_words(a["name"]))}
+    seen = graph["on_table"].get(table, set()) & dated
+    for a in sorted(seen):
+        for t in graph["attr_tables"].get(a, set()) - metric_tabs:
+            seen = seen | (graph["on_table"].get(t, set()) & dated)
+    todo = list(seen)
+    while todo:
+        for p in graph["parents"].get(todo.pop(), ()):
+            if p in dated and p not in seen:
+                seen = seen | {p}
+                todo.append(p)
+    return seen
+
+
+def _one_row_per_key(t: str, f: str, e: dict, graph: dict[str, Any], reached: set[str],
+                     counts: dict[str, float]) -> tuple[bool, str | None]:
+    """(may table t be fact f's lookup, its key): an attribute looked up on t that f's side holds too must have one
+    row per value on t. Without counts the lookup setting is trusted; a lookup set to a table with many rows per
+    value (a category looked up on the entity's table) doesn't make that table a dimension of f."""
+    links = sorted(a for a, lt in graph["lookup"].items() if lt == t and graph["attr_tables"].get(a, set()) & (reached - {t}))
+    known = {a: counts[a] for a in links if a in counts}
+    unique = [a for a in known if e["rows"] and known[a] >= 0.999 * e["rows"]]
+    if unique:
+        return True, unique[0]
+    if known and len(known) == len(links) and e["rows"]:
+        return False, None
+    return True, next((a for a in links if a not in known), None) if links else None
+
+
+def tables_from_export(scope: dict, export: dict | None, counted: dict | None = None) -> dict[str, Any] | None:
     """Facts and dimension tables, and which attributes reach each, from the export alone. A table some fact
     metric reads is a dimension when a larger metric table reaches it as a lookup (its key is that table's
-    attribute): its metrics describe the entity, one row each, and are not anchors."""
+    attribute): its metrics describe the entity, one row each, and are not anchors. With `counted` (count_on_tables)
+    the key must have one row per value there, and a declared parent with several values per child doesn't carry
+    the child's other facts up: those read 'many_to_many' (the groups overlap)."""
     model = _export_model(export)
     tables = metric_tables(scope)
     if not model or not tables:
         return None
     graph = _export_table_graph(model)
     metric_tabs = {t.casefold() for t in _export_fact_tables(model)} | set(tables)
-    reached = {t: _reached_tables(t, graph, metric_tabs) for t in tables}
-    attrs = {t: reached_attributes(t, graph, metric_tabs) for t in tables}
+    loose = {t: reached_attributes(t, graph, metric_tabs) for t in tables}
+    broken = {(_base_name(c["child"]), _base_name(c["parent"])) for c in (counted or {}).get("contradicted") or []}
+    graph = {**graph, "parents": {c: {p for p in ps if (c, p) not in broken} for c, ps in graph["parents"].items()}}
+    on_rows = {t.casefold(): {_base_name(a): n for a, n in v.items()}
+               for t, v in ((counted or {}).get("counts") or {}).items()}
+    many = {(a, t) for t, v in on_rows.items() for a, n in v.items() if t in tables and n < 0.99 * _rows(tables[t])}
+    reached = {t: _reached_tables(t, graph, metric_tabs, many) for t in tables}
+    attrs = {t: reached_attributes(t, graph, metric_tabs, many) for t in tables}
     dims: dict[str, dict[str, Any]] = {}
     for t, e in tables.items():
         by = [f for f in tables if f != t and t in reached[f] and (
             (_rows(tables[f]) > _rows(e)) if e["rows"] is not None and tables[f]["rows"] is not None
             else f not in reached[t] if e["rows"] is None and tables[f]["rows"] is None
             else False)]   # one count unknown (a table whose metrics read several tables): can't say which is larger
-        if by:
-            keys = sorted(a for a, lt in graph["lookup"].items()
-                          if lt == t and graph["attr_tables"].get(a, set()) & (reached[by[0]] - {t}))
-            dims[t] = {"reached_by": tables[by[0]]["table"], "key": keys[0] if keys else None, "evidence": "export"}
+        for f in by:
+            ok, key = _one_row_per_key(t, f, e, graph, reached[f], on_rows.get(t) or {})
+            if ok:
+                dims[t] = {"reached_by": tables[f]["table"], "key": key, "evidence": "export"}
+                break
     if len(dims) == len(tables):   # every table reaching another one both ways: no dimension can be told apart
         dims = {}
     reach: dict[str, dict[str, dict[str, Any]]] = {}
     for a in graph["attr_tables"]:
-        reach[a] = {tables[t]["table"]: {"verdict": "reaches" if a in attrs[t] else "not_reached",
+        reach[a] = {tables[t]["table"]: {"verdict": "reaches" if a in attrs[t] else
+                                         "many_to_many" if a in loose[t] else "not_reached",
                                          "source": "export"} for t in tables}
     own = {t: set(graph["on_table"].get(t, ())) for t in tables}
     keys = {t: sorted(a for a, lt in graph["lookup"].items() if lt == t) for t in tables}
-    return {"tables": tables, "dimensions": dims, "reach": reach, "source": "export", "own": own, "keys": keys}
+    return {"tables": tables, "dimensions": dims, "reach": reach, "source": "export", "own": own, "keys": keys,
+            "own_dates": {t: _own_dates(t, graph, scope, metric_tabs) for t in tables}}
 
 
 def _alone_sql(M: str, N: str, A: str, base: str) -> str:
@@ -3469,20 +3711,33 @@ def _own_attributes(scope: dict, table: str, own: set[str] | None) -> set[str]:
 def _row_id(scope: dict, fact: dict, own: set[str]) -> str | None:
     """A fact's own row id: as many values as the fact has rows and reaching it; one on the fact's own table
     first (a header fact's id also reaches the facts that join to it), then the fewest facts reached."""
+    shared = {n for v in (scope.get("table_counts") or {}).values() for n in v}
+
+    def on_rows(a: dict) -> float | None:   # its values on this fact's rows; a key counted on other tables only isn't here
+        n = values_on(scope, a["name"], fact["table"])
+        return n if n is not None or a["name"] in shared else _distinct(a)
     hits = [a["name"] for a in scope.get("attributes") or []
-            if fact["rows"] and _distinct(a) == fact["rows"] and reach_of(scope, a["name"], fact["table"]) != "not_reached"]
+            if fact["rows"] and on_rows(a) == fact["rows"] and reach_of(scope, a["name"], fact["table"]) != "not_reached"]
     n_reached = {n: sum(1 for f in scope.get("facts") or [] if reach_of(scope, n, f["table"]) == "reaches") for n in hits}
     return min(hits, key=lambda n: (n not in own, n_reached[n], n)) if hits else None
 
 
 def multi_fact_entity(scope: dict) -> dict[str, Any] | None:
-    """The entity for a model with several facts: an attribute that reaches the most facts (every one, ideally),
-    then one that looks like an identifier, then the most values; never a fact's row id, a date or a number with
-    fractions. The single-fact guess picked one fact's row id here, and the relationship pairs then cross-joined."""
+    """The entity for a model with several facts: among the attributes that reach more than half of them, the one
+    that tells the most apart for the facts it reaches (share of facts x log of its values, more when it looks
+    like an identifier), then one more tables hold; never a fact's row id unless a lookup table is keyed on it
+    or it repeats on two other facts, a date or a number with fractions. Reaching every fact isn't enough: on a model whose plan is stored per
+    department, a five-value department beat the customer five of seven facts hold."""
     facts = scope.get("facts") or []
     if len(facts) < 2 or not scope.get("reach"):
         return None
-    row_ids = {f.get("row_id") for f in facts if f.get("row_id")}
+    keyed = {str(d.get("key") or "").casefold() for d in scope.get("dimension_tables") or []}
+    counts = scope.get("table_counts") or {}
+    held = {n: sum(1 for v in counts.values() if n in v) for v in counts.values() for n in v}
+    rows = {f["table"]: f.get("rows") or 0 for f in facts}
+    repeats = {n: sum(1 for t, v in counts.items() if n in v and v[n] < 0.99 * rows.get(t, 0)) for n in held}
+    row_ids = {f["row_id"] for f in facts if f.get("row_id") and _base_name(f["row_id"]) not in keyed
+               and repeats.get(f["row_id"], 0) < 2}
     by_attr = {a["name"]: a for a in scope.get("attributes") or []}
     best = None
     for t in _testable_attributes(scope, None):
@@ -3493,7 +3748,8 @@ def multi_fact_entity(scope: dict) -> dict[str, Any] | None:
             continue
         n = sum(1 for f in facts if reach_of(scope, t["name"], f["table"]) == "reaches")
         hint = bool(_ENTITY_HINT.search(_words(t["name"]))) or "identifier" in (a.get("description") or "").lower()
-        rank = (n, hint, _distinct(a) or 0)
+        score = n / len(facts) * math.log10(_distinct(a) or 1) * (1.5 if hint else 1)
+        rank = (2 * n > len(facts), round(score, 6), held.get(t["name"], 0), _distinct(a) or 0)
         if n and (best is None or rank > best[0]):
             best = (rank, t["name"], n)
     if not best:
@@ -3514,7 +3770,8 @@ def reuse_fact_structure(scope: dict, previous: dict) -> dict[str, Any] | None:
              {str(d["table"]).casefold() for d in previous.get("dimension_tables") or []}
     if set(tables) != before:
         return None
-    out = {k: copy.deepcopy(previous[k]) for k in ("facts", "dimension_tables", "reach", "entity") if k in previous}
+    out = {k: copy.deepcopy(previous[k]) for k in ("facts", "dimension_tables", "reach", "entity", "table_counts",
+                                                     "undercounted_keys", "several_parents") if k in previous}
     for f in out["facts"] + out.get("dimension_tables", []):
         f["rows"] = tables[str(f["table"]).casefold()]["rows"]
     out["fact_source"] = f"{previous.get('fact_source') or 'previous round'} (reused: only derived metrics changed)"
@@ -3550,13 +3807,37 @@ def fact_structure(runner: Runner | None, project: str, scope: dict, *, export: 
         res = tables_by_query(ask, scope, where=where, reach=reach, log=log)
     if res is None:
         return {}
+    counted: dict[str, Any] = {}
+    if runner is not None and not res.get("waiting") and not pending:
+        counted = count_on_tables(ask, scope, table_count_plan(scope, export if res["source"] == "export" else None,
+                                                               res["tables"], res["reach"]), res["tables"], where)
+        if not counted["pending"]:
+            low = correct_distinct_counts(scope, counted["counts"])
+            scope = {**scope, "table_counts": counted["counts"]}
+            if res["source"] == "export":
+                res = tables_from_export(scope, export, counted) or res
     out: dict[str, Any] = {"fact_source": res["source"], "reach": res["reach"]}
+    if counted.get("pending"):
+        out["reach_waiting"] = "waiting for the counts per table: run scope again once the pending replies are saved"
+    elif counted:
+        out.update({k: v for k, v in (("table_counts", counted["counts"]), ("undercounted_keys", low),
+                                      ("several_parents", counted["contradicted"]),
+                                      ("table_count_errors", counted["errors"])) if v})
     if res.get("waiting"):
         out["reach_waiting"] = f"waiting for {res['waiting']}: run scope again once the pending replies are saved"
     dims = res["dimensions"]
-    out["dimension_tables"] = [{"table": e["table"], "rows": e["rows"], "metrics": e["metrics"], **dims[t]}
-                               for t, e in res["tables"].items() if t in dims]
-    view = {**scope, "reach": res["reach"]}
+    out["dimension_tables"] = [{"table": e["table"], "rows": e["rows"], "metrics": e["metrics"],
+                                "anchor": e["anchor"], **dims[t]} for t, e in res["tables"].items() if t in dims]
+    view = {**scope, "reach": res["reach"], "dimension_tables": out["dimension_tables"]}
+
+    def period_of(f: dict, own: set[str]) -> str:
+        own_dates = (res.get("own_dates") or {}).get(f["table"].casefold())
+        among = [d for d in f["dates"] if own_dates is None or _base_name(d) in own_dates
+                 or (_TIME_FORM.match(d) and _TIME_FORM.match(d).group(1).casefold() in own_dates)]
+        return guess_period(view, among=among, own=own) if among else ""
+    for f in out["dimension_tables"]:
+        f["dates"] = _dates_reaching(view, f["table"]) if res["reach"] else []
+        f["period"] = period_of(f, _own_attributes(view, f["table"], (res.get("own") or {}).get(f["table"].casefold())))
     facts = [{"table": e["table"], "anchor": e["anchor"], "rows": e["rows"], "metrics": e["metrics"],
               **({"anchor_reads_several_tables": True} if e.get("anchor_reads_several_tables") else {})}
              for t, e in res["tables"].items() if t not in dims]
@@ -3564,13 +3845,15 @@ def fact_structure(runner: Runner | None, project: str, scope: dict, *, export: 
     for f in facts:
         own = _own_attributes(view, f["table"], (res.get("own") or {}).get(f["table"].casefold()))
         f["dates"] = _dates_reaching(view, f["table"]) if res["reach"] else []
-        f["period"] = guess_period(view, among=f["dates"], own=own) if f["dates"] else ""
+        f["period"] = period_of(f, own)
         f["row_id"] = _row_id(view, f, own)
         keys = (res.get("keys") or {}).get(f["table"].casefold()) or []
         if not f["row_id"] and keys:   # no row count to match (its metrics read several tables): the attribute
             keyed = [a for a in scope.get("attributes") or [] if _base_name(a["name"]) in keys]   # keyed on the
-            if keyed:                                                                          # table, most values
-                f["row_id"] = max(keyed, key=lambda a: (_distinct(a) or 0, "__" not in a["name"]))["name"]
+            best = max(keyed, key=lambda a: (_distinct(a) or 0, "__" not in a["name"])) if keyed else None   # table,
+            if best and (not f["rows"] or (values_on(view, best["name"], f["table"]) or _distinct(best) or 0)    # most
+                         >= 0.9 * f["rows"]):   # values; a date or a wave looked up on the fact is no row id
+                f["row_id"] = best["name"]
     out["facts"] = facts
     view["facts"] = facts
     entity = multi_fact_entity(view)
@@ -3878,6 +4161,84 @@ def conditional_report_filters(export: dict | None) -> dict[str, list[str]]:
     return out
 
 
+def filters_through_shared_key(scope: dict, export: dict | None) -> list[dict[str, Any]]:
+    """Attributes on one fact's rows whose filter the other facts ignore though both hold the same entity key: an
+    event's type, WHERE'd, keeps every customer's sales, while grouping by it shows each customer's sales under
+    each type it has (verified live 2026-12-17). Declared many_to_many with the key, on the attribute's own table,
+    the filter keeps the entities with any such row (right on both tenants tried). Per table: its attributes, the
+    key and the facts that ignore them. [{table, key, attributes, facts}]"""
+    model = _export_model(export)
+    facts = {str(f["table"]).casefold(): f for f in scope.get("facts") or []}
+    if not model or len(facts) < 2 or not scope.get("table_counts"):
+        return []
+    graph = _export_table_graph(model)
+    smart = _smart_attributes(model)
+    up: dict[str, set[str]] = {}
+    for r in _export_relationships(model, export):
+        up.setdefault(r["child"], set()).add(r["parent"])
+    display = {str((a.get("information") or {}).get("name") or "").lower(): str((a.get("information") or {}).get("name"))
+               for a in model.get("attributes") or []}
+    listed = {_base_name(a["name"]) for a in scope.get("attributes") or []}
+    counts = {t.casefold(): {_base_name(a): n for a, n in v.items()} for t, v in scope["table_counts"].items()}
+    out = []
+    for t, f in facts.items():
+        keys = [k for k in counts.get(t, {}) if any(k in counts.get(o, {}) for o in facts if o != t)]
+        if not keys or not f.get("rows"):
+            continue
+        key = max(keys, key=lambda k: (counts[t][k], k))
+        others = [o for o in facts if o != t and key in counts.get(o, {})]
+        if counts[t][key] >= 0.99 * f["rows"]:
+            continue   # one row per key there: its attributes are the key's own
+        above = _ancestors(up, key)
+        loose = [a for a in sorted(graph["on_table"].get(t, ())) if a in listed and a not in smart and a not in above
+                 and a != key and a not in counts[t] and a != _base_name(str(f.get("row_id") or ""))]
+        if loose:
+            out.append({"table": f["table"], "key": display.get(key, key), "attributes": [display.get(a, a) for a in loose],
+                        "facts": [facts[o]["table"] for o in others]})
+    return out
+
+
+def shared_key_finding(g: dict[str, Any], live: dict | None, round_no: int | None) -> dict[str, Any]:
+    names = ", ".join(g["attributes"][:12]) + (f" and {len(g['attributes']) - 12} more" if len(g["attributes"]) > 12 else "")
+    f = integrity_finding(
+        f"J-through-key-{_slug(g['table'])}", f"{len(g['attributes'])} attribute(s) of {g['table']} don't filter the other facts",
+        "relationship",
+        f"{names} sit on {g['table']}, which holds {g['key']} as {', '.join(g['facts'])} do, but nothing relates them to "
+        f"it: a WHERE on one returns the other facts' full totals, with no error"
+        + (f". Seen live: {live['attribute']} = {live.get('sent')} counts {live.get('filtered')} rows of "
+           f"'{live['anchor']}', its group holds {live.get('grouped')}" if live else " (model export, not tested)"),
+        f"If people ask '<another fact> of the {g['key']}s with such a row', declare each many_to_many with {g['key']} on "
+        f"{g['table']}: the filter then keeps every {g['key']} with any matching row, and two filters on that table hold "
+        f"on the same row. Groups still overlap, so they don't add up to the total: say so in the descriptions. Don't "
+        f"put time attributes on a date used this way (its filter stops working). Approve all, Modify to name the ones "
+        f"people filter by, or Decline.", round_no=round_no, impact="medium", source="probe",
+        actions=[{"kind": "wire_relationships", "args": {"relationships": [
+            {"parent_attribute": a, "child_attribute": g["key"], "type": "many_to_many", "relationship_table": g["table"]}
+            for a in g["attributes"]]}}],
+        checks=[{"command": "probe", "expect": "no such attribute, or declined"}])
+    return f
+
+
+def undercounted_finding(k: dict[str, Any], scope: dict, round_no: int | None) -> dict[str, Any]:
+    """COUNT(DISTINCT key) counts one table's keys: a governed count on the fullest table, whatever the query."""
+    home = next((f for f in [*(scope.get("facts") or []), *(scope.get("dimension_tables") or [])]
+                 if f["table"] == k["table"]), {})
+    base = _base_name(k["attribute"])
+    others = "; ".join(f"{t}: {n:,.0f}" for t, n in sorted(k["by_table"].items(), key=lambda x: -x[1]))
+    return integrity_finding(
+        f"K-distinct-{_slug(base)}", f"COUNT(DISTINCT {base}) counts {k['alone']:,.0f} of {k['most']:,.0f}", "missing_metric",
+        f"Several tables hold '{base}' ({others}). COUNT(DISTINCT \"{k['attribute']}\") reads one of them, whatever the "
+        f"attribute's lookup table is, also next to a metric and when grouped, with no error",
+        f"Add a governed count guided by '{home.get('anchor')}' ({k['table']}), so that it counts that table's values in "
+        f"every query, and say in the attribute's description to use it. Changing the lookup table doesn't help. Approve, "
+        f"Modify (another table's values meant: name its metric), or Decline.", round_no=round_no, source="probe",
+        actions=[{"kind": "create_conditional_metric", "args": {
+            "name": f"distinct {base}", "count_attribute": base, "base_metric": home.get("anchor"),
+            "description": f"Number of different {base} values on {k['table']}. Read with SUM(); use it instead of "
+                           f"COUNT(DISTINCT), which counts one of the tables that hold {base}."}}] if home.get("anchor") else None,
+        checks=[{"command": "check", "expect": "no question counts the key with COUNT(DISTINCT)"}])
+
+
 def export_checks(scope: dict, export: dict | None) -> dict[str, Any]:
     """What the export alone says about filters and fact metrics (no query): attributes whose filter will be
     ignored, conditional metrics that ignore the report's filter, fact metrics reading several tables."""
@@ -3890,6 +4251,9 @@ def export_checks(scope: dict, export: dict | None) -> dict[str, Any]:
     several = {m["name"]: m["reads_tables"] for m in scope.get("metrics") or [] if len(m.get("reads_tables") or []) > 1}
     if several:
         out["multi_table_metrics"] = several
+    through = filters_through_shared_key(scope, export)
+    if through:
+        out["filters_through_shared_key"] = through
     risky = dates_filtering_through_an_entity(scope, export)
     if risky:
         out["dates_filtering_through_an_entity"] = risky
@@ -4107,6 +4471,7 @@ def partial_reach_finding(gaps: list[dict], columns: dict[str, str], round_no: i
     return f
 
 
+CASE_FANOUT_TESTS = 2   # declared parents with several values per child the probe tries beside a CASE (two queries each)
 EXPORT_FILTER_TESTS = 12   # attributes the export predicts ignored whose filter the probe tries (two or three queries each)
 
 
@@ -4532,6 +4897,12 @@ def _export_model(export: dict | None) -> dict | None:
     return (m[0] if m else None) if isinstance(m, list) else m
 
 
+def _plain_column(text: str) -> str:
+    """The physical column a form's expression is, '' for a formula: exports write [Column Name] or COLUMN_NAME."""
+    m = re.fullmatch(r"\[([^\[\]]+)\]|([A-Za-z_][\w$#]*)", (text or "").strip())
+    return (m.group(1) or m.group(2)) if m else ""
+
+
 def export_forms(scope: dict, export: dict | None) -> dict[str, dict[str, Any]]:
     """Per connector attribute: its table, and each form with its physical column, whether the connector lists
     it, and the name to query it by. The connector shows a key form as the attribute and other forms as
@@ -4555,14 +4926,14 @@ def export_forms(scope: dict, export: dict | None) -> dict[str, dict[str, Any]]:
             by_table: dict[str, str] = {}   # a form can read a column in several tables (the fact and a lookup)
             for e in f.get("expressions") or []:
                 et = (e.get("expression") or {}).get("text") or ""
-                ecol = et[1:-1] if re.fullmatch(r"\[[^\[\]]+\]", et.strip()) else ""
+                ecol = _plain_column(et)
                 for t in e.get("tables") or []:
                     if t.get("name"):
                         tables.append(str(t["name"]))
                         if ecol:
                             by_table.setdefault(str(t["name"]), ecol)
             text = ((f.get("expressions") or [{}])[0].get("expression") or {}).get("text") or ""
-            col = text[1:-1] if re.fullmatch(r"\[[^\[\]]+\]", text.strip()) else ""
+            col = _plain_column(text)
             fname = str(f.get("name") or "").lower()
             is_key = f.get("id") == key_id
             cands = ([cname, f"{cname} ({fname})", f"{cname}__{fname}", f"{cname} (id)", f"{cname}__id"] if is_key
@@ -5882,9 +6253,13 @@ def time_shift_from_scope(path: str) -> dict[str, dict]:
                                     for a in scope.get("attributes") or [] if _base_name(a["name"]) in bases
                                     and not bases[_base_name(a["name"])].get("via_many_to_many")}
         out[METRIC_FACTS_KEY] = metric_facts(scope)
+    low = undercounted_for_lint(scope)
+    if low:
+        out[UNDERCOUNTED_KEY] = low
     return out
 
 
+UNDERCOUNTED_KEY = "\x00undercounted_keys"   # in the lint mapping: {attribute: its bare and true counts}
 METRIC_FACTS_KEY = "\x00metric_facts"   # in the lint mapping: {casefolded metric: fact tables it reads, None = unknown}
 
 
@@ -6075,7 +6450,8 @@ def attribute_subquery_lint(sql: str) -> list[str]:
     """An outer aggregate over a FROM subquery that groups attributes alone (no aggregate in its SELECT) is
     pushed down and misreads: SELECT COUNT(*) FROM (SELECT a FROM m GROUP BY 1) t read 1 on one tenant and the
     fact's row count on the other, where the attribute has 10 and 5 values (verified live 2026-11-21). An
-    ORDER BY ... LIMIT in the subquery stops the push-down; COUNT(DISTINCT a) is the plain alternative."""
+    ORDER BY ... LIMIT in the subquery stops the push-down. COUNT(DISTINCT a) is right only for an attribute one
+    table holds: for a key several tables hold it counts one of them (undercounted_key_lint)."""
     text = _SQL_LITERAL.sub("''", sql or "")
     hits = []
     for a, b in _from_subqueries(text):
@@ -6090,9 +6466,37 @@ def attribute_subquery_lint(sql: str) -> list[str]:
     if not hits:
         return []
     return [f"it aggregates over a subquery that groups attributes alone ({'; '.join(hits)}): Mosaic pushes that "
-            f"down and miscounts (COUNT(*) read 1, or the fact's row count); COUNT(DISTINCT <attribute>) counts every "
-            f"value it lists (its lookup, values without fact rows included), or put ORDER BY ... LIMIT in the "
-            f"subquery"]
+            f"down and miscounts (COUNT(*) read 1, or the fact's row count); put ORDER BY ... LIMIT in the subquery, or "
+            f"use a governed count metric. COUNT(DISTINCT <attribute>) works only for an attribute one table holds"]
+
+
+def undercounted_key_lint(sql: str, keys: dict[str, dict] | None) -> list[str]:
+    """COUNT(DISTINCT key) over a key several tables hold, which Mosaic reads from one of them (scope.json
+    `undercounted_keys`). Quiet when a WHERE names an attribute that table can't reach: the count then comes from
+    the filter's own table and is right (verified live 2026-12-17), and inside CASE WHEN <metric> ..., which picks
+    the table."""
+    text = _SQL_LITERAL.sub("''", sql or "")
+    out = []
+    for name, k in sorted((keys or {}).items()):
+        if not re.search(rf'count\s*\(\s*distinct\s+(?:cast\s*\(\s*)?(?:"{re.escape(name)}"|{re.escape(name)}\b)', text, re.I):
+            continue
+        if any(_mentions(m.group(2), x) for m in _FILTER_CLAUSE.finditer(text) for x in k.get("moved_by") or []):
+            continue
+        out.append(f"COUNT(DISTINCT \"{name}\") reads {k['alone']:,.0f}, the values of one table Mosaic picks; "
+                   f"'{k['table']}' holds {k['most']:,.0f} (scope.json undercounted_keys). Use a governed count metric, or "
+                   f"count on the fact you mean: COUNT(DISTINCT CASE WHEN \"<a fact metric of it>\" IS NOT NULL THEN "
+                   f"\"{name}\" END)")
+    return out
+
+
+def undercounted_for_lint(scope: dict) -> dict[str, dict]:
+    """scope's undercounted keys for the lint, each with the attributes that move its count off the picked table."""
+    out = {}
+    for k in scope.get("undercounted_keys") or []:
+        picked = [t for t, n in (k.get("by_table") or {}).items() if _close(n, k["alone"])]
+        out[k["attribute"]] = {**k, "moved_by": [a["name"] for a in scope.get("attributes") or [] if picked and all(
+            reach_of(scope, a["name"], t) not in (None, "reaches") for t in picked)]}
+    return out
 
 
 _CONSTANT_CASE = re.compile(r"\bsum\s*\(\s*case\b(?:(?!\bend\b).)*?\bthen\s+\d+(?:\.\d+)?\s*(?:else\s+(?:\d+(?:\.\d+)?|null)\s*)?"
@@ -6237,7 +6641,8 @@ def _sql_lint(sql: str, shifted: dict[str, dict] | None = None) -> list[str]:
             + compound_filter_lint(sql, (shifted or {}).get(COMPOUNDS_KEY)) + attribute_subquery_lint(sql)
             + ntile_lint(sql) + window_shift_lint(sql)
             + wrapped_aggregate_lint(sql, (shifted or {}).get(AGGREGATES_KEY)) + unqueryable_alias_lint(sql)
-            + ignored_filter_lint(sql, (shifted or {}).get(IGNORED_FILTERS_KEY), (shifted or {}).get(METRIC_FACTS_KEY)))
+            + ignored_filter_lint(sql, (shifted or {}).get(IGNORED_FILTERS_KEY), (shifted or {}).get(METRIC_FACTS_KEY))
+            + undercounted_key_lint(sql, (shifted or {}).get(UNDERCOUNTED_KEY)))
 
 
 def output_columns(sql: str) -> list[str | None] | None:

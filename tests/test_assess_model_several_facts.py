@@ -158,7 +158,9 @@ def _structured(source="export"):
 class FactTableTests(unittest.TestCase):
     def test_export_tells_a_table_that_describes_an_entity_from_a_fact(self):
         scope, runner = _structured("export")
-        self.assertEqual(runner.calls, [])                       # the export answers everything
+        # the export answers everything but the keys several tables hold: one count per metric table
+        self.assertEqual(len(runner.calls), 3)
+        self.assertTrue(all(q.startswith("SELECT COUNT(DISTINCT CASE WHEN ") for q in runner.calls))
         self.assertEqual([f["table"] for f in scope["facts"]], ["orders", "returns"])
         self.assertEqual([(d["table"], d["key"], d["reached_by"]) for d in scope["dimension_tables"]],
                          [("stores", "store id", "orders")])
@@ -271,7 +273,7 @@ class ScopeCommandTests(unittest.TestCase):
                 scope = json.load(f)
             self.assertEqual(scope["sources"]["export"]["file"], "export.json")
             self.assertEqual(am.reach_of(scope, "return reason", "orders"), "not_reached")
-            self.assertEqual(len(runner.calls), 1)   # the anchor counts only
+            self.assertEqual(len(runner.calls), 4)   # the anchor counts, then the shared keys on each metric table
 
 
 class RelationshipReachTests(unittest.TestCase):

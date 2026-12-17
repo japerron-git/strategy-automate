@@ -87,7 +87,9 @@ entity: not anchors), `reach` (per attribute and fact: reaches, not_reached, cro
 no_path) and `entity` (an attribute that reaches the most facts, never a row id). Reach comes from the
 model export (`--model-export`, offline) or, without it, from one query per fact and attribute (`--no-reach`
 skips them). `relationships`, `roles`, `probe` and `join-paths` read them: each attribute and metric is checked
-against a fact it reaches. See "Models with several fact tables" in the memory note.
+against a fact it reaches. Keys several tables hold are counted on each table (`table_counts`; a few queries,
+in replay one or two more passes): `undercounted_keys` lists those `COUNT(DISTINCT ...)` reads low, `several_parents`
+the declared parents with several values per child. See "Models with several fact tables" in the memory note.
 
 `scope` also writes a **maturity estimate** (M0 raw build → M4 analyst-ready) from names,
 descriptions, formulas and profiles: default names, metrics that look like attributes (IDs or codes
@@ -371,8 +373,8 @@ re-run exposed. The updated `findings.json` is the record for the next round.
 - Read-only until a change plan is approved; every write goes through `build-mosaic-model`.
 - Never present unsourced industry knowledge as fact.
 - Prefer governed metrics in question SQL; when a question needs raw SQL, that is evidence.
-- Avoid SQL shapes that change answers (`COUNT(DISTINCT CASE …)` next to metrics, filters inside
-  subqueries, `COUNT(*)`) — `memory/reference_mcp_tools.md`.
+- Avoid SQL shapes that change answers (`COUNT(DISTINCT CASE …)` next to metrics, `COUNT(DISTINCT <key>)` of a
+  key several tables hold, filters inside subqueries, `COUNT(*)`) — `memory/reference_mcp_tools.md`.
 - Keep tenant data, model names and results out of durable repo files; working files stay local.
 - Keep each question's SQL bounded (`LIMIT`, filters) on large models.
 

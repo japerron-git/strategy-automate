@@ -23,7 +23,8 @@ from sourced research per assessment, never from this file.
 ## Relationship review
 
 `assess_model.py relationships` tests functional dependencies in the data: child → parent holds when
-`COUNT(DISTINCT child) = COUNT(DISTINCT child || parent)` (NULL kept as a value).
+`COUNT(DISTINCT child) = COUNT(DISTINCT child || parent)` (NULL kept as a value; with several facts on one fact's
+rows, `CASE WHEN "<anchor>" IS NOT NULL`: attributes of different facts in one query change each other's counts).
 
 | Result | Meaning | Typical recommendation |
 |---|---|---|
@@ -239,14 +240,37 @@ Aggregates of fact metrics run on the fact. So:
     same facts and entity tables in 13 queries (replay asks one key test per table per pass: 3 passes). On a
     second model (4 facts; two entity tables carrying metrics, each the lookup of a larger fact) the lookup rule
     alone missed 2 of 6 live reaches; with the relationships all agree but the one child.
+  - **Keys several tables hold** (verified live 2026-12-17, two tenants): `COUNT(DISTINCT key)` reads one table
+    Mosaic picks (details and the right shapes: `reference_mcp_tools.md`). `scope` counts each such key on every
+    metric table's rows (`COUNT(DISTINCT CASE WHEN "<anchor>" IS NOT NULL THEN key END)`, one query per table):
+    `table_counts`, `undercounted_keys`; `distinct_values` becomes the most any table holds, the bare count stays
+    as `distinct_alone`. From those counts: an entity table's key has one row per value (a category looked up on
+    the customers' table doesn't make that table a dimension, nor lead to its customers); a row id has one value
+    per row; the entity is the attribute that tells the most apart among those reaching more than half the facts
+    (share of facts x log of values), so a five-value department that reaches all of them doesn't beat the
+    customer. A period is the fact's own date, or one a calendar table keyed on it holds, never a date reached
+    through an entity (a customer's signup date isn't an order's period).
+  - **A declared parent with several values per child** (an order month declared above the customer):
+    `several_parents`. It reads `many_to_many` on the child's other facts: each group is right, the groups
+    overlap. Often meant, because the relationship is what makes a filter on it reach those facts, so it is
+    reported, not proposed for removal. With the counts, reach agreed with 385 of 390 live groupings on one model
+    with 8 metric tables (321 before).
+  - **Filtering one fact by another's attribute:** an event's type doesn't filter another fact's metrics even when
+    both hold the customer (the full total comes back), while grouping works. A `many_to_many` relationship to the
+    shared key, on the attribute's own table, makes the filter keep the customers with any such row (right on two
+    tenants). `export_checks.filters_through_shared_key`; `probe` tries one per table and raises
+    `J-through-key-<table>`. Time attributes on a date used this way stop its filter (one tenant).
+  - **A CASE on such an attribute beside another metric** (`SUM(m), COUNT(DISTINCT CASE WHEN "<event date>" ...)`)
+    repeated the metric on one tenant (8,682 for 6,840) and not on the other: `probe` tries it
+    (`inflated_beside_case`).
   - **No formulas from the connector:** some models' `get_semantics` lists metrics without formulas, and then
     there is no anchor and no fact table. `scope --model-export` fills each missing formula from the export in the
     connector's shape (a fact metric `sum(TABLE.COLUMN)`; a derived one `Sum({Metric})`, `Count(Order (ID))`):
     identical to the connector's on all 34 metrics of a model that shows them. The connector names a metric
     `x_1` when an attribute is also `x`. Without the export, scope's notes say `no_formulas`.
   - **Per-fact scope:** `facts` (table, anchor, rows, metrics, the dates that reach it, its period, its row id),
-    `dimension_tables` and `entity` (an attribute reaching the most facts, then one that looks like an
-    identifier, then the most values; never a row id, a date or a fraction). A fact's row id is an attribute
+    `dimension_tables` (each with its own anchor and period) and `entity` (see "Keys several tables hold"; never
+    a row id, a date or a fraction). A fact's row id is an attribute
     with one value per row that reaches it, on its own table first: a header fact's id (an application) also
     reaches the facts that join to it. Its period prefers its own date (mapped on its table, or named like it
     without the export) over one it reaches through another table, after the period-name preference. `relationships` uses that entity
@@ -451,8 +475,8 @@ Resolved:
   tenants): `SELECT COUNT(*) FROM (SELECT a FROM m GROUP BY 1) t` read 1 on one tenant and the fact's row count
   on the other (the attribute had 10 and 5 values); `COUNT(v)` in the same query was right on one and not the
   other. With `ORDER BY 1 LIMIT n` in the subquery both read right, as did a subquery with a metric in it
-  (`... HAVING COUNT(<anchor>) > 0`, the probe's entity count) and `COUNT(DISTINCT a)` (every value the attribute
-  lists, lookup-only ones included). `check --bank` warns (`attribute_subquery_lint`). `probe` relies on the
+  (`... HAVING COUNT(<anchor>) > 0`, the probe's entity count) and `COUNT(DISTINCT a)` for an
+  attribute one table holds (a key several tables hold counts one of them: "Keys several tables hold"). `check --bank` warns (`attribute_subquery_lint`). `probe` relies on the
   barrier: each attribute check is one row (groups, values with rows, rows kept) and the values are listed only
   when the counts show listed values without fact rows (item 32; same results as the stored lists on the
   other tenant's test model: 10 listed / 6 with rows / all rows kept, filtered and partner shapes too). Not yet
