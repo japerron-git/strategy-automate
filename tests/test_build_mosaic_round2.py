@@ -953,6 +953,38 @@ class RelationshipTableInferenceTests(unittest.TestCase):
         self.assertIn("1 to write, 0 skipped", err.getvalue())
         self.assertIn("via status_map.csv (inferred)", err.getvalue())
 
+    def test_the_dry_run_tells_new_relationships_from_declared_ones(self):
+        def declared(parent, kind):
+            return {"parent": {"objectId": parent}, "child": {"objectId": "C"}, "relationshipType": kind,
+                    "relationshipTable": {"objectId": "T"}}
+
+        routes = {**changeset_routes(),
+                  ("GET", r"/api/model/dataModels/M/attributes"): Resp(200, {"attributes": [
+                      {"information": {"objectId": i, "name": n}} for i, n in
+                      (("P", "Region"), ("Q", "Segment"), ("R", "Tier"), ("C", "Customer"))]}),
+                  ("GET", r"/api/model/dataModels/M/tables"): Resp(200, {"tables": [
+                      {"information": {"objectId": "T", "name": "customers"}}]}),
+                  ("GET", r"/api/model/dataModels/M/attributes/\w+"): Resp(
+                      200, {"forms": [{"expressions": [{"tables": [{"objectId": "T"}]}]}], "relationships": [
+                          declared("P", "one_to_many"), declared("Q", "many_to_many")]})}
+        m = make_m(routes)
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+            json.dump({"relationships": [{"parent_attribute": p, "child_attribute": "Customer"}
+                                         for p in ("Region", "Segment", "Tier")]}, f)
+        err = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                bm.cmd_wire_relationships(m, types.SimpleNamespace(model_id="M", hints=f.name, dry_run=True,
+                                                                   replace=False))
+        finally:
+            os.unlink(f.name)
+        text = err.getvalue()
+        self.assertRegex(text, r"already declared Region")
+        self.assertRegex(text, r"Segment.*declared as many_to_many, planned as one_to_many")
+        self.assertRegex(text, r"would PUT Tier")
+        self.assertIn("1 new of 3", text)
+        self.assertEqual(calls(m, "PUT"), [])
+
 
 # ── end to end: the CLI against the fake tenant ──────────────────────────────
 

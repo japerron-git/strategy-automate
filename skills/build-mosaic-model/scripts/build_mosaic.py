@@ -67,7 +67,7 @@ rejects a path with 404, use `discover` to find the current variant on this
 tenant's API and update ENDPOINT_CANDIDATES below.
 """
 from __future__ import annotations
-import argparse, contextlib, copy, csv, io, json, os, shutil, subprocess, sys, time, urllib.parse, uuid
+import argparse, contextlib, copy, csv, datetime, io, json, os, shutil, subprocess, sys, time, urllib.parse, uuid
 from typing import Any
 import requests
 
@@ -4280,8 +4280,26 @@ def cmd_wire_relationships(m: MSTR, args):
         print(f"  ✗ SKIP {label}: {reason}", file=sys.stderr)
     if args.dry_run:
         print(f"→ dry-run; exiting without PUTs", file=sys.stderr)
+        current: dict[str, dict | None] = {}   # child -> {relationship key: type} it has now
+        new = 0
         for p_id, c_id, rtbl_id, rtype, label in plan:
-            print(f"  ✓ would PUT {label} [{rtype}]", file=sys.stderr)
+            if c_id not in current:
+                have = None if args.replace else get_attribute_relationships(m, model_id, c_id)
+                current[c_id] = None if have is None else {_rel_key(r): str(r.get("relationshipType") or "") for r in have}
+            was = (current[c_id] or {}).get(_rel_key({"parent": {"objectId": p_id}, "child": {"objectId": c_id},
+                                                       "relationshipTable": {"objectId": rtbl_id}}))
+            if current[c_id] is None and not args.replace:
+                print(f"  ? {label} [{rtype}]: the child's current relationships can't be read; the write would refuse",
+                      file=sys.stderr)
+            elif was is None:
+                new += 1
+                print(f"  ✓ would PUT {label} [{rtype}]", file=sys.stderr)
+            elif was == rtype:
+                print(f"  = already declared {label} [{rtype}]", file=sys.stderr)
+            else:
+                print(f"  ✗ {label}: declared as {was}, planned as {rtype}: the merge refuses a type change (remove "
+                      f"the relationship first, or --replace)", file=sys.stderr)
+        print(f"→ {new} new of {len(plan)}", file=sys.stderr)
         return
 
     if not plan:
@@ -4988,6 +5006,38 @@ def cmd_get_model_object(m: MSTR, args):
     print(json.dumps(out, indent=2))
 
 
+_PLAIN_COLUMN = _re.compile(r"^(?:[A-Za-z_][\w$#]*|\[[^\[\]]+\])$")
+
+
+def tokenize_columns(kind: str, body) -> tuple[list[str], list[str]]:
+    """An attribute or fact metric PATCH refuses an expression given as text alone (8004ccde "The tree or token is
+    required for expression"), the way export-model and a plain read show it. Rewrites, in place, each one that
+    is just a column name as its column_reference token. Returns (rewritten, texts it can't rewrite)."""
+    if _kind_info(kind)["path"].rsplit("/", 2)[-2] not in ("attributes", "factMetrics"):
+        return [], []
+    done: list[str] = []
+    left: list[str] = []
+
+    def walk(node):
+        if isinstance(node, list):
+            for x in node:
+                walk(x)
+        elif isinstance(node, dict):
+            e = node.get("expression")
+            if isinstance(e, dict) and e.get("text") and not e.get("tokens") and not e.get("tree"):
+                text = str(e["text"]).strip()
+                if _PLAIN_COLUMN.match(text):
+                    node["expression"] = {"tokens": [{"type": "column_reference", "value": text}]}
+                    done.append(text)
+                else:
+                    left.append(text)
+            for v in node.values():
+                walk(v)
+
+    walk(body)
+    return done, left
+
+
 def cmd_patch_model_object(m: MSTR, args):
     """Patch/put a Mosaic-contained or legacy schema object through Modeling Service.
     The verb defaults to the one the spec defines for the kind; schema objects
@@ -5003,6 +5053,10 @@ def cmd_patch_model_object(m: MSTR, args):
     if method not in verbs:
         die(f"patch-model-object: kind {args.kind} is written with {'/'.join(verbs)} only "
             f"(the spec has no {method} for {info['path']})")
+    tokenized, text_only = tokenize_columns(args.kind, body)
+    if text_only:
+        die(f"patch-model-object: expression(s) given as text only, which the service refuses: {text_only[:3]}. Read "
+            f"the object with get-model-object --show-expression-as tokens and send the tokens")
     schema_edit = bool(getattr(args, "schema_edit", False) or info.get("schema_edit"))
     m.login(identity=info.get("needs_model", False))
     before = None
@@ -5029,6 +5083,7 @@ def cmd_patch_model_object(m: MSTR, args):
             "path": path,
             "changeset": cs,
             "schema_edit": schema_edit,
+            **({"columns_sent_as_tokens": tokenized} if tokenized else {}),
             "updated_in_changeset": updated,
             "verified": verify.json() if verify.ok and verify.text else verify.text[:args.text_limit],
         }
@@ -5648,13 +5703,98 @@ def _element_list_predicate(attribute: dict, elements: list[str]) -> dict:
                 "function": "in"}}
 
 
-def embedded_filter_body(conditions: list[tuple[dict, list[str]]]) -> dict:
+# A range on an attribute's ID form, as Studio saves it inside a metric (read back 2026-12-12 and 2026-12-14). The
+# pairs in RANGE_VERIFIED were created by this command and read the same as a WHERE in SQL (live 2026-12-15).
+RANGE_FUNCTIONS = {"between": "between", "ge": "greater_equal", "gt": "greater", "le": "less_equal", "lt": "less",
+                   "eq": "equals"}
+RANGE_VERIFIED = {("between", "date"), ("greater_equal", "date"), ("greater", "date"), ("less_equal", "date"),
+                  ("between", "int32"), ("equals", "int32")}
+_RANGE_SYMBOLS = {">=": "ge", ">": "gt", "<=": "le", "<": "lt", "=": "eq"}
+_RANGE_TYPES = {"date": "date", "integer": "number", "int32": "number", "int64": "number", "big_decimal": "number",
+                "decimal": "number", "numeric": "number", "double": "number", "float": "number"}
+
+
+def range_operator(op: str) -> str | None:
+    """'ge' / '>=' / 'BETWEEN' -> the key of RANGE_FUNCTIONS, or None."""
+    o = str(op or "").strip().lower()
+    o = _RANGE_SYMBOLS.get(o, o)
+    return o if o in RANGE_FUNCTIONS else None
+
+
+def range_problem(cond) -> str | None:
+    """Why [attribute, operator, value(, value)] isn't a range condition (its shape only), or None."""
+    if not isinstance(cond, (list, tuple)) or len(cond) < 3:
+        return "a range is [attribute, operator, value], or [attribute, between, from, to]"
+    op = range_operator(cond[1])
+    if not op:
+        return f"unknown operator '{cond[1]}' (use {', '.join(RANGE_FUNCTIONS)})"
+    want = 2 if op == "between" else 1
+    if len(cond) - 2 != want:
+        return f"'{op}' takes {want} value{'s' if want > 1 else ''}, not {len(cond) - 2}"
+    return None
+
+
+def range_constant(value: str, family: str) -> tuple[dict, Any]:
+    """(typed constant, sortable value) for a date (yyyy-mm-dd) or a number."""
+    text = str(value).strip()
+    if family == "date":
+        if not _re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+            raise ValueError(f"'{text}' is not a date (yyyy-mm-dd)")
+        return {"type": "date", "value": text}, datetime.date.fromisoformat(text)
+    if _re.fullmatch(r"[+-]?\d+", text):
+        n = int(text)
+        return {"type": "int32" if abs(n) < 2 ** 31 else "int64", "value": str(n)}, n
+    if _re.fullmatch(r"[+-]?\d*\.\d+", text):
+        return {"type": "double", "value": text}, float(text)
+    raise ValueError(f"'{text}' is not a number")
+
+
+def range_predicate(attribute: dict, definition: dict, op: str, values: list[str]) -> dict:
+    """`<attribute> (ID) <op> <value(s)>` for an embedded filter. `definition` is the attribute's GET body: the
+    system ID form's data type decides the constants' type. Dies on a type or value that doesn't fit."""
+    form = next((f for f in definition.get("forms") or [] if f.get("id") == _ID_FORM), None)
+    if not form:
+        die(f"'{attribute['name']}' has no system ID form to compare; add the condition in Studio")
+    dtype = str((form.get("dataType") or {}).get("type") or "").lower()
+    family = _RANGE_TYPES.get(dtype)
+    if not family:
+        die(f"a range needs a date or number attribute; '{attribute['name']}' is {dtype or 'of unknown type'}"
+            + (" (use --elements for a list of values)" if "char" in dtype else ""))
+    parsed = []
+    for v in values:
+        try:
+            parsed.append(range_constant(v, family))
+        except ValueError as e:
+            die(f"range on '{attribute['name']}': {e}")
+    if op == "between" and parsed[0][1] > parsed[1][1]:
+        die(f"range on '{attribute['name']}': {values[0]} is after {values[1]}")
+    return {"type": "predicate_form_qualification",
+            "predicateTree": {
+                "function": RANGE_FUNCTIONS[op], "attribute": attribute,
+                "form": {"objectId": _ID_FORM, "subType": "attribute_form_system",
+                         **({"name": form["name"]} if form.get("name") else {})},
+                "parameters": [{"parameterType": "constant", "constant": c} for c, _ in parsed]}}
+
+
+def unverified_ranges(predicates: list[dict]) -> list[str]:
+    """Range shapes no tenant has confirmed yet (operator or constant type), for the dry run."""
+    out = []
+    for p in predicates:
+        tree = p["predicateTree"]
+        kinds = {x["constant"]["type"] for x in tree["parameters"]}
+        if any((tree["function"], k) not in RANGE_VERIFIED for k in kinds):
+            out.append(f"{tree['attribute']['name']} {tree['function']} ({', '.join(sorted(kinds))})")
+    return out
+
+
+def embedded_filter_body(conditions: list[tuple[dict, list[str]]], ranges: list[dict] | None = None) -> dict:
     """POST /metrics/{id}/embeddedObjects body: one `<attribute> IN (elements)` list per
     condition, ANDed under an operator node when there are several (verified with 2 and 3).
-    elements are ID-form values; each elementId is `h<value>;<attribute objectId>`."""
-    if not conditions:
+    elements are ID-form values; each elementId is `h<value>;<attribute objectId>`. ranges are
+    range_predicate nodes, ANDed with the lists."""
+    parts = [_element_list_predicate(a, list(e)) for a, e in conditions] + list(ranges or [])
+    if not parts:
         die("a conditional metric needs at least one condition")
-    parts = [_element_list_predicate(a, list(e)) for a, e in conditions]
     tree = parts[0] if len(parts) == 1 else {"type": "operator", "function": "and", "children": parts}
     return {"subType": "filter", "qualification": {"tree": tree}}
 
@@ -5947,7 +6087,12 @@ def cmd_create_conditional_metric(m: MSTR, args):
     What it aggregates (exactly one):
       --source-metric F [--function Sum|Avg|Count]   Fn(<fact metric>); Count counts fact rows
       --count-attribute A                            Count<Distinct=True>(<attribute>)
-    Without --attribute and --elements it has no filter: the create alone, one changeset. An unfiltered
+    --range A OP V [V] (repeatable) adds `<A> between V and V`, or ge / gt / le / lt / eq V, on a date or number
+    attribute; alone or ANDed with the lists.
+    A source fact metric that is itself a count (function count over a key column) is counted, not summed: Sum over
+    it reads blank, and a ratio built on it then reads 0 (seen live 2026-12-15). Count is the default there, and
+    an explicit Sum or Avg is refused.
+    Without any condition it has no filter: the create alone, one changeset. An unfiltered
     --count-attribute count reads the fact rows only when the query involves the fact (grouping or filtering by
     a fact attribute); otherwise the entity's own table (seen live 2026-11-20). --base-metric guides it to a fact
     metric's rows always (Count<Distinct=True, MetricID=[base], Null=False>). --and, --level-rule and --replace
@@ -5983,6 +6128,7 @@ def cmd_create_conditional_metric(m: MSTR, args):
         die("pass exactly one of --source-metric or --count-attribute")
     if count_attr and function not in (None, "Count"):
         die("--count-attribute always counts distinct elements; drop --function")
+    asked_function = function
     function = "Count" if count_attr else (function or "Sum")
     if function not in CONDITIONAL_FUNCTIONS:
         die(f"--function must be one of {list(CONDITIONAL_FUNCTIONS)}")
@@ -5996,12 +6142,17 @@ def cmd_create_conditional_metric(m: MSTR, args):
     for c in extra:
         if len(c) < 2:
             die(f"--and {' '.join(c)}: give an attribute and at least one element value")
-    filtered = bool(args.attribute or args.elements)
-    if filtered and not (args.attribute and args.elements):
+    range_specs = [list(c) for c in (getattr(args, "ranges", None) or [])]
+    for c in range_specs:
+        why = range_problem(c)
+        if why:
+            die(f"--range {' '.join(map(str, c))}: {why}")
+    if bool(args.attribute) != bool(args.elements):
         die("--attribute and --elements go together: both for a filter, neither for a plain count or total")
+    filtered = bool(args.attribute or range_specs)
     if not filtered and (extra or level_rule):
-        die("--and and --level-rule need a filter (--attribute and --elements); a level rule on an unfiltered "
-            "metric isn't verified")
+        die("--and and --level-rule need a filter (--attribute and --elements, or --range); a level rule on an "
+            "unfiltered metric isn't verified")
     if not filtered and getattr(args, "replace", False):
         die("--replace needs a filter: rewriting a metric without one isn't verified")
     base_name = getattr(args, "base_metric", None)
@@ -6039,10 +6190,30 @@ def cmd_create_conditional_metric(m: MSTR, args):
                                  if f.get("category") == "ID" or f.get("id") == _ID_FORM), None) or "ID"
     else:
         source = resolve_model_object_ref(m, args.model_id, "factMetrics", "fact_metric", source_name)
+        r = m.get(f"{mp}/factMetrics/{source['objectId']}")
+        source_def = _json_or(r, {}) if r.ok else {}
+        if str(source_def.get("function") or "").lower() == "count":
+            if any(str(p.get("name") or "").lower() == "distinct"
+                   and str((p.get("value") or {}).get("value")).lower() == "true"
+                   for p in source_def.get("functionProperties") or []):
+                die(f"'{source['name']}' is a distinct count: Count over it would count rows. Count the entity with "
+                    f"--count-attribute")
+            if asked_function in ("Sum", "Avg"):
+                die(f"'{source['name']}' is a count metric: {asked_function} over it aggregates its key column and "
+                    f"reads blank. Use --function Count")
+            if asked_function is None:
+                function = "Count"
+                guide_note = f"'{source['name']}' is a count metric: counted (--function Count), not summed"
     conditions = [(resolve_model_object_ref(m, args.model_id, "attributes", "attribute", args.attribute),
-                   list(args.elements))] if filtered else []
+                   list(args.elements))] if args.attribute else []
     for c in extra:
         conditions.append((resolve_model_object_ref(m, args.model_id, "attributes", "attribute", c[0]), c[1:]))
+    ranges = []
+    for c in range_specs:
+        ref = resolve_model_object_ref(m, args.model_id, "attributes", "attribute", c[0])
+        r = m.get(f"{mp}/attributes/{ref['objectId']}")
+        if not r.ok: die(f"read '{ref['name']}': {format_mstr_error(r)}")
+        ranges.append(range_predicate(ref, _json_or(r, {}), range_operator(c[1]) or "", [str(v) for v in c[2:]]))
     level = None
     if level_rule:
         level = (resolve_model_object_ref(m, args.model_id, "attributes", "attribute", level_attr_name),
@@ -6092,7 +6263,8 @@ def cmd_create_conditional_metric(m: MSTR, args):
                                  "tokens": guided_count_tokens(source, id_form_name, base)}
         return out
 
-    filter_body = embedded_filter_body(conditions) if filtered else None
+    filter_body = embedded_filter_body(conditions, ranges) if filtered else None
+    unseen = unverified_ranges(ranges)
     if getattr(args, "dry_run", False):
         if not filtered:
             plan = [{"step": "create", "method": "POST", "path": f"{mp}/metrics", "params": q, "body": body()}]
@@ -6113,7 +6285,8 @@ def cmd_create_conditional_metric(m: MSTR, args):
             ]
         out = {"ok": True, "dry_run": True, "action": "replace" if target_id else "create", "plan": plan,
                **({"counts_on": f"the rows of fact metric '{base['name']}'"} if base is not None else {}),
-               **({"note": guide_note} if guide_note else {})}
+               **({"note": guide_note} if guide_note else {}),
+               **({"not_yet_verified_live": unseen} if unseen else {})}
         if target_id:
             out["previous_embedded_filter_id"] = previous_filter
         print(json.dumps(out, indent=2))
@@ -6235,11 +6408,22 @@ def _chars(text: str) -> list[dict]:
     return [_tok("character", c) for c in text]
 
 
-def _per_entity(function: str, ref: dict, entity: dict) -> list[dict]:
-    """`Fn([ref]) {~+, [entity]+}`: the value per entity, at report grain."""
+def _per_entity(function: str, ref: dict, entity: dict | list[dict]) -> list[dict]:
+    """`Fn([ref]) {~+, [entity]+}`: the value per entity, at report grain. Several attributes make the entity
+    their combination (`{~+, [A]+, [B]+}`, verified live 2026-12-10)."""
+    entities = entity if isinstance(entity, list) else [entity]
+    level: list[dict] = _chars("{~+")
+    for e in entities:
+        level += _chars(",") + [_tok("object_reference", f"[{e['name']}]", e)] + _chars("+")
     return ([_tok("function", function), _tok("character", "("), _tok("object_reference", f"[{ref['name']}]", ref),
-             _tok("character", ")")] + _chars("{~+,")
-            + [_tok("object_reference", f"[{entity['name']}]", entity)] + _chars("+}"))
+             _tok("character", ")")] + level + _chars("}"))
+
+
+def _entity_refs(m: MSTR, model_id: str, names) -> list[dict]:
+    """The --entity-attribute value(s), resolved; a repeated one counts once."""
+    refs = [resolve_model_object_ref(m, model_id, "attributes", "attribute", n)
+            for n in (names if isinstance(names, (list, tuple)) else [names])]
+    return list({r["objectId"]: r for r in refs}.values())
 
 
 def _outer(function: str, inner: list[dict]) -> list[dict]:
@@ -6248,13 +6432,13 @@ def _outer(function: str, inner: list[dict]) -> list[dict]:
             + _chars("{~+}") + [_tok("end_of_text", "")])
 
 
-def level_metric_tokens(source: dict, entity: dict, inner: str = "Max", outer: str = "Sum") -> list[dict]:
+def level_metric_tokens(source: dict, entity: dict | list[dict], inner: str = "Max", outer: str = "Sum") -> list[dict]:
     """`Sum(Max([M]) {~+, [Entity]+}) {~+}`: one value per entity, then added across entities (§0d rule 1).
     Right at any grouping, unlike a first/last-value rule on the period."""
     return _outer(outer, _per_entity(inner, source, entity))
 
 
-def weighted_average_tokens(value: dict, weight: dict, entity: dict) -> tuple[list[dict], list[dict]]:
+def weighted_average_tokens(value: dict, weight: dict, entity: dict | list[dict]) -> tuple[list[dict], list[dict]]:
     """Numerator `Sum(Max([A]){E} * Max([W]){E}){~+}` and denominator `Sum(Max([W]){E} * Max([A]){E} /
     Max([A]){E}){~+}` (§0d rule 2): `A/A` is NULL for entities with no value, so they drop out of the
     denominator as they do from the numerator."""
@@ -6315,7 +6499,7 @@ def cmd_create_level_metric(m: MSTR, args):
     m.login(identity=True)
     facts, derived = _list_model_metrics(m, args.model_id)
     source = _resolve_metric_operand(_metric_operand_index(facts, derived), args.source_metric)
-    entity = resolve_model_object_ref(m, args.model_id, "attributes", "attribute", args.entity_attribute)
+    entity = _entity_refs(m, args.model_id, args.entity_attribute)
     _require_new_names(derived, [args.name])
     fmt = _resolve_metric_format(args.format) if getattr(args, "format", None) else \
         _source_format(m, args.model_id, source)
@@ -6327,6 +6511,40 @@ def cmd_create_level_metric(m: MSTR, args):
         return
     metric_id = _create_metric(m, args.model_id, body, args.name)
     print(json.dumps({"ok": True, "metric_id": metric_id}, indent=2))
+
+
+def grain_gaps(exported: dict, value_name: str, entities: list[dict]) -> list[str]:
+    """Attributes on the value fact metric's table that the entity attributes don't determine (no declared
+    relationship makes them a parent): if the value is stored per combination with one of them, it belongs in the
+    level too. Only the data can say; this names what to check."""
+    def info(o: dict) -> dict:
+        return o.get("information") or {}
+
+    tables: set[str] = set()
+    for fm in exported.get("factMetrics") or []:
+        if str(info(fm).get("name") or "").casefold() == value_name.casefold():
+            for e in (fm.get("fact") or {}).get("expressions") or []:
+                tables |= {str(t.get("name")) for t in e.get("tables") or []}
+    if not tables:
+        return []
+    parents: dict[str, set[str]] = {}
+    for r in (exported.get("hierarchy") or {}).get("relationships") or []:
+        if "many_to_many" not in str(r.get("relationshipType") or ""):
+            parents.setdefault(str((r.get("child") or {}).get("objectId")), set()).add(
+                str((r.get("parent") or {}).get("objectId")))
+    known, todo = set(), [e["objectId"] for e in entities]
+    while todo:
+        x = todo.pop()
+        if x not in known:
+            known.add(x)
+            todo += sorted(parents.get(x, set()))
+    out = []
+    for a in exported.get("attributes") or []:
+        on = {str(t.get("name")) for f in a.get("forms") or [] for e in f.get("expressions") or []
+              for t in e.get("tables") or []}
+        if on & tables and info(a).get("objectId") not in known:
+            out.append(str(info(a).get("name")))
+    return sorted(out)
 
 
 def cmd_create_weighted_average(m: MSTR, args):
@@ -6348,7 +6566,8 @@ def cmd_create_weighted_average(m: MSTR, args):
     else:
         value = _resolve_metric_operand(index, args.value_metric)
     weight = _resolve_metric_operand(index, args.weight_metric)
-    entity = resolve_model_object_ref(m, args.model_id, "attributes", "attribute", args.entity_attribute)
+    entity = _entity_refs(m, args.model_id, args.entity_attribute)
+    per = " x ".join(e["name"] for e in entity)
     num_name = args.numerator_name or f"{args.name} numerator"
     den_name = args.denominator_name or f"{args.name} denominator"
     _require_new_names(derived, [args.name, num_name, den_name])
@@ -6356,12 +6575,21 @@ def cmd_create_weighted_average(m: MSTR, args):
     helper = f"Helper for {args.name}"
     num_body = level_metric_body(num_name, num_tokens, fmt_values=_resolve_metric_format("fixed2"),
                                  description=_check_description(
-                                     f"{helper}: {value['name']} x {weight['name']} per {entity['name']}, summed."))
+                                     f"{helper}: {value['name']} x {weight['name']} per {per}, summed."))
     den_body = level_metric_body(den_name, den_tokens, fmt_values=_source_format(m, args.model_id, weight),
                                  description=_check_description(
-                                     f"{helper}: {weight['name']} of each {entity['name']} that has a "
+                                     f"{helper}: {weight['name']} of each {per} that has a "
                                      f"{value['name']}, summed."))
     fmt = _resolve_metric_format(args.format) if getattr(args, "format", None) else None
+    gaps: list[str] = []
+    if args.value_metric and value.get("subType") == "fact_metric":
+        r = m.post(f"/api/model/dataModels/{args.model_id}/export")
+        exported = ((_json_or(r, {}).get("model") or [{}])[0]) if r.ok else {}
+        gaps = grain_gaps(exported, value["name"], entity)
+    note = {"check_grain": f"'{value['name']}' sits on a table that also holds {', '.join(gaps)}, which {per} doesn't "
+                           f"determine. If a row is stored per combination with one of them, repeat "
+                           f"--entity-attribute with it: otherwise the average is wrong in any report that doesn't "
+                           f"split by it"} if gaps else {}
 
     def avg_body(num_id: str, den_id: str) -> dict:
         tree = {"type": "operator", "function": "divide", "children": [
@@ -6371,7 +6599,7 @@ def cmd_create_weighted_average(m: MSTR, args):
 
     if getattr(args, "dry_run", False):
         mp = f"/api/model/dataModels/{args.model_id}/metrics"
-        print(json.dumps({"ok": True, "dry_run": True, "plan": [
+        print(json.dumps({"ok": True, "dry_run": True, **note, "plan": [
             {"method": "POST", "path": mp, "body": num_body}, {"method": "POST", "path": mp, "body": den_body},
             {"method": "POST", "path": mp, "body": avg_body("<numerator id>", "<denominator id>")}]}, indent=2))
         return
@@ -6387,7 +6615,8 @@ def cmd_create_weighted_average(m: MSTR, args):
             print(f"[cleanup] created before the failure: {created} — remove with delete-derived-metric "
                   f"--object-id <id> --yes, or rerun after fixing", file=sys.stderr)
         raise
-    print(json.dumps({"ok": True, "metric_id": avg_id, "numerator_id": num_id, "denominator_id": den_id}, indent=2))
+    print(json.dumps({"ok": True, "metric_id": avg_id, "numerator_id": num_id, "denominator_id": den_id, **note},
+                     indent=2))
 
 
 # ── set-column-types: change column types in the model (no reload) ────────────────────────
@@ -8901,8 +9130,12 @@ def build_parser():
     sp.add_argument("--and", dest="and_conditions", action="append", nargs="+", metavar="ATTR_OR_VALUE",
                     help="another condition, ANDed: the attribute (name or objectId) then its ID-form values. "
                          "Repeatable.")
+    sp.add_argument("--range", dest="ranges", action="append", nargs="+", metavar="ATTR_OP_VALUE",
+                    help="a range condition, ANDed: the date or number attribute, then between FROM TO, or ge / gt / "
+                         "le / lt / eq VALUE (dates as yyyy-mm-dd). Alone or with --attribute. Repeatable.")
     sp.add_argument("--function", choices=list(CONDITIONAL_FUNCTIONS),
-                    help="aggregation around --source-metric (default Sum). Count counts the fact rows and, "
+                    help="aggregation around --source-metric (default Sum, or Count when the source fact metric is "
+                         "itself a count). Count counts the fact rows and, "
                          "unlike a distinct count of an attribute, honors --level-rule")
     sp.add_argument("--level-rule", choices=sorted(LEVEL_RULE_AGGREGATIONS),
                     help="read only the latest (last) or earliest (first) period's rows, per group, for "
@@ -8938,8 +9171,10 @@ def build_parser():
     sp.add_argument("--name", required=True)
     sp.add_argument("--source-metric", required=True,
                     help="fact or derived metric: [name], objectId, or fact_metric:/metric: prefix when ambiguous")
-    sp.add_argument("--entity-attribute", required=True,
-                    help="the entity the value belongs to (customer, account, loan...): name or objectId")
+    sp.add_argument("--entity-attribute", required=True, action="append",
+                    help="the entity the value belongs to (customer, account, loan...): name or objectId. Repeat it "
+                         "when the value is stored per combination (customer and survey): a level that leaves one "
+                         "out mixes its values whenever the report doesn't split by it")
     sp.add_argument("--inner", choices=list(LEVEL_FUNCTIONS), default="Max",
                     help="per-entity function (default Max: the value repeated on the entity's rows)")
     sp.add_argument("--outer", choices=list(LEVEL_FUNCTIONS), default="Sum",
@@ -8958,7 +9193,10 @@ def build_parser():
     value.add_argument("--value-attribute", help="attribute holding the value per entity (score, ratio, rate)")
     value.add_argument("--value-metric", help="metric holding the value per entity")
     sp.add_argument("--weight-metric", required=True, help="metric to weight by (an amount per entity)")
-    sp.add_argument("--entity-attribute", required=True, help="the entity: name or objectId")
+    sp.add_argument("--entity-attribute", required=True, action="append",
+                    help="the entity: name or objectId. Repeat it for every attribute of the value's grain (customer "
+                         "and survey): with one left out, Max takes the largest value and the largest weight across "
+                         "its values separately, and the average matches no definition")
     sp.add_argument("--numerator-name", help="default: '<name> numerator'")
     sp.add_argument("--denominator-name", help="default: '<name> denominator'")
     sp.add_argument("--format", help=f"number format preset for the average: {', '.join(sorted(METRIC_FORMAT_PRESETS))}")

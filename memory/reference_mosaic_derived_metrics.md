@@ -290,6 +290,31 @@ value (no per-entity aggregation). Use rule 4 instead.
 {"type":"operator","function":"and","children":[<predicate_element_list>, <predicate_element_list>, ...]}`
 (verified with 2 and 3 children; each child is the §0c (b) element-list predicate).
 
+**6b. Range conditions.** A child (or the whole tree) can be a range on the attribute's ID form, as Studio saves it
+(read back 2026-12-12 and 2026-12-14; the metrics' values checked live):
+`{"type":"predicate_form_qualification","predicateTree":{"function":"between","attribute":{...},
+"form":{"objectId":"45C11FA478E745FEA08D781CEA190FE5","subType":"attribute_form_system"},
+"parameters":[{"parameterType":"constant","constant":{"type":"date","value":"2026-01-01"}}, {... "2026-12-31"}]}}`;
+`greater_equal` takes one parameter. `create-conditional-metric --range <attribute> between <from> <to>` (or ge, gt,
+le, lt, eq) writes it. Verified live (2026-12-15, one tenant: created through REST, equal to a WHERE in SQL, shown
+without a republish): between, ge, gt and le on dates; between and eq on integers; two ranges ANDed; a range with an
+element list; and a range on an attribute of another table, which filters through the entity both tables share. The
+dry run lists any other pair under `not_yet_verified_live`.
+
+**6c. Don't Sum a count.** A fact metric whose own function is count (over a key column) must be counted again:
+`Sum({Count Metric})` reads blank in every group, and a ratio over it reads 0, which looks like an answer (live
+2026-12-15; with Count the same metric matched SQL). `create-conditional-metric` uses Count by default over
+such a source and refuses Sum or Avg. In SQL it is the other way round for a derived count (a conditional or
+distinct count): `SUM("<metric>")` per group reads right and `COUNT("<metric>")` reads 1 per group, flat or in a
+subquery; over a count fact metric both read right (live 2026-12-15, one tenant; the fact metric on two). One
+assessment saw SUM of a count fact metric read 1 per group inside a filtered subquery: compare with a flat query.
+
+**6d. A level must hold the value's whole grain.** With a value stored per customer and survey, `Max(...)
+{~+,[Customer]+}` takes the largest value and the largest weight across surveys separately, so a weighted average is
+wrong in any report that doesn't split by survey (live 2026-12-10: 86.3 against 83.3 in SQL; per survey both were
+right, so tests that filter one survey pass). `{~+,[Customer]+,[Survey]+}` matched SQL in every shape, also when
+written by `create-weighted-average` with two `--entity-attribute` (2026-12-15).
+
 **7. Compound join type.** Tree compounds accept `"formulaJoinType": "outer"` in the POST/PUT body (read-back
 shows `formulaJoinType`; the default is `default`). With the default, a row whose operand has no data
 disappears from the result unless a plain metric is also on the query (a pool with no events vanished from a
@@ -319,7 +344,8 @@ and 9); `create-compound-metric --join outer` (rule 7); `delete-derived-metric` 
 metrics that refer to the target and refuses unless `--force`); `create-level-metric --source-metric <M>
 --entity-attribute <Entity>` (rule 1, once-per-entity amount; `--inner`/`--outer` default `Max`/`Sum`, format
 defaults to the fact metric's); `create-weighted-average --value-attribute <A> | --value-metric <V>
---weight-metric <W> --entity-attribute <Entity>` (rule 2: creates the numerator and denominator helpers, then
+--weight-metric <W> --entity-attribute <Entity>` (repeat `--entity-attribute` for rule 6d; the dry run names the
+attributes on the value's table that the given ones don't determine) (rule 2: creates the numerator and denominator helpers, then
 their ratio with an outer join, one changeset each, and names any helpers already created if a later step
 fails). Each takes `--dry-run`.
 

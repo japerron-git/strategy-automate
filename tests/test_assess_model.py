@@ -2131,7 +2131,10 @@ def _aggregating(answer):
         m = _ONE_ROW.match(sql)
         if not m:
             return answer(sql)
-        inner = re.sub(r", COUNT\((\"[^\"]+\")\) AS n", r", CAST(COUNT(\1) AS VARCHAR) AS n", m["inner"])
+        flag = am._value_and_flag("@@").split("@@ AS VARCHAR) AS v, ")[1]   # the 1/0 flag column, worked out below
+        kept = re.sub(re.escape(flag).replace("@@", r'"[^"]+"') + ", ", "", m["inner"])
+        inner = kept if kept == m["inner"] else kept.replace(" GROUP BY 1, 2", " GROUP BY 1")
+        inner = re.sub(r", COUNT\((\"[^\"]+\")\) AS n", r", CAST(COUNT(\1) AS VARCHAR) AS n", inner)
         table = answer(inner)
         if isinstance(table, str):   # an error reply (_ErrRunner)
             return table

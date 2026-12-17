@@ -140,6 +140,21 @@ def assessment_slug(findings_path: str) -> str | None:
     return None
 
 
+def plan_bundle_dir(args: argparse.Namespace, earlier: dict) -> tuple[str | None, str]:
+    """(bundle dir, where it came from). A re-plan without --bundle-dir stays where the assessment's last plan put
+    its bundle: the delivered scripts are there. `earlier` is the plan at --out; else the one beside the findings."""
+    if args.bundle_dir:
+        return args.bundle_dir, "--bundle-dir"
+    beside = os.path.join(os.path.dirname(os.path.abspath(args.findings)), "change_plan.json")
+    if not earlier and os.path.isfile(beside):
+        earlier = _load_json(beside) or {}
+    same_model = not (args.model_id and earlier.get("model_id")) or args.model_id == earlier["model_id"]
+    if earlier.get("bundle_dir") and same_model:
+        return str(earlier["bundle_dir"]), "the previous plan"
+    slug = assessment_slug(args.findings)
+    return (f"{BUNDLE_ROOT}/{slug}" if slug else None), "default"
+
+
 def default_bundle_dir(model: str) -> str:
     return f"{BUNDLE_ROOT}/{_slug(model or 'model').replace('_', '-')}"
 
@@ -628,12 +643,15 @@ def semantics_descriptions(semantics: dict, export: dict | None) -> dict[str, An
     model = _export_model(export)
     if not model:
         return None
-    own = {}
+    own: dict[str, list[str]] = {}
     for kind in ("attributes", "factMetrics", "metrics"):
         for o in model.get(kind) or []:
             info = o.get("information") or {}
-            if str(info.get("description") or "").strip():
-                own[str(info.get("name") or "").casefold()] = _norm_text(info["description"])
+            # an attribute's form can carry its own text, and the connector then shows that one
+            texts = [_norm_text(t) for t in [info.get("description")] + [f.get("description") for f in o.get("forms") or []]
+                     if str(t or "").strip()]
+            if texts:
+                own[str(info.get("name") or "").casefold()] = texts
     listed = {}
     for sec in ("attributes", "metrics"):
         for e in semantics.get(sec) or []:
@@ -642,11 +660,77 @@ def semantics_descriptions(semantics: dict, export: dict | None) -> dict[str, An
     both = [n for n in own if n in listed]
     if not both:
         return None
-    verbatim = sum(1 for n in both if own[n] and own[n] in listed[n])
-    return {"compared": len(both), "verbatim": verbatim,
+    rewritten = sorted(n for n in both if not any(t in listed[n] for t in own[n]))
+    verbatim = len(both) - len(rewritten)
+    return {"compared": len(both), "verbatim": verbatim, **({"rewritten": rewritten} if rewritten else {}),
             "note": ("get_semantics shows the model's descriptions" if verbatim >= 0.8 * len(both) else
                      "get_semantics shows its own text for most descriptions: a caveat written only in a description "
                      "may not reach analysts there (SHOW COLUMNS shows the model's text)")}
+
+
+def rewrites_descriptions(scope: dict | None) -> bool | None:
+    """True when this model's get_semantics serves generated text in place of the author's descriptions, False when
+    it passes them through, None when scope couldn't compare (it needs the model export). It differs by model,
+    even inside one project (seen live 2026-12-02), so it is never assumed from the tenant."""
+    passed = ((scope or {}).get("notes") or {}).get("semantics_descriptions") or {}
+    if not passed.get("compared"):
+        return None
+    return passed.get("verbatim", 0) < 0.8 * passed["compared"]
+
+
+CARRIER_KINDS = ("name", "metric", "show_columns_only")
+
+
+def caveat_sentences(description: str) -> list[str]:
+    """The sentences of a description that tell the analyst how (not) to use the object: they hold a caveat marker
+    (only, not, excludes, use ...) or a function to read it with. The ones a rewrite must not lose."""
+    out = []
+    for sent in _SENTENCE_SPLIT.split(str(description or "").strip()):
+        t = _sentence_tokens(sent)
+        if sent.strip() and (t["markers"] or t["functions"]):
+            out.append(sent.strip())
+    return out
+
+
+def item_carriers(item: dict) -> list[dict]:
+    """A rename_describe item's `carrier`: one object or a list of them."""
+    c = item.get("carrier")
+    return [x for x in (c if isinstance(c, list) else [c]) if isinstance(x, dict)]
+
+
+def uncovered_caveats(item: dict) -> list[str]:
+    """The item's caveats no carrier names. A carrier with no `caveat` stands for all of them."""
+    carriers = item_carriers(item)
+    return [s for s in caveat_sentences(item.get("description") or "")
+            if not any(not c.get("caveat") or _norm_text(c["caveat"]) in _norm_text(s) for c in carriers)]
+
+
+def caveat_report(items: list[dict], scope: dict | None, created: Iterable[str]) -> tuple[list[dict], list[str]]:
+    """(what carries each planned description's caveats, problems). items: rename_describe items with `finding`.
+    `carrier.kind`: "name" (the item's new or current name says it), "metric" (`metric` is right however it is
+    used), "show_columns_only" (decided: only readers of SHOW COLUMNS get it)."""
+    known = {str(m.get("name") or "").casefold() for m in (scope or {}).get("metrics") or []}
+    known |= {_DEDUP_SUFFIX.sub("", n) for n in known} | {str(n).casefold() for n in created}
+    report, problems = [], []
+    for it in items:
+        obj = str(it.get("new_name") or it.get("current_name") or "")
+        for c in item_carriers(it):
+            if c.get("kind") not in CARRIER_KINDS:
+                problems.append(f"{it.get('finding')}: carrier of '{obj}': kind must be one of {', '.join(CARRIER_KINDS)}")
+            elif c["kind"] == "metric" and not c.get("metric"):
+                problems.append(f"{it.get('finding')}: carrier of '{obj}': kind metric needs `metric`, its name")
+            elif c["kind"] == "metric" and scope and str(c["metric"]).casefold() not in known:
+                problems.append(f"{it.get('finding')}: carrier of '{obj}': no metric named '{c['metric']}' in the model "
+                                f"or the plan")
+            if c.get("caveat") and not any(_norm_text(c["caveat"]) in _norm_text(s)
+                                           for s in caveat_sentences(it.get("description") or "")):
+                problems.append(f"{it.get('finding')}: carrier of '{obj}': its caveat isn't a sentence of the "
+                                f"description: '{str(c['caveat'])[:80]}'")
+        caveats = caveat_sentences(it.get("description") or "")
+        if caveats:
+            report.append({"finding": it.get("finding"), "object": obj, "caveats": caveats,
+                           "carriers": item_carriers(it), "without_carrier": uncovered_caveats(it)})
+    return report, problems
 
 
 def unqueryable_attributes(attrs: list[dict]) -> list[dict[str, Any]]:
@@ -1248,6 +1332,15 @@ _NO_PATH_ERROR = re.compile(r"intermediate rows", re.I)
 PROBE_CROSS_CHECK_SAMPLE = 8   # attributes probe --cross-check asks the full value lists of (item 32 / 75)
 PROBE_GROUP_LIMIT = 1_000_000   # the ORDER BY ... LIMIT barrier in probe's one-row checks; reaching it = too many groups
 _NONBLANK_V = "v IS NOT NULL AND TRIM(v) <> '' AND LOWER(TRIM(v)) NOT IN ('null', 'none')"   # _blank, in SQL
+
+
+def _value_and_flag(col: str) -> str:
+    """`v, ok` for a grouped subquery (GROUP BY 1, 2): the attribute as text, and 1 when it holds a value. The string
+    test sits inside because one tenant refuses it in an outer aggregate next to a count ("Formula contains an
+    unsupported function or object"); in here it gives the same counts on both tenants (verified live 2026-12-15)."""
+    v = f"CAST({col} AS VARCHAR)"
+    return (f"{v} AS v, CASE WHEN {col} IS NULL OR TRIM({v}) = '' OR LOWER(TRIM({v})) IN ('null', 'none') "
+            f"THEN 0 ELSE 1 END AS ok")
 _LATEST_WORDS = re.compile(r"\b(latest|current period|as of|point in time|most recent)\b", re.I)
 
 
@@ -1318,7 +1411,14 @@ def type_only_changes(old_scope: dict | None, new_scope: dict) -> dict[str, dict
     return out
 
 
-_TIME_FORM = re.compile(r"^(.*) \((day|week|month|quarter|year)\)(?:__\w+)?$", re.I)
+_TIME_FORM = re.compile(r"^(.*) \((day|week|month|quarter|year)\)(?:__\w+| \((?:id|start|desc)\))?$", re.I)
+_TIME_FORM_SPACED = re.compile(r"(\((?:day|week|month|quarter|year)\)) \((id|start|desc)\)$", re.I)
+
+
+def time_form_alias(name: str) -> str:
+    """'<date> (month) (id)' -> '<date> (month)__id': some connectors list a time attribute's forms the first way
+    (seen 2026-12-11), others the second. Any other name is returned as it is."""
+    return _TIME_FORM_SPACED.sub(r"\1__\2", str(name or ""))
 CONTINUOUS_VALUES = 50
 
 
@@ -1330,15 +1430,17 @@ def trim_probe_list(names: list[str], scope: dict) -> tuple[list[str], dict[str,
     attrs = {a["name"].casefold(): a for a in scope.get("attributes") or []}
     kept, skipped = [], {}
     listed = {x.casefold() for x in names}
+    spelled = {time_form_alias(x).casefold() for x in list(attrs) + names}
     for n in names:
+        alias = time_form_alias(n)
         bare = n.split("__", 1)[0]
         t = _TIME_FORM.match(n)
         a = attrs.get(n.casefold()) or {}
         if "__" in n and (bare.casefold() in attrs or bare.casefold() in listed):
             skipped[n] = f"a form of '{bare}'"
-        elif re.search(r"__(start|desc)$", n, re.I) and \
-                re.sub(r"__(start|desc)$", "__id", n, flags=re.I).casefold() in (set(attrs) | listed):
-            skipped[n] = f"a form of time attribute '{n.rsplit('__', 1)[0]}': its __id is probed"
+        elif re.search(r"__(start|desc)$", alias, re.I) and \
+                re.sub(r"__(start|desc)$", "__id", alias, flags=re.I).casefold() in spelled:
+            skipped[n] = f"a form of time attribute '{alias.rsplit('__', 1)[0]}': its __id is probed"
         elif t and str((attrs.get(t.group(1).casefold()) or {}).get("type") or "").lower().startswith("date") \
                 and t.group(2).lower() != "year":
             skipped[n] = f"time attribute of '{t.group(1)}': its (year) is probed"
@@ -1711,9 +1813,7 @@ def probe_objects(runner: Runner, project: str, scope: dict, *, attributes: list
         V = "CAST({col} AS VARCHAR) AS v"
         listed_r = rows_of(ask(f"SELECT CAST(COUNT(CASE WHEN {_NONBLANK_V} THEN 1 END) AS VARCHAR) AS listed FROM "  # nosec B608
                                f"(SELECT {V.format(col=N)} FROM {M}{base} GROUP BY 1 ORDER BY 1 LIMIT {PROBE_GROUP_LIMIT}) t"))
-        alone_res = ask(f"SELECT CAST(COUNT(*) AS VARCHAR) AS groups, CAST(COUNT(CASE WHEN n > 0 AND {_NONBLANK_V} "  # nosec B608
-                        f"THEN 1 END) AS VARCHAR) AS with_rows, CAST(SUM(n) AS VARCHAR) AS kept FROM (SELECT "
-                        f"{V.format(col=N)}, COUNT({A_n}) AS n FROM {M}{base} GROUP BY 1 ORDER BY 1 LIMIT {PROBE_GROUP_LIMIT}) t")
+        alone_res = ask(_alone_sql(M, N, A_n, base))
         alone_r = rows_of(alone_res)
         shapes = [("alone", alone_res, total_n)]
         if fcond_n and n != filt and not filter_error:
@@ -1861,15 +1961,40 @@ def probe_objects(runner: Runner, project: str, scope: dict, *, attributes: list
     checks = scope.get("export_checks") or {}
     testable = {t["attribute"]: t["name"] for t in _testable_attributes(scope, None)}
     have = {f["id"] for f in findings}
-    for g in checks.get("filter_path_gaps") or []:
+    export_gaps = checks.get("filter_path_gaps") or []
+    several_parents = parent_counts(ask, M, base, export_gaps, testable)
+    partial: list[dict] = []
+    export_filters: dict[str, list[dict]] = {}
+    fact_anchor = {str(f.get("table")).casefold(): f["anchor"] for f in fact_anchors(scope)}
+    for g in export_gaps:
         n = testable.get(g["attribute"].casefold(), g["attribute"])
         live = calendar.get(n)
-        if live and live.get("verdict") == "ok":
-            warnings.append(f"attribute '{n}': the export predicts its filter is ignored (no relationship down to "
-                            f"the key of {', '.join(g['facts'])}), but the filter test applied it: send probes.json to "
-                            f"the dev chat")
+        worst = several_parents.get(g["attribute"])
+        refuted = g.get("not_a_parent") or (
+            f"a {g['proposal']['child']} has up to {worst:,.0f} {g['attribute']} values" if worst and worst > 1 else "")
+        if g.get("via_many_to_many") and not (live and live.get("verdict") in ("ignored", "mismatch")):
+            warnings.append(f"attribute '{n}': it reaches {', '.join(g['facts'])} through a many_to_many relationship "
+                            f"only. A filter through one applied in the one case tested live: test yours before relying "
+                            f"on it")
             continue
-        f = filter_finding(n, [live] if live and live.get("verdict") in ("ignored", "mismatch") else [],
+        if not (live and live.get("verdict") in ("ok", "ignored", "mismatch")) and \
+                (refuted or (multi and not g.get("proposal"))):
+            partial.append({**g, "why": refuted or "no key of its table determines it"})
+            continue
+        if refuted:
+            g = {**g, "proposal": None}
+        tests = [live] if live else []
+        if not live and len(export_filters) < EXPORT_FILTER_TESTS:   # the export only predicts: ask each fact it names
+            tests = [r for r in (filter_check(ask, model, n, str((attrs_by.get(n) or {}).get("type") or ""),
+                                              fact_anchor[t.casefold()], where)
+                                 for t in g["facts"] if t.casefold() in fact_anchor) if r]
+            export_filters[n] = tests
+        if tests and all(r.get("verdict") == "ok" for r in tests):
+            warnings.append(f"attribute '{n}': the export predicts its filter is ignored (no relationship down to the "
+                            f"key of {', '.join(g['facts'])}), but a live filter test applied it: no finding")
+            continue
+        live = next((r for r in tests if r.get("verdict") in ("ignored", "mismatch")), None)
+        f = filter_finding(n, [r for r in tests if r.get("verdict") in ("ignored", "mismatch")],
                            rel_note=(". From the model export: " if live else "From the model export, no query: ")
                            + f"'{g['attribute']}' reaches {', '.join(g['facts'])} through its table's join column but "
                              f"has no parent-child relationship down to an attribute those facts have, so a WHERE on "
@@ -1877,10 +2002,18 @@ def probe_objects(runner: Runner, project: str, scope: dict, *, attributes: list
                            proposal=g.get("proposal"), round_no=round_no, source="probe")
         if f["id"] in have:
             continue
+        if refuted:
+            f["recommendation"] = (f"No one_to_many relationship fits: {refuted}. Added anyway, the filter would return "
+                                   f"every {', '.join(g['facts'])} row of any key that has the value. Say in the "
+                                   f"attribute's description which facts it can filter, or decline.")
         findings.append(f)
         have.add(f["id"])
         warnings.append(f"attribute '{n}': {'its filter is ignored' if live else 'its filter will be ignored (export)'}: "
                         f"no relationship down to the key of {', '.join(g['facts'])} (finding {f['id']})")
+    if partial:
+        findings.append(partial_reach_finding(partial, testable, round_no))
+        warnings.append(f"{len(partial)} attribute(s) can't filter every fact: no relationship fits the data (finding "
+                        f"{findings[-1]['id']}, low)")
     ignores = set((checks.get("conditional_metrics") or {}).get("ignores_report_filter") or [])
     applies = (checks.get("conditional_metrics") or {}).get("applies_report_filter") or []
 
@@ -2355,8 +2488,26 @@ def description_readback(items: list[dict], show_rows: list[dict] | None, semant
             entry["get_semantics"] = "paraphrased"
             entry["lost_in_get_semantics"] = _missing_sentences(
                 it["description"], sd, [n for n in sem if n not in (name.casefold(), _base_name(name))])
+        carriers = [carrier_readback(c, name, verdict, sem) for c in item_carriers(it)]
+        if carriers:
+            entry["carriers"] = carriers
+        lost = {_norm_text(x["sentence"]) for x in entry.get("lost_in_get_semantics") or [] if x["lost"] == "likely"}
+        bare = [x for x in uncovered_caveats(it) if _norm_text(x) in lost]
+        if bare:   # a caveat the rewrite dropped, and nothing else says it
+            entry["needs_carrier"] = bare
         out.append(entry)
     return out
+
+
+def carrier_readback(carrier: dict, name: str, show_columns: str, sem: dict[str, str]) -> dict[str, Any]:
+    """Does the carrier of a caveat reach get_semantics readers? Names do, word for word: the object's own name or
+    the metric's must be listed. show_columns_only is as good as the description's own read-back."""
+    kind = carrier.get("kind")
+    if kind == "show_columns_only":
+        return {"kind": kind, "status": "show_columns_only" if show_columns == "verbatim" else "missing"}
+    want = str(carrier.get("metric") or "") if kind == "metric" else name
+    return {"kind": kind, "name": want, "status": "reached" if want.casefold() in sem or _base_name(want) in sem
+            else "missing"}
 
 
 def check_descriptions(runner: Runner, project: str, model: str, items: list[dict]) -> dict[str, Any]:
@@ -2369,6 +2520,14 @@ def check_descriptions(runner: Runner, project: str, model: str, items: list[dic
     for c in checked:
         for k in counts:
             counts[k][c[k]] = counts[k].get(c[k], 0) + 1
+    tally: dict[str, int] = {}
+    for c in checked:
+        for x in c.get("carriers") or []:
+            tally[x["status"]] = tally.get(x["status"], 0) + 1
+        if c.get("needs_carrier"):
+            tally["needs_carrier"] = tally.get("needs_carrier", 0) + 1
+    if tally:
+        counts["carriers"] = tally
     pending = bool(res.get("pending")) or text is None
     return {"version": 1, "model": model, "checked": checked, "counts": counts, "pending": pending,
             **({"error": str(res.get("error") or "")[:300]} if not res.get("ok") and not res.get("pending") else {})}
@@ -3168,9 +3327,9 @@ def tables_from_export(scope: dict, export: dict | None) -> dict[str, Any] | Non
 def _alone_sql(M: str, N: str, A: str, base: str) -> str:
     """probe's one-row 'alone' check: groups, groups with fact rows, and the fact rows the groups keep. The
     ORDER BY ... LIMIT barrier stops the outer aggregate from being pushed down (it misreads without it)."""
-    return (f"SELECT CAST(COUNT(*) AS VARCHAR) AS groups, CAST(COUNT(CASE WHEN n > 0 AND {_NONBLANK_V} "  # nosec B608  # identifiers are quoted; the connector is read-only
-            f"THEN 1 END) AS VARCHAR) AS with_rows, CAST(SUM(n) AS VARCHAR) AS kept FROM (SELECT "
-            f"CAST({N} AS VARCHAR) AS v, COUNT({A}) AS n FROM {M}{base} GROUP BY 1 ORDER BY 1 LIMIT {PROBE_GROUP_LIMIT}) t")
+    return (f"SELECT CAST(COUNT(*) AS VARCHAR) AS groups, CAST(SUM(CASE WHEN n > 0 THEN ok ELSE 0 END) AS VARCHAR) "  # nosec B608  # identifiers are quoted; the connector is read-only
+            f"AS with_rows, CAST(SUM(n) AS VARCHAR) AS kept FROM (SELECT {_value_and_flag(N)}, COUNT({A}) AS n "
+            f"FROM {M}{base} GROUP BY 1, 2 ORDER BY 1 LIMIT {PROBE_GROUP_LIMIT}) t")
 
 
 def reach_verdict(parsed: dict | None, total: float | None) -> dict[str, Any]:
@@ -3635,7 +3794,9 @@ def filter_path_gaps(scope: dict, export: dict | None) -> list[dict[str, Any]]:
         [t for t in metric_tables(scope) if t not in dims]
     metric_tabs = {t.casefold() for t in _export_fact_tables(model)} | set(facts)
     parents: dict[str, set[str]] = {}
+    loose: dict[str, set[str]] = {}   # many_to_many ones included
     for r in _export_relationships(model, export):
+        loose.setdefault(r["child"], set()).add(r["parent"])
         if "many_to_many" in str(r.get("type") or "").lower():
             continue
         parents.setdefault(r["child"], set()).add(r["parent"])
@@ -3647,8 +3808,8 @@ def filter_path_gaps(scope: dict, export: dict | None) -> list[dict[str, Any]]:
     display = {str((a.get("information") or {}).get("name") or "").lower(): str((a.get("information") or {}).get("name"))
                for a in model.get("attributes") or []}
 
-    def safe(name: str, fact: str) -> bool:
-        return name in on_fact[fact] or any(name in _ancestors(parents, k) for k in on_fact[fact])
+    def safe(name: str, fact: str, up: dict[str, set[str]] = parents) -> bool:
+        return name in on_fact[fact] or any(name in _ancestors(up, k) for k in on_fact[fact])
     out = []
     for a, ts in sorted(tables.items()):
         if a in smart:
@@ -3672,10 +3833,16 @@ def filter_path_gaps(scope: dict, export: dict | None) -> list[dict[str, Any]]:
             if known:
                 row_keys.append(max(known, key=lambda k: (distinct[k], k)))
         child = min(row_keys, key=lambda k: (distinct[k], k)) if row_keys else None
+        # a parent can't have more values than its child: each child value has one parent
+        too_many = bool(child and distinct.get(a) and distinct[a] > distinct[child])
+        loosely = all(safe(a, f, loose) for f in missed)
         out.append({"attribute": display.get(a, a), "facts": [next(x["table"] for x in scope.get("facts") or []
                                                                     if str(x["table"]).casefold() == f) if scope.get("facts")
                                                                else f for f in missed],
-                    **({"proposal": {"parent": display.get(a, a), "child": display.get(child, child),
+                    **({"via_many_to_many": True} if loosely else {}),
+                    **({"not_a_parent": f"{display.get(a, a)} has {distinct[a]:,.0f} values, {display.get(child, child)} "
+                                        f"{distinct[child]:,.0f}"} if child and too_many else
+                       {"proposal": {"parent": display.get(a, a), "child": display.get(child, child),
                                      "table": _table_display(model, graph["lookup"][child])}} if child else {})})
     return out
 
@@ -3723,6 +3890,34 @@ def export_checks(scope: dict, export: dict | None) -> dict[str, Any]:
     several = {m["name"]: m["reads_tables"] for m in scope.get("metrics") or [] if len(m.get("reads_tables") or []) > 1}
     if several:
         out["multi_table_metrics"] = several
+    risky = dates_filtering_through_an_entity(scope, export)
+    if risky:
+        out["dates_filtering_through_an_entity"] = risky
+    return out
+
+
+def dates_filtering_through_an_entity(scope: dict, export: dict | None) -> list[dict[str, Any]]:
+    """Dates declared as a parent of an entity on a table that holds several rows per entity (an order's date and
+    its customer): a filter on the date reaches other facts through the entity. On one tenant, adding time
+    attributes to such a date stopped that filter with no error, and removing them restored it (three dates;
+    dates on one-row-per-entity tables kept filtering; live 2026-12-09)."""
+    model = _export_model(export)
+    if not model:
+        return []
+    rows = {str(f["table"]).casefold(): _num(f.get("rows")) for f in scope.get("facts") or []}
+    distinct = {_base_name(a["name"]): _distinct(a) for a in scope.get("attributes") or [] if _distinct(a)}
+    tables = {n: {t.casefold() for t in ts} for n, ts in _attribute_tables(model).items()}
+    names = {str((a.get("information") or {}).get("name") or "").casefold(): a for a in model.get("attributes") or []}
+    out = []
+    for r in _export_relationships(model, export):
+        kinds = {str((f.get("dataType") or {}).get("type") or "") for f in (names.get(r["parent"]) or {}).get("forms") or []}
+        if not kinds & {"date", "time_stamp"}:
+            continue
+        for t in sorted(tables.get(r["parent"], set()) & tables.get(r["child"], set())):
+            n, d = rows.get(t), distinct.get(r["child"])
+            if n and d and n > 1.01 * d:
+                out.append({"date": str((names[r["parent"]].get("information") or {}).get("name")), "entity": r["child"],
+                            "table": t, "rows": n, "entities": d})
     return out
 
 
@@ -3818,12 +4013,17 @@ def resolved_findings(findings_doc: dict, current: list[dict],
     passes now), the rest still present. A lost relationship (L-) is raised only in the round it goes missing,
     so it is resolved only when the relationship is in this export again; without an export it is
     "not_checked"."""
-    now = {f["id"] for f in current}
+    now = {x for f in current for x in [f["id"]] + list(f.get("covers") or [])}
     have = {(str(r.get("parent") or "").casefold(), str(r.get("child") or "").casefold())
             for r in relationships or []}
     out: dict[str, list[str]] = {"resolved": [], "still_present": [], "not_checked": []}
     for f in findings_doc.get("findings") or []:
         named = any(c.get("command") == command for c in f.get("checks") or [])
+        if not named and command == "probe" and f.get("source") == "probe":
+            # probe's own filter findings name join-paths as their check (one id for both): raised again, it is still
+            # there; not raised, this run may not have tested it
+            out["still_present" if f["id"] in now else "not_checked"].append(f["id"])
+            continue
         if not named and (command != "join-paths" or f.get("source") not in ("join-paths", "references")):
             continue
         rel = _relationship_check(f)
@@ -3860,6 +4060,54 @@ def filter_finding(n: str, probs: list[dict], *, rel_note: str = "", metrics: li
         round_no=round_no, source=source,
         actions=[_relationship_action(proposal)] if proposal else None,
         checks=[{"command": "join-paths", "attribute": n, "expect": "filter ok"}])
+
+
+def parent_counts(ask: Callable[[str], dict | None], M: str, base: str, gaps: list[dict],
+                  columns: dict[str, str]) -> dict[str, float]:
+    """For each proposed `parent -> child`: the most parent values one child value has (1: it is a parent), one
+    query per child. {attribute: count}; an attribute without an answer is left out (not tested)."""
+    by_child: dict[str, list[str]] = {}
+    for g in gaps:
+        if g.get("proposal") and not g.get("via_many_to_many"):
+            by_child.setdefault(g["proposal"]["child"], []).append(g["attribute"])
+    out: dict[str, float] = {}
+    for child, names in sorted(by_child.items()):
+        for i in range(0, len(names), 12):
+            part = names[i:i + 12]
+            cols = [quote_ident(columns.get(n.casefold(), n)) for n in part]
+            inner = ", ".join(f"COUNT(DISTINCT {c}) AS n{j}" for j, c in enumerate(cols))
+            outer = ", ".join(f"MAX(n{j}) AS m{j}" for j in range(len(cols)))
+            res = ask(f"SELECT {outer} FROM (SELECT {quote_ident(columns.get(child.casefold(), child))} AS c, {inner} "  # nosec B608  # identifiers are quoted; the connector is read-only
+                      f"FROM {M}{base} GROUP BY 1 ORDER BY 1 LIMIT {PROBE_GROUP_LIMIT}) t")
+            row = (res.get("rows") or [{}])[0] if res and res.get("ok") else {}
+            for j, n in enumerate(part):
+                got = _num(row.get(f"m{j}"))
+                if got is not None:
+                    out[n] = got
+    return out
+
+
+def partial_reach_finding(gaps: list[dict], columns: dict[str, str], round_no: int | None) -> dict[str, Any]:
+    """One low finding for the attributes that can't filter some facts and that no relationship would fix: the fact
+    is stored at another grain. `covers` lists the J-filter ids it stands for."""
+    by_fact: dict[str, list[str]] = {}
+    for g in gaps:
+        for t in g["facts"]:
+            by_fact.setdefault(t, []).append(f"{g['attribute']} ({g['why']})")
+    observed = "; ".join(f"{t}: {', '.join(x[:12])}{f' and {len(x) - 12} more' if len(x) > 12 else ''}"
+                         for t, x in sorted(by_fact.items()))
+    f = integrity_finding(
+        "J-partial-filters", f"{len(gaps)} attribute(s) can't filter every fact", "relationship",
+        "From the model export and the data: a WHERE on these returns the full totals of the facts named. " + observed,
+        "These facts are stored at another grain, so a question that combines them with these attributes has no answer "
+        "in the data; a relationship would return wrong totals. Say it in the facts' or attributes' descriptions, or "
+        "decline.", round_no=round_no, impact="low", source="probe",
+        checks=[{"command": "probe", "expect": "no such attribute, or described"}])
+    f["covers"] = [f"J-filter-{_slug(columns.get(g['attribute'].casefold(), g['attribute']))}" for g in gaps]
+    return f
+
+
+EXPORT_FILTER_TESTS = 12   # attributes the export predicts ignored whose filter the probe tries (two or three queries each)
 
 
 def filter_check(ask: Callable[[str], dict | None], model: str, name: str, typ: str, anchor: str,
@@ -4190,7 +4438,14 @@ def relationship_diff(before: dict, after: dict) -> dict[str, Any]:
                 for at in _export_model(x).get("attributes") or []}
     lb, la = lookups(before), lookups(after)
     moved = [{"attribute": n, "before": lb[n], "after": la[n]} for n in sorted(lb) if n in la and lb[n] != la[n]]
+    # the same pair with another type (one_to_many made many_to_many) or another status: Mosaic marks one "invalid" at
+    # the next Studio publish, and an export taken right after a REST write has no status yet
+    retyped = [{"parent": k[0], "child": k[1], "before": b[k]["type"], "after": a[k]["type"]} for k in sorted(set(a) & set(b))
+               if a[k].get("type") and b[k].get("type") and a[k]["type"] != b[k]["type"]]
+    status = [{"parent": k[0], "child": k[1], "before": b[k].get("status"), "after": a[k].get("status")}
+              for k in sorted(set(a) & set(b)) if a[k].get("status") != b[k].get("status")]
     return {"before": len(b), "after": len(a), "lost": lost, "added": [a[k] for k in sorted(set(a) - set(b))],
+            "type_changed": retyped, "status_changed": status,
             "restore_actions": restore, "lookup_changed": moved}
 
 
@@ -4521,8 +4776,12 @@ def period_profile(runner: Runner, project: str, model: str, scope: dict, where:
     entity, anchor = guess_entity(scope), (scope.get("anchor") or {}).get("metric")
     main = next((f for f in scope.get("facts") or [] if anchor in (f.get("metrics") or [])), None)
     if len(scope.get("facts") or []) > 1 and main and main.get("row_id"):
-        entity = main["row_id"]   # several facts: the model-wide entity repeats across periods in any fact; a row id
-        #                           decides it for the anchor's own fact (one period per row: an event table)
+        # several facts: the model-wide entity repeats across periods in any fact; a row id decides it for the
+        # anchor's own fact (one period per row: an event table). Never a date: it has one period by construction
+        row = next((a for a in scope.get("attributes") or [] if a["name"] == main["row_id"]), {"name": main["row_id"]})
+        if not str(row.get("type") or "").lower().startswith(("date", "timestamp")) and \
+                not _TIME_FORM.match(row["name"]) and row["name"] not in (main.get("dates") or []):
+            entity = row["name"]
     if not entity or entity == attribute or not anchor:
         out["note"] = "no entity or anchor metric to test it with"
         return out
@@ -5360,6 +5619,13 @@ def _compare(q: dict, rows: list[dict], ref: list[dict], tol: float,
             return "error", None, (f"comparison: {what} column {miss[0]!r} is not in the {side} result (its columns: "
                                    f"{', '.join(data[0].keys())}); name the column as the SQL outputs it, or give "
                                    f"both queries the same alias (reason kind sql_error)")
+    if q.get("zero_is_blank") and measures:   # for counts: no rows, a blank and a 0 all say "none"
+        def zeroed(data: list[dict]) -> list[dict]:
+            out = [{**r, **{c: "0" for c in measures if _blank(r.get(c))}} for r in data]
+            return [r for r in out if any(_num(r.get(c)) != 0 for c in measures)]
+        rows, ref = zeroed(rows), zeroed(ref)
+        if not rows and not ref:
+            return "pass", {"status": "ok", "note": "both sides read zero, blank or no rows (zero_is_blank)"}, None
     blank_only = {}
     if measures:   # a row whose measures are all blank says "no value here", like a row left out
         for side, data in ((sides[0], rows), (sides[1], ref)):
@@ -5563,9 +5829,9 @@ def time_shift_metrics(metrics: list[dict]) -> dict[str, dict]:
     return out
 
 
-COMPOUNDS_KEY = "\x00compounds"
-AGGREGATES_KEY = "\x00aggregates"
-IGNORED_FILTERS_KEY = "\x00ignored_filters"   # in the lint mapping: {connector name: facts} from the export checks   # in the lint mapping: {name: aggregation} of fact metrics that aren't sums   # in the lint mapping: {casefolded name: name} of compound metrics
+COMPOUNDS_KEY = "\x00compounds"   # in the lint mapping: {casefolded name: name} of compound metrics
+AGGREGATES_KEY = "\x00aggregates"   # in the lint mapping: {name: aggregation} of metrics that aren't sums
+IGNORED_FILTERS_KEY = "\x00ignored_filters"   # in the lint mapping: {connector name: facts} from the export checks
 
 
 def compound_metric_names(metrics: list[dict]) -> dict[str, str]:
@@ -5579,13 +5845,18 @@ def compound_metric_names(metrics: list[dict]) -> dict[str, str]:
     return out
 
 
+_ONE_CALL = re.compile(r"^\s*\w+\s*\((?:[^()]|\([^()]*\))*\)\s*$")   # one function call, nothing after it
+
+
 def non_sum_fact_metrics(metrics: list[dict]) -> dict[str, str]:
-    """Raw fact metrics that don't aggregate with Sum (Count, Avg, Min, Max): {name: aggregation}."""
+    """Fact metrics that don't aggregate with Sum (Count, Avg, Min, Max), and derived counts: {name: aggregation}."""
     out = {}
     for m in metrics or []:
         f = str(m.get("formula") or "").strip()
         agg = (re.match(r"^\s*(\w+)\(", f) or [None, ""])[1].lower()
-        if _RAW_METRIC.match(f) and agg in ("count", "avg", "min", "max"):
+        # a derived count too: a conditional count's formula is one Count(...) call (seen live 2026-12-11: SUM(CASE ...
+        # THEN <conditional count> END) read every row's share as 100%)
+        if agg in ("count", "avg", "min", "max") and (_RAW_METRIC.match(f) or (agg == "count" and _ONE_CALL.match(f))):
             out[str(m.get("name") or "")] = agg
     return out
 
@@ -5608,17 +5879,71 @@ def time_shift_from_scope(path: str) -> dict[str, dict]:
     if gaps:   # every connector column of an attribute whose filter the export predicts ignored
         bases = {g["attribute"].casefold(): g for g in gaps}
         out[IGNORED_FILTERS_KEY] = {a["name"]: ", ".join(bases[_base_name(a["name"])]["facts"])
-                                    for a in scope.get("attributes") or [] if _base_name(a["name"]) in bases}
+                                    for a in scope.get("attributes") or [] if _base_name(a["name"]) in bases
+                                    and not bases[_base_name(a["name"])].get("via_many_to_many")}
+        out[METRIC_FACTS_KEY] = metric_facts(scope)
     return out
 
 
-def ignored_filter_lint(sql: str, ignored: dict[str, str] | None) -> list[str]:
+METRIC_FACTS_KEY = "\x00metric_facts"   # in the lint mapping: {casefolded metric: fact tables it reads, None = unknown}
+
+
+def metric_facts(scope: dict) -> dict[str, list[str] | None]:
+    """The fact tables each metric reads, casefolded: its own table, or the ones the metrics in its formula read. A
+    count of an attribute can't read a fact that attribute doesn't reach (the export's gaps). None when it can't
+    be told."""
+    metrics = {str(m.get("name") or "").casefold(): m for m in scope.get("metrics") or []}
+    facts = {str(f["table"]).casefold() for f in scope.get("facts") or []}
+    gaps = {g["attribute"].casefold(): {str(t).casefold() for t in g["facts"]}
+            for g in (scope.get("export_checks") or {}).get("filter_path_gaps") or []}
+    done: dict[str, list[str] | None] = {}
+
+    def read(name: str, seen: tuple[str, ...]) -> list[str] | None:
+        if name in done:
+            return done[name]
+        m = metrics[name]
+        several = [str(t).casefold() for t in m.get("reads_tables") or []]
+        table = _metric_table(m)
+        if not table:   # an expression over one table's columns: sum(ORDERS.PRICE * QUANTITY)
+            table = str((re.match(r"\s*\w+\s*\(\s*([^\s.(){}]+)\.", str(m.get("formula") or "")) or [None, ""])[1]).casefold()
+        if several or table:
+            return several or [table]
+        parts = [p.casefold() for p in formula_operands(str(m.get("formula") or ""), list(metrics)) if p.casefold() not in seen]
+        if parts:
+            got = [read(p, seen + (name,)) for p in parts]
+            return None if any(g is None for g in got) else sorted({t for g in got for t in g or []})
+        counted = re.match(r"\s*count\s*\(\s*\{?([^{}()]+?)\}?\s*(?:\(|\))", str(m.get("formula") or ""), re.I)
+        if counted and facts:
+            a = counted.group(1).strip().casefold()
+            got = {t: reach_of(scope, a, t) for t in facts}
+            if a in gaps or any(v in ("reaches", "not_reached") for v in got.values()):
+                return sorted(t for t, v in got.items() if v != "not_reached" and t not in gaps.get(a, set()))
+        return None
+
+    for n in metrics:
+        done[n] = read(n, ())
+    return done
+
+
+def _reads_fact(text: str, facts: str, metric_tables_of: dict[str, list[str] | None] | None) -> bool:
+    """Does the query read a metric of one of `facts` ('a, b')? True when that can't be told."""
+    if not metric_tables_of:
+        return True
+    named = [t for n, t in metric_tables_of.items() if _mentions(text, n)]
+    want = {x.strip().casefold() for x in facts.split(",")}
+    return any(t is None or want & set(t) for t in named)
+
+
+def ignored_filter_lint(sql: str, ignored: dict[str, str] | None,
+                        metric_tables_of: dict[str, list[str] | None] | None = None) -> list[str]:
     """A WHERE on an attribute the export predicts Mosaic ignores (no relationship down to the fact's key): the
-    query returns the full totals, with no error."""
+    query returns the full totals, with no error. Only when the query reads a metric of such a fact: the same
+    filter applies to the facts the attribute does reach."""
     if not ignored or not (sql or "").strip():
         return []
     text = _SQL_LITERAL.sub("''", sql)
-    hit = sorted({n for m in _FILTER_CLAUSE.finditer(text) for n in ignored if _mentions(m.group(2), n)})
+    hit = sorted({n for m in _FILTER_CLAUSE.finditer(text) for n in ignored if _mentions(m.group(2), n)
+                  and _reads_fact(text, ignored[n], metric_tables_of)})
     return [f"it filters on {', '.join(repr(n) for n in hit)}, which has no relationship down to the key of "
             f"{ignored[hit[0]]} (scope.json export_checks): Mosaic ignores that filter and returns the full totals. "
             f"Filter on an attribute that has the relationship (or group by this one and pick its rows in an outer "
@@ -5666,8 +5991,12 @@ def wrapped_aggregate_lint(sql: str, aggregates: dict[str, str] | None) -> list[
         return []
     shown = "; ".join(f"'{n}' ({aggregates[n]}) inside {', '.join(k)}" for n, k in hits.items())
     return [f"it reads a fact metric that isn't a sum outside its own aggregation ({shown}): Mosaic then aggregates "
-            f"the raw column with the outer function, so a count of ids sums the ids. Read the metric plain in a "
-            f"subquery (SUM(\"<metric>\") with no CASE, CAST or window), or count the rows with another metric"]
+            f"the raw column with the outer function, so a count of ids sums the ids. "
+            + ("For a count, filter with WHERE in place of the CASE. In a subquery compare its values with a flat query "
+               "first: in some shapes SUM or COUNT of a count metric reads 1 per group there"
+               if any(aggregates[n] == "count" for n in hits) else
+               "Read the metric plain in a subquery (SUM(\"<metric>\") with no CASE, CAST or window), or count the rows "
+               "with another metric")]
 
 
 def unqueryable_alias_lint(sql: str) -> list[str]:
@@ -5766,6 +6095,45 @@ def attribute_subquery_lint(sql: str) -> list[str]:
             f"subquery"]
 
 
+_CONSTANT_CASE = re.compile(r"\bsum\s*\(\s*case\b(?:(?!\bend\b).)*?\bthen\s+\d+(?:\.\d+)?\s*(?:else\s+(?:\d+(?:\.\d+)?|null)\s*)?"
+                            r"end\s*\)", re.I | re.S)
+
+
+def _before_top_paren(block: str) -> str:
+    """The query text up to the parenthesis that follows its own FROM, when there is one ('' otherwise)."""
+    depth = 0
+    for i, ch in enumerate(block):
+        if ch == "(":
+            if depth == 0 and re.search(r"\bfrom\s*$", block[:i], re.I):
+                return block[:i]
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+    return ""
+
+
+def constant_measure_lint(sql: str) -> list[str]:
+    """SUM(CASE ... THEN 1 ...) or COUNT(*) read straight from the model: nothing names the fact to count, so the
+    connector joins whatever the attributes need (seen live 2026-12-11: 50 million intermediate rows, refused).
+    Over a subquery's rows both are fine."""
+    text = _SQL_LITERAL.sub("''", sql or "")
+    hits = []
+    for block in [text] + [text[a:b] for a, b in _from_subqueries(text)]:
+        nested = [block[a:b] for a, b in _from_subqueries(block)]
+        if re.search(r"\bfrom\s*$", _before_top_paren(block), re.I):
+            continue   # its own FROM is a subquery: it counts that subquery's rows
+        body = block
+        for sub in nested:
+            body = body.replace(sub, " ")
+        if re.search(r"\bcount\s*\(\s*\*\s*\)", body, re.I):
+            hits.append("COUNT(*)")
+        if _CONSTANT_CASE.search(body):
+            hits.append("SUM(CASE ... THEN <constant>)")
+    return [f"it counts model rows with {' and '.join(dict.fromkeys(hits))}: no metric names the fact, so the result "
+            f"depends on the joins the connector picks, or is refused for size. Count the fact's anchor metric "
+            f"(COUNT(CASE WHEN ... THEN \"<anchor>\" END), or WHERE), or aggregate over a grouped subquery"] if hits else []
+
+
 _SHIFT_DIVIDE = re.compile(r"/\s*(lag|lead)\s+over\b", re.I)   # in _top_level text: the call's parentheses are gone
 _SHIFT_OVER = re.compile(r"\b(lag|lead)\s+over\b", re.I)
 
@@ -5838,7 +6206,7 @@ def time_shift_sql_lint(sql: str, shifted: dict[str, dict] | None) -> list[str]:
     text = _SQL_LITERAL.sub("''", sql)
     grouped = {e.strip().strip('"').lower() for e in group_by_items(sql)}
     out = []
-    for key in sorted(k for k in shifted if k not in (COMPOUNDS_KEY, AGGREGATES_KEY, IGNORED_FILTERS_KEY)):
+    for key in sorted(k for k in shifted if not k.startswith("\x00")):   # the \x00 keys are for the other lints
         ts = shifted[key]
         if not _mentions(text, ts["name"]):
             continue
@@ -5869,7 +6237,7 @@ def _sql_lint(sql: str, shifted: dict[str, dict] | None = None) -> list[str]:
             + compound_filter_lint(sql, (shifted or {}).get(COMPOUNDS_KEY)) + attribute_subquery_lint(sql)
             + ntile_lint(sql) + window_shift_lint(sql)
             + wrapped_aggregate_lint(sql, (shifted or {}).get(AGGREGATES_KEY)) + unqueryable_alias_lint(sql)
-            + ignored_filter_lint(sql, (shifted or {}).get(IGNORED_FILTERS_KEY)))
+            + ignored_filter_lint(sql, (shifted or {}).get(IGNORED_FILTERS_KEY), (shifted or {}).get(METRIC_FACTS_KEY)))
 
 
 def output_columns(sql: str) -> list[str | None] | None:
@@ -6297,14 +6665,42 @@ METRIC_ONLY_KINDS = ("create_conditional_metric", "create_compound_metric", "del
                      "create_level_metric", "create_weighted_average", "create_time_shift_metric", "publish", "certify")
 
 
-def structural_actions(findings_doc: dict | None, phases: list[int] | None) -> list[str] | None:
+def planned_structural_actions(plan: dict, phases: list[int]) -> list[str]:
+    """structural_actions read from the plan whose scripts ran: what its steps in `phases` do, whatever the
+    findings list for other rounds or other phases."""
+    files = plan.get("files") or {}
+    out = []
+    for ph in plan.get("phases") or []:
+        if ph.get("phase") not in phases or ph.get("blocked_by"):
+            continue
+        for st in ph.get("steps") or []:
+            kind = st.get("kind")
+            if kind in METRIC_ONLY_KINDS or not (st.get("apply") or st.get("manual")):
+                continue
+            if kind == "rename_describe":
+                argv = [str(x) for x in (st.get("apply") or {}).get("argv") or []]
+                items = [it for rel, body in files.items() if rel in argv and isinstance(body, dict)
+                         for it in body.get("items") or []]
+                if items and not any((it or {}).get("new_name") for it in items):
+                    continue
+            out.append(f"{st.get('finding')}: {kind}")
+    return list(dict.fromkeys(out))
+
+
+def structural_actions(findings_doc: dict | None, phases: list[int] | None,
+                       plan: dict | None = None) -> list[str] | None:
     """The applied actions (of `phases`) that may change attributes, tables, joins or data, as 'F001: kind'. None
     when that can't be told (no findings or no phases): treat as structural. A rename_describe that renames
-    nothing (descriptions only) is not structural."""
+    nothing (descriptions only) is not structural. With the plan that was applied, its steps decide; without
+    it, every action the findings place in those phases counts, except those of findings nobody approved."""
+    if plan and phases:
+        return planned_structural_actions(plan, phases)
     if not findings_doc or not phases:
         return None
     out = []
     for f in findings_doc.get("findings") or []:
+        if f.get("status") in ("declined", "proposed") and not f.get("applied_phases"):
+            continue   # never reached the model
         for a in f.get("actions") or []:
             if action_phase(f, a) not in phases:
                 continue
@@ -6350,21 +6746,139 @@ def _dependency_in_model(d: dict) -> bool:
     return all(p in done for p in phases if p is not None)
 
 
+def applied_phase_set(f: dict) -> set[int]:
+    """The phases whose actions for this finding reached the model."""
+    applied = f.get("applied_phases")
+    return {int(p) for p in applied if str(p).isdigit()} if isinstance(applied, list) else set()
+
+
 def pending_actions(f: dict) -> list[dict]:
     """Actions of an applied or verified finding whose phase isn't in its `applied_phases` yet. A finding can
     span phases (a metric in phase 4, its description in phase 6): verifying the first part must not drop the
     rest from the plan."""
-    applied = f.get("applied_phases")
-    if f.get("status") not in ("applied", "verified") or not isinstance(applied, list):
+    if f.get("status") not in ("applied", "verified") or not isinstance(f.get("applied_phases"), list):
         return []
-    done = {int(p) for p in applied if str(p).isdigit()}
+    done = applied_phase_set(f)
     return [a for a in f.get("actions") or [] if action_phase(f, a) not in done]
+
+
+def action_label(f: dict, a: dict) -> str:
+    """'phase 5 create_conditional_metric 'active customers'': an action in a message."""
+    args = a.get("args") or {}
+    name = args.get("name") or args.get("object_name") or args.get("attribute")
+    return f"phase {action_phase(f, a)} {a.get('kind')}" + (f" '{name}'" if name else "")
+
+
+def scope_names(scope: dict | None) -> set[str] | None:
+    """Names of the model's attributes and metrics, casefolded, '__form' and dedup suffixes off; None with no scope.
+    'orders (2026)' stays itself: it says nothing about an object named 'orders'."""
+    if not scope:
+        return None
+    listed = [str(o.get("name") or "").casefold().split("__", 1)[0] for k in ("attributes", "metrics")
+              for o in scope.get(k) or []]
+    return {n for x in listed for n in (x, _DEDUP_SUFFIX.sub("", x)) if n} or None
+
+
+def applied_state(f: dict, a: dict, names: set[str] | None) -> str:
+    """'applied', 'to run' or 'unclear' for an action of an approved or modified finding. The phase alone can't say:
+    a rework keeps actions that ran in an applied phase and can add new ones to that same phase. Marks decide
+    first (`"applied": true`, `"reapply": true`); then whether the model has the object a create makes. A create with
+    `replace` writes its object in place, so it runs. rename_describe is decided item by item (settle_renames)."""
+    args = a.get("args") or {}
+    if a.get("reapply") is True or action_phase(f, a) not in applied_phase_set(f):
+        return "to run"
+    if a.get("applied") is True:
+        return "applied"
+    if a.get("kind") == "rename_describe" or (a.get("kind") in NAMED_CREATE_KINDS and args.get("replace")):
+        return "to run"
+    if a.get("kind") in NAMED_CREATE_KINDS and args.get("name") and names is not None:
+        return "applied" if str(args["name"]).casefold() in names else "to run"
+    return "unclear"
+
+
+def not_yet_applied(f: dict, names: set[str] | None = None) -> tuple[dict | None, list[dict], list[dict]]:
+    """(the finding with only the actions still to run, the ones left out as applied, the ones nobody can tell) for an
+    approved or modified finding. An action that ran must not run again (it would create or rename over what it
+    made), and a new one must not be dropped, so the unclear ones stay in and are the caller's to refuse. The
+    finding is None when nothing is left."""
+    acts = f.get("actions") or []
+    if not applied_phase_set(f) or not acts:
+        return f, [], []
+    state = [applied_state(f, a, names) for a in acts]
+    gone = [a for a, st in zip(acts, state) if st == "applied"]
+    unclear = [a for a, st in zip(acts, state) if st == "unclear"]
+    rest = [a for a, st in zip(acts, state) if st != "applied"]
+    if not gone or not rest:
+        return (f if rest else None), gone, unclear
+    phases_left = [p for p in (action_phase(f, a) for a in rest) if p is not None]
+    republish = bool(f.get("republish")) and any(a.get("kind") not in NO_REPUBLISH_MERGED for a in rest)
+    return {**f, "actions": rest, "phase": min(phases_left) if phases_left else f.get("phase"),
+            "republish": republish}, gone, unclear
+
+
+def settle_renames(chosen: list[dict], every: list[dict], names: set[str] | None) -> tuple[list[str], list[str]]:
+    """Drop, in place, the renames of partly applied findings that already ran: (dropped, unclear). One that frees a
+    name runs with the phase that creates the new object, not in the rename phase (see free_names_ahead), so
+    `applied_phases` lists the creating phase only; run again, it would rename the new object. The model having the
+    new name says it ran. If it doesn't, and the current name now belongs to an object an applied phase created,
+    an approved or modified finding is unclear (the rename may be new); an applied or verified one ran it."""
+    created: dict[str, set[int]] = {}
+    for f in every:
+        for a in f.get("actions") or []:
+            args, phase = a.get("args") or {}, action_phase(f, a)
+            if a.get("kind") in NAMED_CREATE_KINDS and args.get("name") and not args.get("replace") and \
+                    not a.get("reapply") and phase in applied_phase_set(f) and phase < MERGED_KINDS["rename_describe"]:
+                created.setdefault(str(args["name"]).casefold(), set()).add(phase)
+    dropped: list[str] = []
+    unclear: list[str] = []
+    emptied: list[dict] = []
+    for f in chosen:
+        acts: list[dict] = []
+        done = applied_phase_set(f)
+        for a in f.get("actions") or []:
+            items = (a.get("args") or {}).get("items")
+            if a.get("kind") != "rename_describe" or not isinstance(items, list) or not done or a.get("reapply"):
+                acts.append(a)
+                continue
+            keep = []
+            for it in items:
+                cur = str((it or {}).get("current_name") or "").casefold() if isinstance(it, dict) else ""
+                new = str((it or {}).get("new_name") or "").casefold() if isinstance(it, dict) else ""
+                taken = bool(created.get(cur, set()) & done)
+                if not new or new == cur or not (taken or action_phase(f, a) in done):
+                    keep.append(it)
+                    continue
+                what = f"{f['id']}: '{it['current_name']}' -> '{it['new_name']}'"
+                if (names is not None and new in names) or a.get("applied") is True or \
+                        (taken and f.get("status") in ("applied", "verified")):
+                    dropped.append(what)
+                else:
+                    keep.append(it)
+                    unclear += [what] if taken else []
+            if keep or not items:
+                acts.append({**a, "args": {**a["args"], "items": keep}} if len(keep) != len(items) else a)
+        if f.get("actions") and acts != f["actions"]:
+            f["actions"] = acts
+            emptied += [f] if not acts else []
+    chosen[:] = [f for f in chosen if not any(f is e for e in emptied)]
+    return dropped, unclear
 
 
 def _arg_list(value: Any) -> list[str]:
     if value is None:
         return []
     return [str(v) for v in (value if isinstance(value, list) else [value])]
+
+
+def entity_args(args: dict) -> list[str]:
+    """--entity-attribute once per attribute of the value's grain (`entity_attribute`: a name or a list)."""
+    return [x for e in _arg_list(args.get("entity_attribute")) for x in ("--entity-attribute", e)]
+
+
+def filter_attributes(args: dict) -> list[str]:
+    """The attributes a create_conditional_metric action filters on: its list, `and` lists and ranges."""
+    more = [c[0] for key in ("and", "ranges") for c in args.get(key) or [] if isinstance(c, list) and c]
+    return [str(x) for x in [args.get("attribute")] + more if x]
 
 
 def compound_formula_problem(formula: str) -> str | None:
@@ -6504,12 +7018,17 @@ def action_commands(action: dict, model_id: str, python: str = "python3") -> dic
         need("name")
         if bool(a.get("source_metric")) == bool(a.get("count_attribute")):
             problems.append(f"{kind}: give exactly one of args.source_metric or args.count_attribute")
+        import build_mosaic   # the command's own range check; imported here to keep assess_model's start-up light
+        for cond in a.get("ranges") or []:
+            why = build_mosaic.range_problem(cond)
+            if why:
+                problems.append(f"{kind}: args.ranges {cond}: {why}")
         if bool(a.get("attribute")) != bool(a.get("elements")):
             problems.append(f"{kind}: args.attribute and args.elements go together (both for a filter, neither "
                             f"for a plain count or total)")
-        elif not a.get("attribute") and (a.get("and") or a.get("level_rule")):
-            problems.append(f"{kind}: args.and and args.level_rule need a filter (args.attribute and args.elements); "
-                            f"without one, give neither")
+        elif not a.get("attribute") and not a.get("ranges") and (a.get("and") or a.get("level_rule")):
+            problems.append(f"{kind}: args.and and args.level_rule need a filter (args.attribute and args.elements, or "
+                            f"args.ranges); without one, give neither")
         if a.get("base_metric") and not a.get("count_attribute"):
             problems.append(f"{kind}: args.base_metric guides a count_attribute count only")
         argv = base + ["create-conditional-metric", "--model-id", model_id, "--name", str(a.get("name", ""))]
@@ -6523,6 +7042,10 @@ def action_commands(action: dict, model_id: str, python: str = "python3") -> dic
                 problems.append(f"{kind}: each args.and entry is [attribute, value, ...]")
                 continue
             argv += ["--and"] + [str(c) for c in cond]
+        for cond in a.get("ranges") or []:
+            if isinstance(cond, list) and len(cond) > 2:   # the operator as a word: '>' needs quoting in a shell
+                argv += ["--range", str(cond[0]), build_mosaic.range_operator(cond[1]) or str(cond[1])] + \
+                    [str(c) for c in cond[2:]]
         for flag, key in (("--function", "function"), ("--level-rule", "level_rule"),
                           ("--level-attribute", "level_attribute"), ("--format", "format"),
                           ("--description", "description")):
@@ -6542,8 +7065,7 @@ def action_commands(action: dict, model_id: str, python: str = "python3") -> dic
     if kind == "create_level_metric":
         need("name", "source_metric", "entity_attribute")
         argv = base + ["create-level-metric", "--model-id", model_id, "--name", str(a.get("name", "")),
-                       "--source-metric", str(a.get("source_metric", "")),
-                       "--entity-attribute", str(a.get("entity_attribute", ""))]
+                       "--source-metric", str(a.get("source_metric", ""))] + entity_args(a)
         for flag, key in (("--inner", "inner"), ("--outer", "outer"), ("--format", "format"),
                           ("--description", "description")):
             opt(argv, flag, key)
@@ -6566,8 +7088,7 @@ def action_commands(action: dict, model_id: str, python: str = "python3") -> dic
         argv = base + ["create-weighted-average", "--model-id", model_id, "--name", str(a.get("name", ""))]
         opt(argv, "--value-attribute", "value_attribute")
         opt(argv, "--value-metric", "value_metric")
-        argv += ["--weight-metric", str(a.get("weight_metric", "")), "--entity-attribute",
-                 str(a.get("entity_attribute", ""))]
+        argv += ["--weight-metric", str(a.get("weight_metric", ""))] + entity_args(a)
         for flag, key in (("--numerator-name", "numerator_name"), ("--denominator-name", "denominator_name"),
                           ("--format", "format"), ("--description", "description")):
             opt(argv, flag, key)
@@ -6580,7 +7101,10 @@ def action_commands(action: dict, model_id: str, python: str = "python3") -> dic
         apply = argv + ["--yes"] + (["--force"] if a.get("force") else [])
         return {"dry_run": argv + ["--dry-run"], "apply": apply, "manual": None, "problems": problems}
     if kind == "patch_model_object":
-        need("kind", "json_file")
+        need("kind")
+        if not a.get("json_file"):   # plan writes args.body into the bundle and sets json_file
+            problems.append(f"{kind}: give the request body in args.body (plan writes it into the bundle), or an "
+                            f"existing file in args.json_file")
         target = ["--kind", str(a.get("kind", "")), "--model-id", model_id]
         if a.get("object_id"):
             target += ["--object-id", str(a["object_id"])]
@@ -6885,6 +7409,70 @@ def count_tables_problem(fid: str, args: dict, scope: dict | None) -> str | None
             f"run stops without one and lists the candidates")
 
 
+def step_title(f: dict, action: dict) -> str | None:
+    """The finding's title, with the object when the finding has several steps of this kind (they would
+    otherwise all read the same at the prompt)."""
+    title, args = f.get("title"), action.get("args") or {}
+    same = [a for a in f.get("actions") or [] if a.get("kind") == action.get("kind")]
+    name = args.get("name") or args.get("object_name") or args.get("object_id")
+    if len(same) < 2 or not name:
+        return title
+    what = f"{args['kind']} " if action.get("kind") == "patch_model_object" and args.get("kind") else ""
+    return f"{title or f.get('id')} ({what}'{name}')"
+
+
+def bundle_patch_specs(ordered: list[dict], bundle: str, files: dict[str, Any], copies: dict[str, str],
+                       warnings: list[str]) -> list[str]:
+    """Put every patch_model_object body into the plan's bundle and point its action there, so the scripts read
+    nothing another run left behind. `args.body` is written as a spec; a `json_file` outside the bundle is
+    copied in; one that doesn't exist is a problem now, not at apply. Returns the problems."""
+    problems: list[str] = []
+    for f in ordered:
+        n = 0
+        for a in f.get("actions") or []:
+            if a.get("kind") != "patch_model_object":
+                continue
+            n += 1
+            args = a.get("args") or {}
+            body, src = args.get("body"), str(args.get("json_file") or "").replace("\\", "/")
+            if body is not None and src:
+                problems.append(f"{f['id']}: patch_model_object has both args.body and args.json_file; keep one")
+                continue
+            if body is not None:
+                if not isinstance(body, dict) or not body:
+                    problems.append(f"{f['id']}: patch_model_object args.body must be a non-empty object")
+                    continue
+                text = untokenized_expressions(str(args.get("kind") or ""), body)
+                if text:
+                    problems.append(f"{f['id']}: patch_model_object body: expression(s) given as text only "
+                                    f"({', '.join(repr(t) for t in text[:3])}); the service needs tokens for a formula "
+                                    f"(read the object with get-model-object --show-expression-as tokens)")
+                label = args.get("object_name") or (body.get("information") or {}).get("name") or args.get("kind") or ""
+                path = bundle_path(bundle, f"specs/{f['id']}_{n}_{_slug(str(label)) or 'patch'}.json")
+                files[path] = body
+                a["args"] = {**{k: v for k, v in args.items() if k != "body"}, "json_file": path}
+            elif src and not (bundle and src.startswith(bundle + "/")):
+                if not os.path.isfile(src):
+                    problems.append(f"{f['id']}: patch_model_object reads '{src}', which doesn't exist; give the body "
+                                    f"in args.body")
+                    continue
+                path = bundle_path(bundle, f"specs/{f['id']}_{n}_{os.path.basename(src)}")
+                copies[path] = src
+                warnings.append(f"{f['id']}: patch_model_object's body comes from '{src}', outside this plan's bundle: "
+                                f"copied in. Check that its object ids belong to this model")
+                a["args"] = {**args, "json_file": path}
+            elif src and not os.path.isfile(src):
+                problems.append(f"{f['id']}: patch_model_object reads '{src}', which doesn't exist; give the body in "
+                                f"args.body")
+    return problems
+
+
+def untokenized_expressions(kind: str, body: dict) -> list[str]:
+    """Expressions of a patch body that build_mosaic.py patch-model-object can't send (see its tokenize_columns)."""
+    import build_mosaic   # the command's own check; imported here to keep assess_model's start-up light
+    return build_mosaic.tokenize_columns(kind, copy.deepcopy(body))[1]
+
+
 def build_plan(findings_doc: dict, *, model_id: str = "", statuses: tuple[str, ...] = PLANNED_STATUSES,
                python: str = "python3", quoting: str = "posix", project: str = "",
                bank: str = "question_bank.json", bundle_dir: str | None = None,
@@ -6904,7 +7492,24 @@ def build_plan(findings_doc: dict, *, model_id: str = "", statuses: tuple[str, .
     warnings: list[str] = []
     every = findings_doc.get("findings") or []
     by_id = {f.get("id"): f for f in every}
-    chosen = [f for f in every if f.get("status") in statuses]
+    chosen = []
+    in_model = scope_names(scope)
+    marks = ('mark each action (beside kind) "applied": true if it ran, or "reapply": true to run it'
+             + ("" if scope else "; with --scope, read after the last applied phase, the model itself tells most of them"))
+    for f in every:
+        if f.get("status") not in statuses:
+            continue
+        left, gone, unclear = not_yet_applied(f, in_model)
+        if left is not None:
+            chosen.append(dict(left))
+        if gone:
+            warnings.append(f"{f['id']} is {f.get('status')}, and phase(s) {sorted(applied_phase_set(f))} already "
+                            f"reached the model: left out {', '.join(action_label(f, a) for a in gone)}. To run one "
+                            f"again on purpose, mark that action \"reapply\": true")
+        if unclear:
+            problems.append(f"{f['id']}: phase(s) {sorted(applied_phase_set(f))} already ran, and nothing says whether "
+                            f"these did: {', '.join(action_label(f, a) for a in unclear)}. Run again they could change "
+                            f"what they made; left out, a new one would be lost: {marks}")
     for f in every:   # applied or verified, with actions in phases not applied yet: plan the rest
         rest = pending_actions(f)
         if rest:
@@ -6923,6 +7528,13 @@ def build_plan(findings_doc: dict, *, model_id: str = "", statuses: tuple[str, .
                 warnings.append(f"{f['id']} is {f.get('status')} and has actions in phases {spans}, but no "
                                 f"applied_phases: if a phase isn't applied yet, record applied_phases (the phases "
                                 f"that are) so the plan includes the rest")
+    rerun, maybe_rerun = settle_renames(chosen, every, in_model)
+    if maybe_rerun:
+        problems.append(f"rename(s) whose current name an applied phase gave to a new object: {'; '.join(maybe_rerun)}. "
+                        f"If the rename ran, running it again renames the new object: {marks}")
+    if rerun:
+        warnings.append(f"left out rename(s) that already ran ahead of the phase that took their name: "
+                        f"{'; '.join(rerun)}")
     mid = model_id or "<MODEL_ID>"
     if not model_id:
         warnings.append("no --model-id: commands carry the <MODEL_ID> placeholder")
@@ -7068,6 +7680,15 @@ def build_plan(findings_doc: dict, *, model_id: str = "", statuses: tuple[str, .
                        "they refer to objects by id."]})
     if merged["add_time_attributes"]:
         tas = merged["add_time_attributes"]
+        through = {d["date"].casefold(): d for d in ((scope or {}).get("export_checks") or {}).get(
+            "dates_filtering_through_an_entity") or []}
+        for c in tas:
+            d = through.get(str(c.get("attribute") or "").casefold())
+            if d:
+                warnings.append(f"{c['finding']}: '{d['date']}' filters other facts through '{d['entity']}' ({d['table']} "
+                                f"has several rows per {d['entity']}). On one tenant, time attributes on such a date "
+                                f"stopped that filter with no error. Try it on a copy first, re-test a filter on the date "
+                                f"against another fact after the phase, or use a yyyymm attribute instead")
         files[bundle_path(bundle, TIME_ATTRIBUTES_SPEC)] = {"items": [
             {"attribute": c.get("attribute"), "intervals": c.get("intervals"),
              **({"names": c["names"]} if c.get("names") else {})} for c in tas]}
@@ -7092,6 +7713,10 @@ def build_plan(findings_doc: dict, *, model_id: str = "", statuses: tuple[str, .
              "dry_run": cmd(cc["dry_run"]), "apply": cmd(cc["apply"]), "manual": None,
              "risks": [FACT_METRIC_RISK]})
     merged_findings = {k: {c["finding"] for c in v} for k, v in merged.items()}
+    moved_ahead: dict[str, list[int]] = {}   # finding -> the phases its renames moved to
+    for phase, moved in sorted(early_renames.items()):
+        for it in moved:
+            moved_ahead.setdefault(it["finding"], []).append(phase)
     retyped_to = {str(c.get("column") or "").casefold(): (str(c.get("type") or "").lower(), c.get("date_format") or "")
                   for c in merged["change_column_type"]}
 
@@ -7109,8 +7734,7 @@ def build_plan(findings_doc: dict, *, model_id: str = "", statuses: tuple[str, .
     # Display columns (descriptions, names, labels) are forms unless a metric filters on them.
     filtered = {str(u).lower() for f in ordered for a in f.get("actions") or []
                 if a.get("kind") == "create_conditional_metric"
-                for u in [(a.get("args") or {}).get("attribute")] + [c[0] for c in (a.get("args") or {}).get("and") or []
-                                                                    if isinstance(c, list) and c]}
+                for u in filter_attributes(a.get("args") or {})}
     for f in ordered:
         for a in f.get("actions") or []:
             if a.get("kind") != "add_lookup_table":
@@ -7129,9 +7753,8 @@ def build_plan(findings_doc: dict, *, model_id: str = "", statuses: tuple[str, .
             args = a.get("args") or {}
             if a.get("kind") not in ("create_conditional_metric", "create_level_metric", "create_weighted_average"):
                 continue
-            used = [args.get(k) for k in ("attribute", "count_attribute", "level_attribute", "entity_attribute",
-                                          "value_attribute")] + [c[0] for c in args.get("and") or []
-                                                                 if isinstance(c, list) and c]
+            used = [args.get(k) for k in ("count_attribute", "level_attribute", "value_attribute")] + \
+                _arg_list(args.get("entity_attribute")) + filter_attributes(args)
             for u in used:
                 if u and str(u).lower() in formula_attrs:
                     warnings.append(f"{f['id']}: '{args.get('name')}' is built on '{u}', a derived attribute "
@@ -7168,16 +7791,39 @@ def build_plan(findings_doc: dict, *, model_id: str = "", statuses: tuple[str, .
                 files[path] = {k: args[k] for k in ("presets", "metrics") if k in args}
                 a["args"] = {**args, "spec": path}
 
-    passed = ((scope or {}).get("notes") or {}).get("semantics_descriptions") or {}
-    if passed and passed.get("verbatim", 0) < 0.8 * passed.get("compared", 1):
-        described = sorted({f["id"] for f in ordered for a in f.get("actions") or [] if a.get("kind") == "rename_describe"
-                            and any((i or {}).get("description") for i in (a.get("args") or {}).get("items") or [])})
-        if described:
-            warnings.append(f"{', '.join(described)}: get_semantics showed {passed['verbatim']} of {passed['compared']} of "
-                            f"this model's descriptions verbatim (scope notes), so a caveat that lives only in a "
-                            f"description may not reach analysts; SHOW COLUMNS shows it. Where a caveat must reach "
-                            f"them, prefer a name, a hidden object or a guided metric too. verify-changes reads the "
-                            f"descriptions back (check-descriptions)")
+    problems += bundle_patch_specs(ordered, bundle, files, copies, warnings)
+
+    described = [dict(it, finding=f["id"]) for f in ordered for a in f.get("actions") or []
+                 if a.get("kind") == "rename_describe" for it in (a.get("args") or {}).get("items") or []
+                 if isinstance(it, dict) and it.get("description") and it.get("object_type") != "model"]
+    new_names = [str((a.get("args") or {}).get("name")) for f in ordered for a in f.get("actions") or []
+                 if a.get("kind") in NAMED_CREATE_KINDS and (a.get("args") or {}).get("name")]
+    caveats, carrier_problems = caveat_report(described, scope, new_names)
+    problems += carrier_problems
+    rewrites = rewrites_descriptions(scope)
+    if rewrites:
+        passed = scope["notes"]["semantics_descriptions"] if scope else {}
+        bare = [c for c in caveats if c["without_carrier"]]
+        if bare:
+            warnings.append(f"get_semantics rewrites this model's descriptions ({passed['verbatim']} of "
+                            f"{passed['compared']} verbatim), and drops caveats: {len(bare)} object(s) state one with no "
+                            f"carrier ({', '.join(c['finding'] + ' ' + repr(c['object']) for c in bare[:8])}"
+                            f"{', ...' if len(bare) > 8 else ''}; see caveats). Give each item a `carrier`: a name that "
+                            f"says it, a metric that is right however it is used, or show_columns_only")
+    elif rewrites is None and caveats:
+        warnings.append(f"{len(caveats)} planned description(s) state a caveat, and whether get_semantics shows this "
+                        f"model's descriptions is not checked (it can differ by model): run scope with --model-export "
+                        f"and pass --scope")
+    formulas = {str(x.get("name") or "").casefold(): str(x.get("formula") or "")
+                for x in (scope or {}).get("metrics") or []}
+    for f in ordered:   # a fact metric that counts a key: Sum over it sums the key and reads blank
+        for a in f.get("actions") or []:
+            args = a.get("args") or {}
+            if a.get("kind") == "create_conditional_metric" and args.get("function") in ("Sum", "Avg") and \
+                    re.match(r"\s*count\s*\(", formulas.get(str(args.get("source_metric") or "").casefold(), ""), re.I):
+                problems.append(f"{f['id']}: '{args.get('name')}' takes {args['function']} of '{args['source_metric']}', "
+                                f"a count metric: it would read blank (and 0 in a ratio). Set args.function to Count, "
+                                f"or leave it out")
     for f in ordered:   # item 91: a count the dry run would refuse (several fact tables, no base metric)
         for a in f.get("actions") or []:
             if a.get("kind") == "create_conditional_metric":
@@ -7195,7 +7841,7 @@ def build_plan(findings_doc: dict, *, model_id: str = "", statuses: tuple[str, .
             if a.get("kind") != "create_conditional_metric":
                 continue
             args = a.get("args") or {}
-            used = [args.get("attribute")] + [c[0] for c in args.get("and") or [] if isinstance(c, list) and c]
+            used = filter_attributes(args)
             for u in used:
                 if u and str(u).lower() in forms_added:
                     problems.append(f"{f['id']}: filters on '{u}', which {forms_added[str(u).lower()]} adds as a form; "
@@ -7230,6 +7876,13 @@ def build_plan(findings_doc: dict, *, model_id: str = "", statuses: tuple[str, .
                     if n != target and (f["id"], kind) not in noted:
                         noted.add((f["id"], kind))
                         what = MERGED_NOTES[kind].format(phase=target)
+                        if kind == "rename_describe" and f["id"] in moved_ahead:
+                            ahead = sorted(set(moved_ahead[f["id"]]))
+                            where = "this phase's first step" if ahead == [n] else \
+                                f"the first step of phase {', '.join(map(str, ahead))}"
+                            rest_too = f["id"] in merged_findings["rename_describe"]
+                            what = f"Renamed in {where}, to free the name" + \
+                                (f"; its other names and descriptions are set in phase {target}" if rest_too else "")
                         steps.append({"finding": f["id"], "title": f.get("title"), "kind": "note", "dry_run": None,
                                       "apply": None, "manual": None, "risks": [],
                                       "note": f"{what}; nothing to do here."})
@@ -7270,7 +7923,7 @@ def build_plan(findings_doc: dict, *, model_id: str = "", statuses: tuple[str, .
                     if retype:
                         retypes.append(retype)
                     continue
-                steps.append({"finding": f["id"], "title": f.get("title"), "kind": action.get("kind"),
+                steps.append({"finding": f["id"], "title": step_title(f, action), "kind": action.get("kind"),
                               "dry_run": cmd(c["dry_run"]), "apply": cmd(c["apply"]), "manual": c["manual"],
                               "risks": (f.get("risks") or []) if first else []})
                 if kind == "patch_model_object":
@@ -7378,6 +8031,7 @@ def build_plan(findings_doc: dict, *, model_id: str = "", statuses: tuple[str, .
             "bundle_dir": bundle, "copies": copies,
             "phases": phases, "files": files, **({"files_held": held} if held else {}),
             "not_planned": skipped, "problems": problems,
+            **({"caveats": {"get_semantics_rewrites": rewrites, "items": caveats}} if caveats else {}),
             "warnings": warnings, "unanswered": {str(k): v for k, v in sorted(unanswered.items())}}
 
 
@@ -7404,7 +8058,7 @@ def _reload_guards(python: str, mid: str, cmd: Callable, label: str, lookup_chan
     the model before and after (to ignore/, never committed) and stop the script when a relationship was lost,
     and, with lookup_changes, when an attribute's lookup table changed (a reload changes lookups on purpose)."""
     b4, af = f"ignore/exports/before_{label}.json", f"ignore/exports/after_{label}.json"
-    diff = [python, ASSESS_SCRIPT, "relationship-diff", "--before", b4, "--after", af]
+    diff = [python, ASSESS_SCRIPT, "relationship-diff", "--before", b4, "--after", af, "--stop-on-type-change"]
     return {"guard_before": [cmd([python, BUILD_SCRIPT, "export-model", "--model-id", mid, "--out", b4])],
             "guard_after": [cmd([python, BUILD_SCRIPT, "export-model", "--model-id", mid, "--out", af]),
                             cmd(diff + (["--stop-on-lookup-change"] if lookup_changes else []))]}
@@ -7459,7 +8113,7 @@ def check_bank(bank: dict, time_shift: dict[str, dict] | None = None) -> dict[st
         if (q.get("sql") or "").strip() and "{{MODEL}}" not in q["sql"]:
             warnings.append(f"{qid}: sql has no {{{{MODEL}}}} placeholder")
         for where, text in (("sql", q.get("sql") or ""), ("best answer", (q.get("best_answer") or {}).get("sql") or "")):
-            for lint in _sql_lint(text, time_shift):
+            for lint in _sql_lint(text, time_shift) + constant_measure_lint(text):
                 warnings.append(f"{qid}: {where}: {lint}; fix with reason kind sql_error")
         for lint in bank_column_lint(q):
             warnings.append(f"{qid}: {lint}")
@@ -7721,6 +8375,8 @@ def build_parser() -> argparse.ArgumentParser:
                                               "and type keep their profile instead of being queried again")
     sp.add_argument("--findings", help="findings.json, with --reuse-profiles")
     sp.add_argument("--phases", nargs="*", default=[], help="applied phases (3,4,6), with --reuse-profiles")
+    sp.add_argument("--plan", help="change_plan.json whose scripts were applied, with --reuse-profiles: its steps say "
+                                   "what --phases changed (better than --findings, which also lists other rounds)")
     sp.add_argument("--model-export", help="the model export (build_mosaic.py export-model): with several fact "
                                            "tables, which tables are facts and which attributes reach each come "
                                            "from it, with no queries")
@@ -7893,6 +8549,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--phases", nargs="*", default=[],
                     help="applied phases (3,4,6): when they changed only derived metrics, --previous is carried "
                          "forward instead of re-run (no attribute it would test is new)")
+    sp.add_argument("--plan", help="change_plan.json whose scripts were applied: its steps say what --phases changed "
+                                   "(better than --findings, which also lists other rounds)")
     sp.add_argument("--always", action="store_true", help="re-run even when --phases changed only derived metrics")
     sp.add_argument("--where", default="")
     sp.add_argument("--round", type=int)
@@ -7910,6 +8568,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--after", required=True)
     sp.add_argument("--stop-on-lookup-change", action="store_true",
                     help="also exit 1 when an attribute's lookup table changed (after a type change, where none should)")
+    sp.add_argument("--stop-on-type-change", action="store_true",
+                    help="also exit 1 when a relationship changed type (one_to_many to many_to_many); without it the "
+                         "change is only reported")
 
     sp = sub.add_parser("add-findings", help="merge the findings references / join-paths proposed into "
                         "findings.json (existing ones keep their status)")
@@ -7931,7 +8592,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--project", default="", help="project for the regression commands")
     sp.add_argument("--bank", default="question_bank.json", help="question bank path for the regression commands")
     sp.add_argument("--status", default=",".join(PLANNED_STATUSES),
-                    help="finding statuses to plan (default approved,modified)")
+                    help="finding statuses to plan (default approved,modified). Not proposed: a finding nobody "
+                         "answered blocks its phases")
     sp.add_argument("--python", default="python3", help="interpreter in the generated commands")
     sp.add_argument("--quoting", choices=["posix", "powershell"], default="posix",
                     help="quoting for the display form of each command")
@@ -8013,9 +8675,10 @@ def _live(args: argparse.Namespace, runner: Callable[[], Runner], log: Callable[
         reuse, why = None, ""
         if args.reuse_profiles:
             structural = structural_actions(_load_json(args.findings) if args.findings else None,
-                                            _phase_list(args.phases))
+                                            _phase_list(args.phases), _load_json(args.plan) if args.plan else None)
             if structural is None:
-                why = "--reuse-profiles needs --findings and --phases: profiling every attribute"
+                why = ("--reuse-profiles needs --phases, with --plan (the plan that was applied) or --findings: "
+                       "profiling every attribute")
             elif structural:
                 why = f"applied phases change more than derived metrics ({', '.join(structural[:5])}): profiling every attribute"
             else:
@@ -8095,7 +8758,9 @@ def _live(args: argparse.Namespace, runner: Callable[[], Runner], log: Callable[
         if not_probed:
             out["not_probed"] = not_probed
         out["warnings"] = list(out.get("warnings") or []) + time_attribute_floor(scope)
-        if args.findings and scope.get("export_checks") is not None:   # the export checks ran: they can resolve
+        waiting = any(getattr(r, "pending", None) for r in getattr(runner, "made", []))
+        if args.findings and scope.get("export_checks") is not None and not waiting:   # the export checks ran: they can
+            # resolve; with replies missing, a finding not raised yet would read as resolved
             out["earlier_findings"] = resolved_findings(_load_json(args.findings), out.get("findings") or [],
                                                         command="probe")
         out["sources"] = source_info(scope=args.scope)
@@ -8119,8 +8784,16 @@ def _live(args: argparse.Namespace, runner: Callable[[], Runner], log: Callable[
             print(json.dumps({"queries": est["queries"], "per_fact": per_fact, "note": est["note"]}, indent=2))
             return 0
         prev = _load_json(args.previous) if args.previous else None
-        structural = structural_actions(_load_json(args.findings) if args.findings else None, _phase_list(args.phases)) \
-            if args.phases else None
+        structural = structural_actions(_load_json(args.findings) if args.findings else None, _phase_list(args.phases),
+                                        _load_json(args.plan) if args.plan else None) if args.phases else None
+        if not prev and structural == [] and not args.always:   # nothing it tests changed, and nothing to carry forward
+            print(json.dumps({"ok": True, "out": None, "not_run": "the applied phases changed only derived metrics, so "
+                              "joins and filters are as they were; no --previous result to carry forward. Record it as "
+                              "not run, or pass --always to test them now"}, indent=2))
+            return 0
+        if prev and prev.get("incomplete"):
+            print("[join-paths] --previous is incomplete (replies were missing): not carried forward", file=sys.stderr)
+            prev = None
         if prev and structural == [] and not args.always:
             tested = {n.casefold() for n in (prev.get("attributes") or {})} | \
                      {n.casefold() for n in prev.get("not_tested") or []}
@@ -8145,7 +8818,9 @@ def _live(args: argparse.Namespace, runner: Callable[[], Runner], log: Callable[
                                previous=_load_json(args.previous) if args.previous else None, where=args.where,
                                round_no=args.round, max_attributes=args.max_attributes,
                                filter_sample=args.filter_sample, log=log)
-        if args.findings:
+        if _pending(runner):   # nothing can be called resolved, and a later round must not carry this forward
+            out["incomplete"] = "replies are missing: run the same command again once they are saved"
+        elif args.findings:
             out["earlier_findings"] = resolved_findings(
                 _load_json(args.findings), out["findings"],
                 out.get("relationships") if args.model_export else None)
@@ -8156,7 +8831,8 @@ def _live(args: argparse.Namespace, runner: Callable[[], Runner], log: Callable[
                           "metrics_filtering_flagged": out["metrics_filtering_flagged"],
                           "relationship_changes": out["relationship_changes"],
                           "findings": [f["id"] for f in out["findings"]],
-                          **({"earlier_findings": out["earlier_findings"]} if args.findings else {})}, indent=2))
+                          **({"earlier_findings": out["earlier_findings"]} if out.get("earlier_findings") else {}),
+                          **({"incomplete": out["incomplete"]} if out.get("incomplete") else {})}, indent=2))
         return _pending(runner)
     if args.cmd == "check-descriptions":
         spec = _load_json(args.spec)
@@ -8321,6 +8997,11 @@ def _offline(args: argparse.Namespace) -> int:
                   + "; ".join(f"{r['parent']} -> {r['child']}" for r in res["lost"])
                   + ". Run /verify-changes: it proposes restoring them. Don't continue this phase.", file=sys.stderr)
             stop = True
+        if res["type_changed"]:
+            what = "; ".join(f"{r['parent']} -> {r['child']}: {r['before']} -> {r['after']}" for r in res["type_changed"])
+            print(f"{'STOP' if args.stop_on_type_change else 'NOTE'}: {len(res['type_changed'])} relationship(s) changed "
+                  f"type: {what}", file=sys.stderr)
+            stop = stop or args.stop_on_type_change
         if res["lookup_changed"] and args.stop_on_lookup_change:
             print(f"STOP: Strategy changed the lookup table of {len(res['lookup_changed'])} attribute(s): "
                   + "; ".join(f"{x['attribute']}: {x['before']} -> {x['after']}" for x in res["lookup_changed"][:10])
@@ -8382,16 +9063,22 @@ def _offline(args: argparse.Namespace) -> int:
         return 0 if not out["unknown"] else 2
     if args.cmd == "plan":
         statuses = tuple(s.strip() for s in args.status.split(",") if s.strip())
+        if "proposed" in statuses:
+            print(json.dumps({"ok": False, "problems": [
+                "--status proposed can't be planned: a proposed finding blocks its phases until it is answered, so "
+                "they would get no script. To preview one, set it to approved in a copy of findings.json"]}, indent=2))
+            return 2
         bad = [s for s in statuses if s not in STATUSES]
         if bad:
             print(json.dumps({"ok": False, "problems": [f"unknown status {bad}"]}, indent=2))
             return 2
-        before_id = (_load_json(args.out) or {}).get("plan_id") if os.path.isfile(args.out) else None
+        earlier = (_load_json(args.out) or {}) if os.path.isfile(args.out) else {}
+        before_id = earlier.get("plan_id")
+        bundle_dir, bundle_from = plan_bundle_dir(args, earlier)
         out = build_plan(_load_json(args.findings), model_id=args.model_id, statuses=statuses,
                          python=args.python, quoting=args.quoting, project=args.project, bank=args.bank,
                          scope=_load_json(args.scope) if args.scope else None,
-                         bundle_dir=args.bundle_dir or (f"{BUNDLE_ROOT}/{slug}"
-                                                        if (slug := assessment_slug(args.findings)) else None))
+                         bundle_dir=bundle_dir)
         _write_json(args.out, out)
         base = os.path.dirname(os.path.abspath(args.out))   # stands for the repo root: paths are relative to it
         for rel, content in (out.get("files") or {}).items():   # spec files the commands read (relative paths)
@@ -8414,6 +9101,7 @@ def _offline(args: argparse.Namespace) -> int:
                    else f"plan_id changed ({before_id} -> {out['plan_id']}): the steps changed, so scripts made before "
                         f"refuse to run; deliver the new ones (plan_id.txt included)")
         print(json.dumps({"ok": not out["problems"], "out": args.out, "plan_id": out["plan_id"], "plan_id_note": id_note,
+                          "bundle_dir": out["bundle_dir"], "bundle_dir_from": bundle_from,
                           "phases": [p["phase"] for p in out["phases"]],
                           "steps": sum(len(p["steps"]) for p in out["phases"]), "files": sorted(out.get("files") or {}),
                           "problems": out["problems"], "warnings": out["warnings"]}, indent=2))
