@@ -729,5 +729,21 @@ class ReachQueryTests(unittest.TestCase):
         self.assertEqual(asked["queries"], 2 * (1 + 40 + 3))
 
 
+class QuotedNameTests(unittest.TestCase):
+    """A keyword, comma or parenthesis inside a quoted name isn't SQL."""
+
+    def test_output_columns(self):
+        sql = 'SELECT "from store" AS v, "size, (cm" , COUNT("select count") AS n FROM "m" GROUP BY 1, 2'
+        self.assertEqual(am.output_columns(sql), ["v", "size, (cm", "n"])
+
+    def test_group_by_items(self):
+        sql = 'SELECT "from store", "group by rule, old" AS r, SUM("sales") AS s FROM "m" GROUP BY 1, r ORDER BY 3'
+        self.assertEqual(am.group_by_items(sql), ['"from store"', '"group by rule, old"'])
+
+    def test_a_form_in_a_limited_subquery_is_no_function_call(self):
+        sql = 'SELECT COUNT(*) AS n FROM (SELECT {} AS v FROM "m" GROUP BY 1 ORDER BY 1 LIMIT 1000) t'
+        self.assertEqual(am.attribute_subquery_lint(sql.format('"order date (month) (id)"')), [])
+        self.assertEqual(len(am.attribute_subquery_lint(sql.format('CAST("order date (month) (id)" AS VARCHAR)'))), 1)
+
 if __name__ == "__main__":
     unittest.main()

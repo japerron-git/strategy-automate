@@ -2264,6 +2264,15 @@ class ProbeTests(unittest.TestCase):
             if " FROM (SELECT " in q and "HAVING" not in q:
                 self.assertRegex(q, r"ORDER BY [\d, ]+ LIMIT \d+\) t$")
 
+    def test_a_long_value_list_is_counted_and_not_fetched(self):
+        runner = _SqlRunner(self.answer)
+        with unittest.mock.patch.object(am, "LISTED_VALUES_MAX", 2):
+            out = am.probe_objects(runner, "retail", self.SCOPE, period="period", attributes=["promo flag"], cross_check=True)
+        flag = out["attributes"][0]
+        self.assertEqual(flag["lookup_only_values"], ["(1 of 3 values: too many to list)"])
+        self.assertTrue(any(x.startswith("1 value(s) only in its lookup") for x in flag["issues"]))
+        self.assertFalse(any(a["query"].startswith('SELECT CAST("promo flag" AS VARCHAR) AS v') for _, a in runner.calls))
+
     def test_cross_check_agrees_and_counts_lost_rows(self):
         out = am.probe_objects(_SqlRunner(self.answer), "retail", self.SCOPE, period="period",
                                attributes=["exit type", "promo flag", "term months"], cross_check=True)

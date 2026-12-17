@@ -16,6 +16,7 @@ import re
 import sys
 import tempfile
 import unittest
+import unittest.mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "skills", "strategy-model-assessment", "scripts"))
@@ -389,6 +390,12 @@ class ProbeTests(unittest.TestCase):
         self.assertNotIn("anchor", attrs["channel"])               # the model's anchor
         self.assertIn("filtered", attrs["return reason"].get("not_asked", {}))   # the order date doesn't reach returns
         self.assertFalse(any('"return reason"' in q and 'COUNT("order lines")' in q for q in runner.calls))
+
+    def test_a_facts_own_long_period_is_not_grouped_by(self):
+        with unittest.mock.patch.object(am, "PERIOD_GROUPS_MAX", 0):
+            out, runner = self._probe(attributes=[], metrics=["returned units"], calendar_filters=False)
+        self.assertIsNone(out["metrics"][0]["grouped_by"]["period"])
+        self.assertFalse(any(q.startswith('SELECT CAST("return date" AS VARCHAR) AS g') for q in runner.calls))
 
     def test_metrics_use_their_own_fact_and_only_reaching_groupings(self):
         out, runner = self._probe(attributes=[], calendar_filters=False)

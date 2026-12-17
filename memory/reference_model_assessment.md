@@ -497,6 +497,10 @@ Resolved:
   On the beta tenant the CAST listed all, but counting over it failed for a time attribute's form ("Table with name
   ... does not exist"); the CASE worked there too. `attribute_text()` writes that CASE for every list the engine asks
   (scope's sample values, probe's lookup-only values). Before, probe could not see lookup-only values on the GA tenant.
+- *Long lists stay out of the replies.* Probe names values without fact rows only for an attribute with at most
+  `LISTED_VALUES_MAX` values; past that it gives the count (an entity key had 110,289, 2026-12-17). A fact's own period
+  with more than `PERIOD_GROUPS_MAX` values isn't grouped by. Ask the beta tenant for a few queries at a time: 22 at once
+  timed out on half, and each answered alone.
 - *The connector lags a publish* (seen 2026-11-20): right after a publish or certify, a column get_semantics
   lists (new time attributes' `<date> (month)__id`, then `month__id`) failed with MOSAIC_SQL_COLUMN_NOT_FOUND
   for about a minute, then worked as a bare column, in WHERE and in GROUP BY. Re-ask such a query once after a

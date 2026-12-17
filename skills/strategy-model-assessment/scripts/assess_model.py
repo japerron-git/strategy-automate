@@ -479,7 +479,7 @@ def sample_batch_sql(model: str, attributes: list[str], limit: int, where: str =
 def _sample_values(runner: Runner, project: str, model: str, wanted: dict[str, float], where: str,
                    batch: int) -> dict[str, Any]:
     """name → list of values | "pending" | None (failed). Batches attributes with UNION ALL; a failed
-    batch falls back to one query per attribute."""
+    batch, or one its LIMIT cut, falls back to one query per attribute."""
     out: dict[str, Any] = {}
     names = list(wanted)
     for start in range(0, len(names), max(batch, 1)):
@@ -492,15 +492,15 @@ def _sample_values(runner: Runner, project: str, model: str, wanted: dict[str, f
             except PendingReply:
                 out.update({n: "pending" for n in chunk})
                 continue
-            if parsed["ok"]:
+            if parsed["ok"] and len(parsed["rows"]) < limit:   # else cut: the distinct counts it comes from can be low
                 for n in chunk:
                     out[n] = [r.get("value") for r in parsed["rows"] if r.get("attribute") == n]
                 continue
         for n in chunk:
             try:
                 parsed = parse_query_result(runner.call("query", {"project": project,
-                                                                  "query": sample_sql(model, n, int(wanted[n]) + 1,
-                                                                                      where)}))
+                                                                  "query": sample_sql(
+                    model, n, 4 * int(wanted[n]) + 50, where)}))
             except PendingReply:
                 out[n] = "pending"
                 continue
@@ -1362,6 +1362,8 @@ PROBE_MAX_VALUES = 200
 _NO_PATH_ERROR = re.compile(r"intermediate rows", re.I)
 PROBE_CROSS_CHECK_SAMPLE = 8   # attributes probe --cross-check asks the full value lists of (item 32 / 75)
 PROBE_GROUP_LIMIT = 1_000_000   # the ORDER BY ... LIMIT barrier in probe's one-row checks; reaching it = too many groups
+LISTED_VALUES_MAX = 5000   # an attribute with more values than this isn't listed to name those without fact rows
+PERIOD_GROUPS_MAX = 400   # a fact's own period with more values than this isn't grouped by (--period still is)
 _NONBLANK_V = "v IS NOT NULL AND TRIM(v) <> '' AND LOWER(TRIM(v)) NOT IN ('null', 'none')"   # _blank, in SQL
 
 
@@ -1909,7 +1911,9 @@ def probe_objects(runner: Runner, project: str, scope: dict, *, attributes: list
         with_rows = _num(alone_r[0].get("with_rows")) if alone_r else None
         if listed is not None and with_rows is not None:
             only_lookup: list[str] = []
-            if listed > with_rows:   # some listed values have no fact rows: list both to name them
+            if listed > with_rows and listed > LISTED_VALUES_MAX:   # a key: the reply would be the whole list
+                only_lookup = [f"({listed - with_rows:,.0f} of {listed:,.0f} values: too many to list)"]
+            elif listed > with_rows:   # some listed values have no fact rows: list both to name them
                 listing = rows_of(ask(f"SELECT {attribute_text(N)} AS v FROM {M}{base} GROUP BY 1"))  # nosec B608  # attribute only: the lookup
                 alone = rows_of(ask(f"SELECT {V.format(col=N)}, CAST(COUNT({A_n}) AS VARCHAR) AS n FROM {M}{base} GROUP BY 1"))  # nosec B608
                 if listing is not None and alone is not None:
@@ -1921,8 +1925,9 @@ def probe_objects(runner: Runner, project: str, scope: dict, *, attributes: list
             if only_lookup:
                 shown = ", ".join(only_lookup[:12]) + (f" and {len(only_lookup) - 12} more" if len(only_lookup) > 12 else "")
                 count = len(only_lookup) if listed_r and not only_lookup[0].startswith("(") else listed - with_rows
-                item["issues"].append(f"{count:,.0f} value(s) only in its lookup (listed, but no fact rows): {shown}")
-        if cross_check:   # asked after the loop, for a sample: flagged attributes first
+                item["issues"].append(f"{count:,.0f} value(s) only in its lookup (listed, but no fact rows"
+                                      + (f" of '{anchor_n}'; another fact table may hold them" if multi else "") + f"): {shown}")
+        if cross_check and (listed or 0) <= LISTED_VALUES_MAX:   # asked after the loop, for a sample: flagged attributes first
             later[n] = (N, A_n, fcond_n, partner_n, listed, with_rows)
         if (a.get("type") or "").lower() in _NUMERIC and not _CODE_LIKE.search(_words(n)) \
                 and not looks_like_integer_date(a) and total_n:
@@ -2139,6 +2144,8 @@ def probe_objects(runner: Runner, project: str, scope: dict, *, attributes: list
             strict = mfact is None   # a dimension table (or one scope doesn't know): only what is known to reach it
             home = mfact or (mdim if (mdim or {}).get("anchor") else None) or {}
             own_period = str(home.get("period") or "")
+            if (_distinct(attrs_by.get(own_period) or {}) or 0) > PERIOD_GROUPS_MAX:
+                own_period = ""      # a day-level date over decades: thousands of groups in one reply
             new_period = period if fits(period, tab, strict=strict) else own_period
             anchor_c = home.get("anchor") or anchor
             A_c = quote_ident(anchor_c)
@@ -6276,9 +6283,19 @@ def _compare(q: dict, rows: list[dict], ref: list[dict], tol: float,
 _SQL_KW_END = re.compile(r"\b(having|order\s+by|limit|union|except|intersect|window|qualify|offset|fetch)\b", re.I)
 
 
+def _mask_names(text: str) -> str:
+    """text with what stands between double quotes replaced by x, same length: a quoted name may hold a keyword,
+    a comma or a parenthesis ("from store", "size (cm)") and none of them is SQL."""
+    return re.sub(r'"[^"]*"', lambda m: '"' + "x" * (len(m.group(0)) - 2) + '"', text)
+
+
 def _split_top(text: str, sep: str = ",") -> list[str]:
     out, depth, cur = [], 0, []
-    for ch in text:
+    quoted = _mask_names(text)
+    for i, ch in enumerate(text):
+        if quoted[i] != ch:
+            cur.append(ch)
+            continue
         if ch == "(":
             depth += 1
         elif ch == ")":
@@ -6317,8 +6334,9 @@ def group_by_clauses(sql: str) -> list[list[tuple[str, str]]]:
     """Each SELECT's GROUP BY list, in order: (the item as written, its expression with ordinals and aliases
     resolved)."""
     text = _SQL_LITERAL.sub("''", sql or "")
+    masked = _mask_names(text)
     depth, d = [], 0
-    for ch in text:
+    for ch in masked:
         if ch == "(":
             d += 1
             depth.append(d)
@@ -6327,14 +6345,14 @@ def group_by_clauses(sql: str) -> list[list[tuple[str, str]]]:
             d -= 1
         else:
             depth.append(d)
-    low = text.lower()
+    low = masked.lower()
 
     def at(i: int) -> int:
         return depth[i] if i < len(depth) else 0
 
     def region_end(i: int, dd: int) -> int:
         j = i
-        while j < len(text) and not (text[j] == ")" and at(j) == dd):
+        while j < len(text) and not (masked[j] == ")" and at(j) == dd):
             j += 1
         return j
 
@@ -6673,6 +6691,7 @@ _AGG_CALL = re.compile(r"\b(count|sum|avg|min|max|approx_distinct|count_if|stdde
 def _from_subqueries(text: str) -> list[tuple[int, int]]:
     """(start, end) of each parenthesized SELECT that follows FROM or JOIN; text has its literals blanked."""
     out = []
+    text = _mask_names(text)
     for m in re.finditer(r"\b(from|join)\s*\(\s*select\b", text, re.I):
         i, d = text.index("(", m.start()), 0
         for j in range(i, len(text)):
@@ -6705,7 +6724,7 @@ def attribute_subquery_lint(sql: str) -> list[str]:
     text = _SQL_LITERAL.sub("''", sql or "")
     hits = []
     for a, b in _from_subqueries(text):
-        sub = text[a:b]
+        sub = _mask_names(text[a:b])
         own = _top_level(sub)
         if not re.search(r"\bgroup\s+by\b", own, re.I):
             continue
@@ -6717,7 +6736,7 @@ def attribute_subquery_lint(sql: str) -> list[str]:
         if not _AGG_CALL.search(sub):   # no aggregate anywhere in it (a metric in HAVING reads right, live)
             outside = text[:a - 1] + text[b + 1:]
             if _AGG_CALL.search(outside):
-                hits.append(" ".join(sub.split())[:80])
+                hits.append(" ".join(text[a:b].split())[:80])
     if not hits:
         return []
     return [f"it aggregates over a subquery that groups attributes alone ({'; '.join(hits)}): Mosaic pushes that "
@@ -6905,8 +6924,9 @@ def output_columns(sql: str) -> list[str | None] | None:
     """The names of the main SELECT's output columns, in order: an alias, else a bare column's name; None for an
     expression without an alias (the connector heads it _col<n>). None when it can't tell (SELECT *, no SELECT)."""
     text = _SQL_LITERAL.sub("''", sql or "")
+    masked = _mask_names(text)
     d, start = 0, -1
-    for m in re.finditer(r"\(|\)|\bselect\b", text, re.I):
+    for m in re.finditer(r"\(|\)|\bselect\b", masked, re.I):
         tok = m.group(0)
         if tok == "(":
             d += 1
@@ -6918,7 +6938,7 @@ def output_columns(sql: str) -> list[str | None] | None:
     if start < 0:
         return None
     d, end = 0, len(text)
-    for m in re.finditer(r"\(|\)|\bfrom\b", text[start:], re.I):
+    for m in re.finditer(r"\(|\)|\bfrom\b", masked[start:], re.I):
         tok = m.group(0)
         if tok == "(":
             d += 1
