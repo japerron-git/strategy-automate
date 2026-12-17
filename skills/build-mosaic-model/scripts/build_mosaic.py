@@ -1541,6 +1541,7 @@ def put_relationships_merged(
     cs_id: str,
     *,
     replace: bool = False,
+    retype_from: dict[tuple[str, str, str], str] | None = None,
 ) -> tuple[bool, int, int, str]:
     """Safely write relationships for an attribute without wiping existing ones.
 
@@ -1554,7 +1555,9 @@ def put_relationships_merged(
     Refuses (no PUT) when a new relationship contradicts the set: its reverse
     (child → parent) already exists or is also being added — the pair would form a
     cycle — or the same parent/child/table already exists with a different
-    relationshipType. Those need a deliberate decision (`--replace`), not a merge.
+    relationshipType. Those need a deliberate decision, not a merge: `retype_from`
+    ({_rel_key: the type it has now}) changes the type of a relationship that still has
+    that type, and counts as one added.
 
     Returns (ok, added_count, total_count, error_or_empty). `added_count` is
     the number of relationships actually new; `total_count` is the size of the
@@ -1571,12 +1574,20 @@ def put_relationships_merged(
         if existing is None:
             return (False, 0, 0, f"could not read {attr_id}'s current relationships; refusing a PUT "
                                  "that would replace them")
+        planned = {_rel_key(rel): rel.get("relationshipType") for rel in new_rels}
+        retyped = 0
+        for i, rel in enumerate(existing):
+            old, new = rel.get("relationshipType"), planned.get(_rel_key(rel))
+            if old and new and new != old and (retype_from or {}).get(_rel_key(rel)) == old:
+                existing[i] = {k: v for k, v in rel.items() if k != "relationshipStatus"}   # the verdict on the old type
+                existing[i]["relationshipType"] = new
+                retyped += 1
         problem = _relationship_conflicts(existing, new_rels)
         if problem:
             return False, 0, len(existing), problem
         existing_keys = {_rel_key(r) for r in existing}
         merged = list(existing)
-        added = 0
+        added = retyped
         for rel in new_rels:
             if _rel_key(rel) in existing_keys:
                 continue
@@ -1613,7 +1624,7 @@ def _relationship_conflicts(existing: list[dict], new_rels: list[dict]) -> str:
         if key in have and rel.get("relationshipType") and have[key] \
                 and rel.get("relationshipType") != have[key]:
             return (f"{parent} → {child} already exists as {have[key]}, not {rel.get('relationshipType')}; "
-                    "change it with --replace")
+                    "name that type in the hint's retype_from to change it")
         pairs.add((parent, child))
         have.setdefault(key, rel.get("relationshipType"))
     return ""
@@ -3918,9 +3929,94 @@ def _plan_attribute_merges(
     return plan, skips
 
 
+def _key_form(attr: dict) -> dict:
+    """The attribute's key form: the one keyForm names, else the ID form, else the first."""
+    forms = [f for f in attr.get("forms") or [] if isinstance(f, dict)]
+    kid = (attr.get("keyForm") or {}).get("id") if isinstance(attr.get("keyForm"), dict) else None
+    return next((f for f in forms if kid and f.get("id") == kid), None) or \
+        next((f for f in forms if str(f.get("category") or "").upper() == "ID"), None) or (forms[0] if forms else {})
+
+
+def _expression_column(block: dict) -> str:
+    """The column a form expression reads: its one column_reference token, else its text; a formula gives its text."""
+    inner = block.get("expression") or {}
+    refs = [tok.get("value") for tok in inner.get("tokens") or [] if tok.get("type") == "column_reference"]
+    if len(refs) == 1 and not (inner.get("text") and _re.search(r"[(+*/]", inner["text"])):
+        return str(refs[0] or "")
+    return str(inner.get("text") or (refs[0] if refs else "") or "").strip().strip("[]")
+
+
+def merge_expressions(kept: dict, removed: dict) -> list[dict]:
+    """Every expression of the removed attribute's key form the kept attribute doesn't have yet, with the tables it
+    reads. Deleting an attribute drops all its columns, so all of them move, not only the one a hint names."""
+    have = {(_expression_column(b).casefold(), t.get("objectId"))
+            for b in _key_form(kept).get("expressions") or [] for t in b.get("tables") or []}
+    out = []
+    for b in _key_form(ms.normalize_expressions(removed)).get("expressions") or []:
+        tables = [t for t in b.get("tables") or [] if (_expression_column(b).casefold(), t.get("objectId")) not in have]
+        if tables:
+            out.append({"expression": {k: v for k, v in (b.get("expression") or {}).items() if k in ("tokens", "text")},
+                        "tables": [{k: t[k] for k in ("objectId", "subType", "name") if k in t} for t in tables]})
+    return out
+
+
+def merge_relationships(removed_to_kept: dict[str, str], removed_rels: list[dict],
+                        kept_rels: list[dict]) -> tuple[list[dict], list[tuple[dict, str]]]:
+    """The removed attributes' relationships with the kept attribute in their place. -> (to write, [(relationship,
+    why it can't be carried)]). One the kept attribute already has needs nothing; one that would relate it to itself
+    was the link between the two and goes with the merge."""
+    pairs = {_rel_key(r)[:2] for r in kept_rels}
+    have = {_rel_key(r): r.get("relationshipType") for r in kept_rels}
+    write, refused = [], []
+    for r in removed_rels:
+        p, c, table = _rel_key(r)
+        np, nc = removed_to_kept.get(p, p), removed_to_kept.get(c, c)
+        if np == nc:
+            continue
+        new = {"parent": {"objectId": np, "subType": "attribute"}, "child": {"objectId": nc, "subType": "attribute"},
+               "relationshipType": r.get("relationshipType"),
+               "relationshipTable": {"objectId": table, "subType": "logical_table"}}
+        if (np, nc, table) in have:
+            if have[(np, nc, table)] != r.get("relationshipType"):
+                refused.append((r, f"the kept attribute already has it as {have[(np, nc, table)]}, not "
+                                   f"{r.get('relationshipType')}"))
+            continue
+        if (nc, np) in pairs:
+            refused.append((r, "the kept attribute already has the reverse"))
+            continue
+        have[(np, nc, table)] = r.get("relationshipType")
+        pairs.add((np, nc))
+        write.append(new)
+    return write, refused
+
+
+def _merge_dependents(m: MSTR, model_id: str, removed: list[dict]) -> tuple[list[str], list[str]]:
+    """Derived metrics and security filters that refer to an attribute a merge deletes. -> (what they are, what could
+    not be checked)."""
+    found, unchecked = [], []
+    targets = [{"objectId": a["information"]["objectId"], "name": a["information"].get("name") or ""} for a in removed]
+    mp = f"/api/model/dataModels/{model_id}"
+    _facts, derived = _list_model_metrics(m, model_id)
+    listed, failed = _list_all(m, f"{mp}/securityFilters", "securityFilters")
+    if failed is not None:
+        unchecked.append(f"security filters ({format_mstr_error(failed)})")
+        listed = []
+    for what, objects in (("derived metric", derived), ("security filter", listed)):
+        for info in [o.get("information") or {} for o in objects]:
+            oid = info.get("objectId")
+            r = m.get(f"{mp}/metrics/{oid}", params={"showExpressionAs": "tokens"}) if objects is derived else \
+                m.get(f"{mp}/securityFilters/{oid}", params={"showFilterTokens": "true"})
+            if not r.ok:
+                unchecked.append(f"{what} '{info.get('name')}' ({format_mstr_error(r)})")
+                continue
+            body = _json_or(r, {})
+            found += [f"{what} '{info.get('name')}' uses '{x['name']}'" for x in targets if _metric_references(body, x)]
+    return found, unchecked
+
+
 def cmd_merge_attributes(m: MSTR, args):
-    """Conform differently-named FK columns by merging child expressions into
-    the parent attribute.
+    """Conform differently-named FK columns, or fold a duplicate attribute into another: the kept attribute gains the
+    removed one's columns and relationships, then the removed one is deleted.
 
     Mosaic's auto-conformance groups expressions by IDENTICAL column names
     across tables (e.g. `PRODUCT_ID` in both `orders` and `products`). Real
@@ -3930,55 +4026,50 @@ def cmd_merge_attributes(m: MSTR, args):
     --conformance-map / --fk-map applied at build time (those only rename;
     they do not actually merge).
 
-    This command takes the same {child.col: parent.col} map shape as --fk-map
-    and, for each pair, PATCHes the parent attribute to gain an expression on
-    the child's table, then DELETEs the now-redundant child attribute. The
-    result is a true Kimball conformed dimension: one attribute whose forms
-    span the dim and every fact that FKs to it.
+    Two ways to say what to merge:
+      --merge "Removed -> Kept"    attribute names (repeatable)
+      --hints FILE                 the {child.col: parent.col} map shape of --fk-map:
+        {"<CHILD_TABLE>.<CHILD_COL>": "<PARENT_TABLE>.<PARENT_COL>", ...}
+        or {"merges": [{"child": "<CHILD_TABLE>.<CHILD_COL>", "parent": "<PARENT_TABLE>.<PARENT_COL>"}, ...]}
 
-    The child attribute does not have to already exist. If entity-key
+    Deleting an attribute takes everything it holds with it, so:
+    - every column of its key form moves, on every table, not only the hinted one;
+    - its relationships are written again with the kept attribute in its place;
+    - what can't move (another form, a time attribute, a derived metric or security filter that uses it, a
+      relationship the kept attribute contradicts) is listed, and the command refuses until --accept-loss.
+    Three changesets, so a failure never loses anything: the columns, the relationships, then the delete (only
+    of attributes whose columns and relationships all moved). --keep-children adds the hinted columns only.
+
+    With --hints the child attribute does not have to exist. If entity-key
     detection failed for the child's table entirely (e.g. a compact-key
     naming convention the build's heuristics didn't recognize), the child
-    column may never have gotten an attribute created at all -- it fails
-    outright with a duplicate-name error during build and is silently
-    dropped, so there is nothing to "merge from". In that case this command
-    still succeeds: it adds the expression straight to the parent and skips
-    only the (now moot) child-deletion step. Pre-flight output distinguishes
-    "merge" (child existed) from "add" (child never existed) so you can tell
-    which happened.
+    column may never have gotten an attribute: the column is added to the
+    parent and there is nothing to delete ("add", not "merge").
 
     Role-playing edge case: when the same fact table has two FKs to the same
     dim (e.g. `cs_sold_date_sk` AND `cs_ship_date_sk` both pointing at
     `d_date_sk`), Mosaic rejects the second merge with 8004cc77 ("table is
-    used in other expressions"). Those pairs are reported as skipped — they
-    need their own role-playing alias attributes built separately, which is
-    out of scope for this command (see memory/feedback_mosaic_role_playing_dimensions.md).
-
-    Hint file shape (JSON or YAML), accepts either form:
-        # flat — matches the --fk-map shape that `build` already accepts
-        {"<CHILD_TABLE>.<CHILD_COL>": "<PARENT_TABLE>.<PARENT_COL>", ...}
-
-        # envelope — accepted for forward-compat with extended hint metadata
-        {"merges": [
-            {"child":  "<CHILD_TABLE>.<CHILD_COL>",
-             "parent": "<PARENT_TABLE>.<PARENT_COL>"}, ...]}
-
-    Honors --dry-run; otherwise opens a schema-edit changeset and commits at
-    the end (with discard on exception).
+    used in other expressions"). Those pairs are reported as skipped and the
+    child is kept — they need their own role-playing alias attributes built
+    separately (see memory/feedback_mosaic_role_playing_dimensions.md).
     """
     m.login(identity=True)
     model_id = args.model_id
+    keep_children = bool(args.keep_children)
 
     pairs = _read_merge_hints(args.hints)
-    if not pairs:
-        die("merge-attributes: no merge pairs found in --hints.")
+    named = _pairs(getattr(args, "merge", None) or [])
+    if not pairs and not named:
+        die("merge-attributes: no merge pairs found in --hints, and no --merge 'Removed -> Kept'.")
 
     attrs = _list_model_attributes(m, model_id)
     table_ids = _list_model_tables(m, model_id)  # name -> objectId
     # Build (table_name, column_text) -> attribute index. A given attribute can
     # appear under multiple (table, col) keys if it's already partially conformed.
     by_tcol: dict[tuple[str, str], dict] = {}
+    by_name: dict[str, dict] = {}
     for a in attrs:
+        by_name[str((a.get("information") or {}).get("name") or "").casefold()] = a
         for form in a.get("forms") or []:
             for exp in form.get("expressions") or []:
                 col = (exp.get("expression") or {}).get("text", "")
@@ -3987,97 +4078,208 @@ def cmd_merge_attributes(m: MSTR, args):
                     if tn and col:
                         by_tcol[(tn, col)] = a
 
-    plan, skips = _plan_attribute_merges(pairs, by_tcol, table_ids)
+    def attr_id(a: dict) -> str:
+        return str((a.get("information") or {}).get("objectId") or "")
 
-    print(f"→ merge-attributes plan: {len(plan)} to merge, {len(skips)} skipped pre-flight", file=sys.stderr)
+    def attr_name(a: dict) -> str:
+        return str((a.get("information") or {}).get("name") or attr_id(a))
+
+    plan, skips = _plan_attribute_merges(pairs, by_tcol, table_ids)
+    removed_by_id: dict[str, dict] = {}
+    into: dict[str, str] = {}             # removed id -> kept id
+    kept_by_id: dict[str, dict] = {}
+    adds: list[tuple[str, dict, str]] = []   # (kept id, expression, label): columns with no attribute, or --keep-children
+    for parent, child, ct, cc, label in plan:
+        kept_by_id[attr_id(parent)] = parent
+        if child is None or keep_children:
+            adds.append((attr_id(parent), ms.make_expression(cc, table_id=table_ids.get(ct), table_name=ct), label))
+        elif into.get(attr_id(child), attr_id(parent)) != attr_id(parent):
+            skips.append((label, f"'{attr_name(child)}' is already being merged into another attribute"))
+        else:
+            removed_by_id[attr_id(child)] = child
+            into[attr_id(child)] = attr_id(parent)
+    for removed_ref, kept_ref in named:
+        label = f"{removed_ref} -> {kept_ref}"
+        pair = [next((by_name[c] for c in attribute_name_candidates(x) if c in by_name), None)
+                for x in (removed_ref, kept_ref)]
+        if not pair[0] or not pair[1]:
+            skips.append((label, f"attribute not found ({removed_ref if not pair[0] else kept_ref})"))
+        elif pair[0] is pair[1]:
+            skips.append((label, "both names are the same attribute"))
+        elif into.get(attr_id(pair[0]), attr_id(pair[1])) != attr_id(pair[1]):
+            skips.append((label, f"'{removed_ref}' is already being merged into another attribute"))
+        else:
+            removed_by_id[attr_id(pair[0])] = pair[0]
+            into[attr_id(pair[0])] = attr_id(pair[1])
+            kept_by_id[attr_id(pair[1])] = pair[1]
+    for rid in [r for r, k in into.items() if k in into]:
+        skips.append((f"{attr_name(removed_by_id[rid])} -> {attr_name(kept_by_id[into[rid]])}",
+                      "the kept attribute is itself removed by another merge; name the final one"))
+        into.pop(rid)
+        removed_by_id.pop(rid)
+
+    # What moves and what would be lost: full definitions (tokens) and the relationships of both sides.
+    full = {i: _fetch_attribute(m, model_id, i) for i in {*removed_by_id, *kept_by_id}}
+    moves: list[tuple[str, str, list[dict]]] = []      # (removed id, kept id, expressions)
+    losses: list[str] = []
+    notes: list[str] = []
+    rels: dict[str, list[dict]] = {}
+    for i in {*into, *into.values()}:
+        got = get_attribute_relationships(m, model_id, i)
+        if got is None:
+            die(f"merge-attributes: could not read the relationships of '{attr_name(full[i])}'; nothing was written")
+        rels[i] = got
+    for rid, kid in into.items():
+        gone, kept = full[rid], full[kid]
+        key, kept_key = _key_form(gone), _key_form(kept)
+        moves.append((rid, kid, merge_expressions(kept, gone)))
+        a, b = (str((f.get("dataType") or {}).get("type") or "") for f in (key, kept_key))
+        if a and b and a != b:
+            notes.append(f"'{attr_name(gone)}' is {a} and '{attr_name(kept)}' is {b}: values that differ in type don't join")
+        losses += [f"form '{f.get('name')}' of '{attr_name(gone)}'" for f in gone.get("forms") or [] if f is not key]
+        losses += [f"time attribute '{(s.get('information') or {}).get('name')}'" for s in gone.get("smartAttributes") or []
+                   if not (s.get("information") or {}).get("hidden")]
+    kept_rels = [r for k in set(into.values()) for r in rels[k]]
+    removed_rels = list({_rel_key(r): r for x in into for r in rels[x]}.values())
+    carry, refused = merge_relationships(into, removed_rels, kept_rels)
+    names = {attr_id(a): attr_name(a) for a in attrs}
+    tables_by_id = {v: k for k, v in table_ids.items()}
+
+    def rel_text(r: dict) -> str:
+        p, c, t = _rel_key(r)
+        return f"{names.get(p, p)} -> {names.get(c, c)} via {tables_by_id.get(t, t)} [{r.get('relationshipType')}]"
+
+    losses += [f"relationship {rel_text(r)}: {why}" for r, why in refused]
+    if into:
+        used, unchecked = _merge_dependents(m, model_id, list(removed_by_id.values()))
+        losses += used
+        notes += [f"not checked for uses of the removed attribute: {u}" for u in unchecked]
+
+    print(f"→ merge-attributes plan: {len(into)} to merge, {len(adds)} column(s) to add, {len(skips)} skipped pre-flight",
+          file=sys.stderr)
     for label, reason in skips:
         print(f"  ✗ SKIP {label}: {reason}", file=sys.stderr)
+
+    def where(b: dict) -> str:
+        return ", ".join(f"{t.get('name') or t.get('objectId')}.{_expression_column(b)}" for t in b.get("tables") or [])
+
+    for rid, kid, exprs in moves:
+        print(f"  ✓ merge '{attr_name(full[rid])}' into '{attr_name(full[kid])}': "
+              f"{'gains ' + '; '.join(where(b) for b in exprs) if exprs else 'it already reads every column'}", file=sys.stderr)
+    for _kid, _b, label in adds:
+        print(f"  ✓ add {label}" + (" (child kept)" if keep_children else " (child never existed)"), file=sys.stderr)
+    for r in carry:
+        print(f"  ✓ relationship {rel_text(r)}", file=sys.stderr)
+    for n in notes:
+        print(f"  ! {n}", file=sys.stderr)
+    for x in losses:
+        print(f"  ✗ LOST with the removed attribute: {x}", file=sys.stderr)
+    if losses and not getattr(args, "accept_loss", False):
+        die("merge-attributes: nothing was written. Move what is listed as LOST first (rewrite the metric, add the form "
+            "to the kept attribute), or pass --accept-loss.")
+    if not into and not adds:
+        die("merge-attributes: nothing to write after validation.")
     if args.dry_run:
-        for _p, _c, _t, _col, label in plan:
-            verb = "would merge" if _c is not None else "would add (child never created)"
-            print(f"  ✓ {verb} {label}", file=sys.stderr)
         print("→ dry-run; exiting without writes", file=sys.stderr)
         return
-    if not plan:
-        die("merge-attributes: nothing to write after validation.")
 
-    cs = open_cs(m, schema_edit=True, release_self_locks=bool(args.release_locks))
-    ok = 0
-    deleted = 0
-    write_skips = []
+    write_skips: list[tuple[str, str]] = []
     write_failures = 0          # role-playing skips (8004cc77) are expected, not failures
+    blocked: set[str] = set()   # removed attributes whose columns or relationships didn't all move: never deleted
+    ok = 0
+    cs = open_cs(m, schema_edit=True, release_self_locks=bool(args.release_locks))
     try:
-        for parent_attr, child_attr, child_table, child_col, label in plan:
-            pid = (parent_attr.get("information") or {}).get("objectId")
-            # child_attr is None when the child column never got an attribute
-            # created at all (see docstring); nothing to delete in that case.
-            cid = (child_attr.get("information") or {}).get("objectId") if child_attr else None
-            # Re-fetch parent each iteration: prior merges in this changeset
-            # mutate it, and the PATCH must include the cumulative forms list.
-            parent_full = _fetch_attribute(m, model_id, pid)
-            normalized = ms.normalize_expressions(parent_full)
+        todo = [(kid, b, f"{attr_name(full[kid])} += {where(b)}", rid) for rid, kid, exprs in moves for b in exprs] + \
+            [(kid, b, label, "") for kid, b, label in adds]
+        for kid, block, label, rid in todo:
+            # Re-fetch the kept attribute each time: earlier merges in this changeset
+            # changed it, and the PATCH must include the cumulative forms list.
+            normalized = ms.normalize_expressions(_fetch_attribute(m, model_id, kid))
             forms = normalized.get("forms") or []
             if not forms:
-                write_skips.append((label, "parent has no forms"))
+                write_skips.append((label, "the kept attribute has no forms"))
+                blocked.add(rid)
                 continue
-            form = forms[0]
-            child_tid = table_ids.get(child_table)
-            new_expr = ms.make_expression(
-                child_col,
-                table_id=child_tid,
-                table_name=child_table,
-            )
-            exprs = form.get("expressions") or []
-            already = any(
-                e.get("tables") and (e.get("tables")[0] or {}).get("name") == child_table
-                and (e.get("expression") or {}).get("tokens") and
-                next((tok.get("value") for tok in e["expression"]["tokens"]
-                      if tok.get("type") == "column_reference"), None) == child_col
-                for e in exprs
-            )
-            if not already:
-                exprs.append(new_expr)
-                form["expressions"] = exprs
-            # PATCH the parent. Only forms is mutable here; everything else on
-            # the parent (name, lookupTable, etc.) is preserved by Strategy.
-            # The changeset travels in the X-MSTR-MS-Changeset header open_cs set.
-            r = m.patch(f"/api/model/dataModels/{model_id}/attributes/{pid}", json={"forms": forms})
+            exprs = _key_form(normalized).setdefault("expressions", [])
+            column = _expression_column(block).casefold()
+            if not any(_expression_column(x).casefold() == column
+                       and {t.get("objectId") for t in block["tables"]} <= {t.get("objectId") for t in x.get("tables") or []}
+                       for x in exprs):
+                exprs.append(block)
+            # Only forms is mutable here; everything else on the kept attribute
+            # (name, lookupTable, etc.) is preserved by Strategy. The changeset
+            # travels in the X-MSTR-MS-Changeset header open_cs set.
+            r = m.patch(f"/api/model/dataModels/{model_id}/attributes/{kid}", json={"forms": forms})
             if not r.ok:
-                err = ms.parse_mstr_error(r)
-                # 8004cc77 — "table is used in other expressions". This is
-                # the role-playing case: the same fact has two FKs to the
-                # same dim. Skip and continue — a future role-alias build
-                # step handles these.
-                if err.get("code") == "8004cc77":
-                    write_skips.append((label, "role-playing secondary (8004cc77) — skipped"))
+                blocked.add(rid)
+                # 8004cc77 — "table is used in other expressions": the same fact
+                # has two FKs to the same dim. Skip and continue.
+                if ms.parse_mstr_error(r).get("code") == "8004cc77":
+                    write_skips.append((label, "role-playing secondary (8004cc77) — skipped, its attribute is kept"))
                     continue
-                write_skips.append((label, f"PATCH parent: {format_mstr_error(r)}"))
+                write_skips.append((label, f"PATCH: {format_mstr_error(r)}"))
                 write_failures += 1
                 continue
-            print(f"  + {label}" + ("" if cid else " (child never existed, nothing to delete)"),
-                  file=sys.stderr)
+            print(f"  + {label}", file=sys.stderr)
             ok += 1
-            # Delete the now-redundant child attribute -- only if one existed.
-            if cid and not args.keep_children:
-                dr = m.delete(f"/api/model/dataModels/{model_id}/attributes/{cid}")
-                if dr.status_code in (200, 204):
-                    deleted += 1
-                else:
-                    write_skips.append((label, f"DELETE child {cid}: {format_mstr_error(dr)}"))
-                    write_failures += 1
         commit_cs(m, cs)
     except Exception:
         discard_cs(m, cs)
         raise
 
+    by_child: dict[str, list[dict]] = {}
+    carry, _ = merge_relationships({r: k for r, k in into.items() if r not in blocked},
+                                   [r for r in removed_rels if not (set(_rel_key(r)[:2]) & blocked)], kept_rels)
+    for rel in carry:
+        by_child.setdefault(_rel_key(rel)[1], []).append(rel)
+    carried = 0
+    if by_child:
+        sources = {_rel_key({**r, "parent": {"objectId": into.get(_rel_key(r)[0], _rel_key(r)[0])},
+                             "child": {"objectId": into.get(_rel_key(r)[1], _rel_key(r)[1])}}):
+                   set(_rel_key(r)[:2]) & set(into) for r in removed_rels}
+        cs = open_cs(m)
+        try:
+            for child, new_rels in by_child.items():
+                success, added, _total, err = put_relationships_merged(m, model_id, child, new_rels, cs)
+                if success:
+                    carried += added
+                    for rel in new_rels:
+                        print(f"  + relationship {rel_text(rel)}", file=sys.stderr)
+                    continue
+                write_failures += len(new_rels)
+                for rel in new_rels:
+                    write_skips.append((f"relationship {rel_text(rel)}", err))
+                    blocked |= sources.get(_rel_key(rel), set())
+            commit_cs(m, cs)
+        except Exception:
+            discard_cs(m, cs)
+            raise
+
+    deleted = 0
+    doomed = [r for r in into if r not in blocked]
+    if doomed:
+        cs = open_cs(m, schema_edit=True, release_self_locks=bool(args.release_locks))
+        try:
+            for rid in doomed:
+                dr = m.delete(f"/api/model/dataModels/{model_id}/attributes/{rid}")
+                if dr.status_code in (200, 204):
+                    deleted += 1
+                    print(f"  - attribute '{attr_name(full[rid])}'", file=sys.stderr)
+                else:
+                    write_skips.append((f"DELETE '{attr_name(full[rid])}'", format_mstr_error(dr)))
+                    write_failures += 1
+            commit_cs(m, cs)
+        except Exception:
+            discard_cs(m, cs)
+            raise
+
     for label, reason in write_skips:
         print(f"  ✗ SKIP-WRITE {label}: {reason}", file=sys.stderr)
-    print(
-        f"→ merge-attributes committed: {ok}/{len(plan)} merges, "
-        f"{deleted} child attrs deleted, {len(skips)} pre-flight skips, "
-        f"{len(write_skips)} write skips",
-        file=sys.stderr,
-    )
+    for rid in sorted(blocked & set(into)):
+        print(f"  ! '{attr_name(full[rid])}' was kept: not everything it holds could move", file=sys.stderr)
+    print(f"→ merge-attributes committed: {ok} column(s) moved, {carried} relationship(s) carried over, {deleted}/{len(into)} "
+          f"attribute(s) removed, {len(skips)} pre-flight skips, {len(write_skips)} write skips. Republish, publish from "
+          f"Studio and re-certify.", file=sys.stderr)
     if write_failures:
         print(f"[merge-attributes] {write_failures} write(s) failed — see SKIP-WRITE above.", file=sys.stderr)
         sys.exit(1)
@@ -4150,7 +4352,8 @@ def cmd_wire_relationships(m: MSTR, args):
          {"parent_attribute": "<name or id>",
           "child_attribute":  "<name or id>",
           "relationship_table": "<name or id>",   # optional: inferred from the tables both attributes read
-          "type": "one_to_many"|"many_to_many"|"one_to_one"}]}
+          "type": "one_to_many"|"many_to_many"|"one_to_one",
+          "retype_from": "one_to_many"}]}         # only to change the type of a relationship declared as this
     """
     m.login(identity=True)
     model_id = args.model_id
@@ -4167,7 +4370,9 @@ def cmd_wire_relationships(m: MSTR, args):
     # (parent_attribute, relationship_table) pair, the second+ hint is a
     # role-playing secondary. Log them explicitly rather than silently
     # picking first-wins. See mosaic_safety.ROLE_PLAYING_DOC.
-    hints, role_secondaries = ms.detect_role_playing_secondaries(hints)
+    retyping = [h for h in hints if h.get("retype_from")]   # declared already: no new role
+    hints, role_secondaries = ms.detect_role_playing_secondaries([h for h in hints if not h.get("retype_from")])
+    hints = list(hints) + retyping
     if role_secondaries:
         print(
             f"→ wire-relationships: {len(role_secondaries)} role-playing "
@@ -4222,6 +4427,7 @@ def cmd_wire_relationships(m: MSTR, args):
 
     plan = []   # rows ready to PUT
     skips = []  # rows skipped with reason
+    retypes: dict[tuple[str, str, str], str] = {}   # relationship key -> the type it may be changed from
 
     for h in hints:
         parent = _resolve_attr(h.get("parent_attribute"))
@@ -4272,6 +4478,8 @@ def cmd_wire_relationships(m: MSTR, args):
                 f"PATCH to add the missing expression first — see reference_strategy_object_cloning.md"))
             continue
 
+        if h.get("retype_from"):
+            retypes[(str(p_id), str(c_id), str(rtbl_id))] = str(h["retype_from"])
         plan.append((p_id, c_id, rtbl_id, rtype, label))
 
     # Report plan.
@@ -4286,8 +4494,8 @@ def cmd_wire_relationships(m: MSTR, args):
             if c_id not in current:
                 have = None if args.replace else get_attribute_relationships(m, model_id, c_id)
                 current[c_id] = None if have is None else {_rel_key(r): str(r.get("relationshipType") or "") for r in have}
-            was = (current[c_id] or {}).get(_rel_key({"parent": {"objectId": p_id}, "child": {"objectId": c_id},
-                                                       "relationshipTable": {"objectId": rtbl_id}}))
+            key = (str(p_id), str(c_id), str(rtbl_id))
+            was = (current[c_id] or {}).get(key)
             if current[c_id] is None and not args.replace:
                 print(f"  ? {label} [{rtype}]: the child's current relationships can't be read; the write would refuse",
                       file=sys.stderr)
@@ -4296,10 +4504,13 @@ def cmd_wire_relationships(m: MSTR, args):
                 print(f"  ✓ would PUT {label} [{rtype}]", file=sys.stderr)
             elif was == rtype:
                 print(f"  = already declared {label} [{rtype}]", file=sys.stderr)
+            elif retypes.get(key) == was:
+                new += 1
+                print(f"  ✓ would change {label} [{was} -> {rtype}]", file=sys.stderr)
             else:
-                print(f"  ✗ {label}: declared as {was}, planned as {rtype}: the merge refuses a type change (remove "
-                      f"the relationship first, or --replace)", file=sys.stderr)
-        print(f"→ {new} new of {len(plan)}", file=sys.stderr)
+                print(f"  ✗ {label}: declared as {was}, planned as {rtype}: the write refuses a type change the hint "
+                      f"doesn't name (retype_from: {was})", file=sys.stderr)
+        print(f"→ {new} new or changed of {len(plan)}", file=sys.stderr)
         return
 
     if not plan:
@@ -4330,7 +4541,7 @@ def cmd_wire_relationships(m: MSTR, args):
                 })
                 labels.append(label)
             success, added, total, err = put_relationships_merged(
-                m, model_id, c_id, new_rels, cs, replace=args.replace
+                m, model_id, c_id, new_rels, cs, replace=args.replace, retype_from=retypes
             )
             if success:
                 ok += added
@@ -6825,7 +7036,9 @@ def column_type_table_patch(table: dict, targets: dict[str, tuple[str, str, str]
     written on a wrangle node only fails the publish on a join key and is discarded by the next Studio edit
     (seen live). Columns are matched by their pipeline id, the same on every level. A column a wrangle
     operation produces (a find-and-replace, a text transform) keeps that node's type: only the nodes below
-    it are written, and the change says so. sourceDataType and sparkDataType are left alone, as Studio does."""
+    it are written, and the change says so. sourceDataType and sparkDataType are left alone: Studio keeps the source
+    type too, and on a table from a database it adds a sparkDataType equal to the *source* type to every column, the
+    retyped one included (two exports around a hand edit, 2026-12-10), so nothing there records the new type."""
     keep = lambda i: {k: i[k] for k in ("objectId", "subType", "name") if k in (i or {})}  # noqa: E731
     pt = copy.deepcopy(table["physicalTable"])
     pt["information"] = keep(pt.get("information"))
@@ -6921,10 +7134,11 @@ _TIME_ROLES = ("day", "week", "month", "quarter", "year")
 
 
 def date_role(type_name: str, date_format: str, current: str | None) -> str | None:
-    """A date form's semantic role follows the grain of its date format, as Studio sets it: a full date
-    (yyyy-MM-dd) is "date", a yyyyMM month is "month" (seen in Studio exports), a year alone "year". A
-    quarter format maps to "quarter" (not yet seen in Studio). A role already finer than "date" (a time grain)
-    is kept rather than downgraded to "date"."""
+    """A date form's semantic role follows the grain of its date format: a full date (yyyy-MM-dd) is "date", a yyyyMM
+    month is "month" (as in Studio exports), a year alone "year", a quarter format "quarter" (not seen in Studio).
+    Studio itself sets no role on a full date, neither on columns that were dates nor on a text column made one
+    (2026-12-10); no difference in answers is known from writing one. A role already finer than "date" (a time grain) is
+    kept rather than downgraded to "date"."""
     if type_name not in ("date", "timestamp"):
         return current
     fmt = date_format or ""
@@ -8977,11 +9191,13 @@ def build_parser():
     sp.add_argument("--from-export", help="offline dry run against a model export file (export-model): no sign-in, nothing written")
 
     sp = sub.add_parser("merge-attributes",
-        help="Conform differently-named FK columns by merging child expressions "
-             "into the parent attribute. The Kimball pattern for warehouses where "
+        help="Conform differently-named FK columns, or fold a duplicate attribute into another: its "
+             "columns and relationships move to the kept attribute, then it is deleted. The Kimball pattern for warehouses where "
              "prefixed surrogate keys (i_item_sk vs ss_item_sk) defeat auto-conformance.")
     sp.add_argument("--model-id", required=True)
-    sp.add_argument("--hints",    required=True,
+    sp.add_argument("--merge", action="append", metavar="'REMOVED -> KEPT'",
+                    help="attributes by name: the kept one gains the removed one's columns and relationships (repeatable)")
+    sp.add_argument("--hints",
                     help="JSON/YAML map of {child_table.child_col: parent_table.parent_col} "
                          "(same shape as `build --fk-map`); or {'merges':[{child,parent}]} envelope.")
     sp.add_argument("--dry-run",  action="store_true",
@@ -8989,6 +9205,9 @@ def build_parser():
     sp.add_argument("--keep-children", action="store_true",
                     help="leave the now-redundant child attributes in place "
                          "instead of deleting them (useful for staged rollouts)")
+    sp.add_argument("--accept-loss", action="store_true",
+                    help="go on although something the removed attribute holds can't move (the dry run lists it)")
+    sp.add_argument("--from-export", help="offline dry run against a model export file (export-model): no sign-in, nothing written")
     sp.add_argument("--release-locks", action="store_true",
                     help="if open_cs hits 8004cc41 and GET /api/model/schema/lock says you own the "
                          "lock, release it and retry once (only when no other job uses this "

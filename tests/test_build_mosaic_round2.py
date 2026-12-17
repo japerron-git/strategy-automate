@@ -982,7 +982,7 @@ class RelationshipTableInferenceTests(unittest.TestCase):
         self.assertRegex(text, r"already declared Region")
         self.assertRegex(text, r"Segment.*declared as many_to_many, planned as one_to_many")
         self.assertRegex(text, r"would PUT Tier")
-        self.assertIn("1 new of 3", text)
+        self.assertIn("1 new or changed of 3", text)
         self.assertEqual(calls(m, "PUT"), [])
 
 

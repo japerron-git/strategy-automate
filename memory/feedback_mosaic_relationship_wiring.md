@@ -89,6 +89,10 @@ Steps 4 and 5 typically need 2–4 `/api/model/dataModels/{id}/attributes/{aid}`
 - Issues only the PUTs that will succeed, in one changeset.
 - `--dry-run` prints the plan and skip reasons without writing.
 
+- Merges into what is declared. A pair declared with another type is refused unless its hint names that type in `retype_from`; the reverse of a declared pair is always refused (remove it first).
+
+**Deleting an attribute deletes its relationships too**, and every column it reads on other tables. `merge-attributes` moves both to the kept attribute first (before 2026-12-17 it moved one column and lost the rest; a real merge dropped its parent that way).
+
 Hint file shape (JSON or YAML):
 
 ```json

@@ -395,7 +395,13 @@ Resolved:
   `relationship-diff`, which stops the script when a
   relationship was lost and lists the actions that restore it, or when one changed type
   (`--stop-on-type-change`). It also lists status changes (`relationshipStatus`: Mosaic marks a relationship
-  `invalid` at the next Studio publish; an export taken right after a REST write has none).
+  `invalid` at the next Studio publish; an export taken right after a REST write has none), model settings that can
+  change answers (outer joins, serve mode, sampling) and a pair declared on several tables that lost one of them.
+- *Relationships Mosaic marks invalid* are in scope.json (`export_checks.invalid_relationships`, with
+  `movable_lookups`: attributes whose lookup table Strategy picks itself, and `settings`) and become one finding,
+  `R-invalid-relationships`, from `probe` or `join-paths`. It proposes many_to_many, never a removal: such a
+  relationship (a date or a status over a customer) still carries filters to other tables (live 2026-12-09), and
+  one retyped in Studio lost the flag at the next publish.
 - *Which export and scope each output used:* `lookups`, `join-paths`, `probe` and `roles` record
   `sources` (file name and a short hash); the workbook shows them, warns when outputs were made from
   different exports, and marks a lookup "out of date" when its table is no longer in the model.
@@ -926,8 +932,20 @@ label column is listed as an attribute that no metric filters on.
   relationship_table, type}`, type one_to_many | many_to_many | one_to_one; `relationship_table` is
   optional: the command uses the one table both attributes read, preferring the parent's lookup table, and
   says which it chose) declares parent-child
-  relationships. `plan` merges them into one `build_mosaic.py wire-relationships` command at the start of
-  phase 3 and ships its hints file as `specs/relationships.json`.
+  relationships. `plan` merges them into one `build_mosaic.py wire-relationships` command in phase 3 and ships its
+  hints file as `specs/relationships.json`. It runs after the findings' own steps of that phase, so a relationship
+  can use an attribute, a column or a merge made there, or replace one removed there; time attributes come last.
+  `retype_from` (the type declared now) changes the type of a relationship in place.
+- **`merge_attributes`** (`remove`, `into`, `accept_loss`): folds a duplicate attribute into another
+  (`build_mosaic.py merge-attributes --merge`): columns and relationships move, then it is deleted. Don't plan its
+  relationships again. The dry run fails, and the script offers to skip, when something can't move. `plan` refuses
+  another step that still names the removed attribute, and `references --findings` rewrites the bank to the kept one.
+- **What a phase meant to change.** Every phase that changes attributes, relationships or lookups (steps by hand in
+  phase 3 included) exports the model before its first such step and after its last, and compares the two with
+  `relationship-diff --expected specs/expected_phase_<n>.json`: planned merges, removals, new types and patched
+  lookups are listed as planned; any other lost relationship or attribute, changed type or moved lookup table stops the
+  script before the republish. A planned change the model doesn't show (a skipped step) is a note. The script offers
+  the same comparison again after the Studio publish, because a save in Studio can move lookup tables silently.
 - **`rename_describe`** (`items`: `{object_type: attribute | fact_metric, current_name, new_name,
   description}`, descriptions at most 250 characters): `plan` merges every item into one
   `build_mosaic.py rename-describe` command in phase 6 and ships its spec as `specs/rename_describe.json`.

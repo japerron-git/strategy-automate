@@ -3755,11 +3755,12 @@ class TypeChangeGuardTests(unittest.TestCase):
         out = am.check_join_paths(None, "P", {"model": "M", "attributes": [], "metrics": []},
                                   export=self._export("facts.csv", rels=[("P", "L")], status="invalid"))
         f = next(x for x in out["findings"] if x["id"] == "R-invalid-relationships")
-        self.assertEqual(f["actions"][0]["kind"], "remove_relationships")
-        self.assertEqual(f["actions"][0]["args"]["relationships"], [{"parent_attribute": "Period",
-                                                                      "child_attribute": "Loan"}])
-        c = am.action_commands(f["actions"][0], "MID")
-        self.assertEqual(c["apply"][-2:], ["--pair", "Period -> Loan"])
+        # not a removal: the filter reaches other tables through it, invalid or not (seen live)
+        self.assertEqual(f["actions"][0]["kind"], "wire_relationships")
+        (r,) = f["actions"][0]["args"]["relationships"]
+        self.assertEqual((r["parent_attribute"], r["child_attribute"], r["type"], r["retype_from"]),
+                         ("Period", "Loan", "many_to_many", "one_to_many"))
+        self.assertEqual(am.action_commands(f["actions"][0], "MID")["problems"], [])
 
     def test_dates_shown_as_text_filter_as_dates(self):
         self.assertEqual(am._typed_literal("2018-12-01", "bigint"), "DATE '2018-12-01'")   # an older scope's type

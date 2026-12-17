@@ -249,9 +249,10 @@ Always tell the helper how to sign in per tenant: `MSTR_AUTH_METHOD` (`sso` for 
   11 attributes (`autoDetectLookupTable`), so the plan wraps each type change with an export before and
   after and `relationship-diff --stop-on-lookup-change`.
 - Strategy can also mark relationships `relationshipStatus: invalid` (seen: a time-varying attribute such
-  as a period or a status declared as a parent of the entity); `join-paths` with the export reports them
-  as one finding that proposes `remove_relationships` (`build_mosaic.py remove-relationships`: each child's
-  list PUT back without them). Not yet run live by the command. Removing one by hand (period → entity,
+  as a period or a status declared as a parent of the entity); `join-paths` and `probe` report them
+  (from the export) as one finding that proposes many_to_many, not a removal: an invalid relationship still carries filters
+  (live 2026-12-09). `build_mosaic.py remove-relationships` (each child's list PUT back without them) is not yet run
+  live by the command. Removing one by hand (period → entity,
   2026-11-15) did **not** fix the "Metric Data Redundancy Reduction" publish failure: an invalid
   relationship is a modelling defect, but the publish failure was the source/wrangle type mismatch above.
 - **A Studio data source edit discards wrangle-only types (seen 2026-11-15).** Proceeding through a table's
@@ -259,6 +260,11 @@ Always tell the helper how to sign in per tenant: `MSTR_AUTH_METHOD` (`sso` for 
   on the wrangle node is lost, with no warning, and the column's pipeline id changes. One edit wiped 15
   type changes (decimals and dates). After any Studio edit of a table, re-read its types from an export
   before trusting an earlier phase, and never match a column by a pipeline id saved before the edit.
+- **One column retyped by hand in Studio also moved lookup tables and added Spark types (two exports, 2026-12-10).**
+  Auto-detection re-ran on seven attributes of other columns, so each got another lookup table; every column of that
+  table gained a `sparkDataType` equal to its *source* type, and the table a `catalogMetadata` list. Only the edited
+  table changed this way: tables from a database have no Spark types until Studio rewrites them, file tables have them
+  from the start. The date form got no `semanticRole`. Compare exports (`relationship-diff`) after any Studio edit.
 - **Studio's unlink and re-link of an attribute drops its relationships (seen 2026-11-15).** Relinking an
   attribute dropped two relationships it took part in (a latest-period flag → period, period → month).
   Nothing errors: a `WHERE` filter on the orphaned attribute is then ignored (the query returned every

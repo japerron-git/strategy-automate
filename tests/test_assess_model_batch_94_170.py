@@ -140,7 +140,7 @@ class BundleTests(unittest.TestCase):
         body = {"information": {"name": "Customer"}, "forms": [{"expressions": [{"expression": {"text": "CUST"}}]}]}
         plan = am.build_plan(self._patch(body=body), model_id="M", bundle_dir="ignore/apply/retail")
         path = "ignore/apply/retail/specs/F1_1_customer.json"
-        self.assertEqual(plan["files"], {path: body})
+        self.assertEqual(plan["files"][path], body)
         self.assertIn(path, plan["phases"][0]["steps"][0]["apply"]["argv"])
         self.assertEqual(plan["problems"], [])
 

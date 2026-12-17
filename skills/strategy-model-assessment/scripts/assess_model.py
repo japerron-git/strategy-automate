@@ -77,7 +77,7 @@ ACTION_KINDS = ("create_conditional_metric", "create_compound_metric", "delete_d
                 "add_lookup_table", "change_column_type", "source_change", "wire_relationships",
                 "create_formula_attribute", "add_column_attribute", "add_time_attributes", "rename_describe",
                 "show_forms", "remove_relationships", "publish", "certify", "manual", "create_time_shift_metric",
-                "add_column_fact_metric")
+                "add_column_fact_metric", "merge_attributes")
 # Mosaic time transformation functions (Strategy One, Dec 2025 - Mar 2026): a derived metric over a date attribute
 TIME_SHIFT_FUNCTIONS = ("PreviousDay", "PreviousWeek", "PreviousMonth", "PreviousQuarter", "PreviousYear",
                         "MonthToDate", "QuarterToDate", "YearToDate")
@@ -88,9 +88,12 @@ TIME_SHIFT_VERIFIED = ("PreviousMonth", "PreviousYear", "YearToDate")
 MODE_ARGS = {"replace": ("create_conditional_metric", "create_compound_metric", "create_time_shift_metric"),
              "update": ("create_formula_attribute",)}
 COLUMN_TYPES = ("text", "integer", "bigint", "double", "date", "timestamp")   # build_mosaic.py set-column-types
-# Changes made once for the whole plan, at the start of one phase; other phases get a note.
+# Changes made once for the whole plan, in one phase; other phases get a note. They open their phase, except those in
+# CLOSING_KINDS: a relationship may need an attribute, a column or a merge that another step of the phase makes, or the
+# removal of the one it replaces, so relationships come after the findings' own steps, and time attributes last.
 MERGED_KINDS = {"source_change": 1, "change_column_type": 2, "wire_relationships": 3, "add_time_attributes": 3,
                 "rename_describe": 6}
+CLOSING_KINDS = ("wire_relationships", "add_time_attributes")
 # Kinds that always run in one phase, one step per action (not merged): a new fact metric goes in phase 3, so the
 # republish after it comes before the derived metrics of phases 4-5 that are built on it.
 FIXED_PHASE_KINDS = {"add_column_fact_metric": 3}
@@ -119,6 +122,7 @@ PUBLISH_WAIT = ["--poll-seconds", "1800"]
 DESCRIPTION_LIMIT = 250
 _TEST_STEP = re.compile(r"^\s*(after (the )?(republish|reload|type change)\w*,?\s*)?(re-?)?(test|check|verify|confirm)\b", re.I)
 RELATIONSHIP_TYPES = ("one_to_many", "many_to_many", "one_to_one")
+EXPECTED_SPEC = "specs/expected_phase_{phase}.json"   # what a phase means to change; relationship-diff --expected reads it
 RELATIONSHIP_HINTS = "specs/relationships.json"   # written into the bundle by plan; scripts run from the repo root
 # The apply bundle (scripts, specs, lookup CSVs) lives under ignore/, which git never commits: specs carry the
 # model's object id and CSVs carry model data. Paths in commands are relative to the repo root.
@@ -1976,6 +1980,9 @@ def probe_objects(runner: Runner, project: str, scope: dict, *, attributes: list
     checks = scope.get("export_checks") or {}
     testable = {t["attribute"]: t["name"] for t in _testable_attributes(scope, None)}
     have = {f["id"] for f in findings}
+    if checks.get("invalid_relationships") and "R-invalid-relationships" not in have:
+        findings.append(invalid_relationship_finding(checks["invalid_relationships"], round_no, "probe"))
+        have.add("R-invalid-relationships")
     export_gaps = checks.get("filter_path_gaps") or []
     several_parents = parent_counts(ask, M, base, export_gaps, testable)
     partial: list[dict] = []
@@ -2922,16 +2929,20 @@ def _is_interval(name: str, base: str) -> bool:
 
 
 def approved_renames(findings_doc: dict | None) -> dict[str, tuple[str, str]]:
-    """{old name (casefolded): (new name, finding id)} from the rename_describe actions of findings decided to apply
-    (approved, modified, or already applied), so `references` knows a rename without two exports (seen 2026-11-18)."""
+    """{old name (casefolded): (new name, finding id)} from the rename_describe and merge_attributes actions of findings
+    decided to apply (approved, modified, or already applied), so `references` knows a rename without two exports
+    (seen 2026-11-18), and that an attribute went into another one."""
     out: dict[str, tuple[str, str]] = {}
     for f in (findings_doc or {}).get("findings") or []:
         if f.get("status") not in ("approved", "modified", "verified", "applied") and not f.get("applied_phases"):
             continue
         for a in f.get("actions") or []:
+            args = a.get("args") or {}
+            if a.get("kind") == "merge_attributes" and args.get("remove") and args.get("into"):
+                out[str(args["remove"]).strip().casefold()] = (str(args["into"]).strip(), f"{f.get('id')}, merged")
             if a.get("kind") != "rename_describe":
                 continue
-            for it in (a.get("args") or {}).get("items") or []:
+            for it in args.get("items") or []:
                 old, new = str(it.get("current_name") or "").strip(), str(it.get("new_name") or "").strip()
                 if old and new and old.casefold() != new.casefold():
                     out[old.casefold()] = (new, str(f.get("id")))
@@ -2965,7 +2976,10 @@ def reference_changes(old_scope: dict, new_scope: dict, *, export: dict | None =
             if renamed.get(k) in new:
                 cands, how = [new[renamed[k]]], "the same object, renamed (export ids)"
             elif renames and renames.get(k) and renames[k][0].casefold() in new:
-                cands, how = [new[renames[k][0].casefold()]], f"an approved rename ({renames[k][1]}, findings.json)"
+                by = renames[k][1]
+                cands, how = [new[renames[k][0].casefold()]], (
+                    f"the attribute it was merged into ({by.split(',')[0]}, findings.json)" if by.endswith(", merged")
+                    else f"an approved rename ({by}, findings.json)")
             elif kind == "attributes":
                 if key_forms.get(k, "").casefold() in new:
                     cands, how = [new[key_forms[k].casefold()]], "the attribute's key form (export)"
@@ -4245,7 +4259,10 @@ def export_checks(scope: dict, export: dict | None) -> dict[str, Any]:
     if not _export_model(export):
         return {}
     cond = conditional_report_filters(export)
-    out: dict[str, Any] = {"filter_path_gaps": filter_path_gaps(scope, export)}
+    out: dict[str, Any] = {"filter_path_gaps": filter_path_gaps(scope, export), "settings": model_settings(export)}
+    for k, found in (("invalid_relationships", invalid_relationships(export)), ("movable_lookups", movable_lookups(export))):
+        if found:
+            out[k] = found
     if cond["ignores_report_filter"] or cond["applies_report_filter"]:
         out["conditional_metrics"] = cond
     several = {m["name"]: m["reads_tables"] for m in scope.get("metrics") or [] if len(m.get("reads_tables") or []) > 1}
@@ -4258,6 +4275,58 @@ def export_checks(scope: dict, export: dict | None) -> dict[str, Any]:
     if risky:
         out["dates_filtering_through_an_entity"] = risky
     return out
+
+
+MODEL_SETTINGS = ("dataServeMode", "attributeOuterJoinBehavior", "autoJoin", "sampling")   # they can change answers
+
+
+def model_settings(export: dict | None) -> dict[str, Any]:
+    model = _export_model(export) or {}
+    return {k: model[k] for k in MODEL_SETTINGS if k in model}
+
+
+def invalid_relationships(export: dict | None) -> list[dict[str, str]]:
+    """Relationships Mosaic itself marks invalid (set at a Studio publish; none right after a REST write)."""
+    if not _export_model(export):
+        return []
+    return [{"parent": _display_name(export, p), "child": _display_name(export, c), "type": v["type"],
+             **({"table": x} if x else {})}
+            for (p, c), tables in sorted(_relationship_rows(export or {}, {}).items())
+            for x, v in sorted(tables.items()) if v["status"].lower() == "invalid"]
+
+
+def movable_lookups(export: dict | None) -> list[str]:
+    """Attributes on several tables whose lookup table Strategy picks itself: a type change or a Studio save can move
+    it with no message (seen live: 11 and 7 attributes at once)."""
+    model = _export_model(export) or {}
+    tables = _attribute_tables(model)
+    names = [str((a.get("information") or {}).get("name") or "") for a in model.get("attributes") or []
+             if a.get("autoDetectLookupTable") is True]
+    return sorted(n for n in names if len(tables.get(n.lower()) or ()) > 1)
+
+
+def invalid_relationship_finding(invalid: list[dict[str, str]], round_no: int | None, source: str) -> dict[str, Any]:
+    """The same finding whether probe (from the export) or join-paths raised it. Never a removal: a relationship marked
+    invalid still carries filters to the tables its child joins (live 2026-12-09), and is their only way there."""
+    retype = [r for r in invalid if r["type"] != "many_to_many"]
+    rest = len(invalid) - len(retype)
+    return integrity_finding(
+        "R-invalid-relationships", f"{len(invalid)} relationship(s) the model marks invalid", "relationship",
+        "; ".join(f"{r['parent']} -> {r['child']}" + (f" ({r['table']})" if r.get("table") else "") for r in invalid[:30])
+        + (" …" if len(invalid) > 30 else ""),
+        "Strategy flags a relationship when a child has several parent values (an order date or a status over a "
+        "customer, which changes from row to row): declared one_to_many, it isn't. It still works: a filter on the parent "
+        "reaches other tables through the child, and stops reaching them if it is removed. Proposed: declare "
+        + ("each" if not rest else f"the {len(retype)} that aren't yet") + " many_to_many, which is what the data says "
+        "(one retyped in Studio lost the flag at the next publish). Groups by such a parent overlap: say so in its "
+        "description. Approve, Modify (name the ones to leave, or to remove because nobody filters through them), or Decline.",
+        round_no=round_no, impact="medium", source=source,
+        actions=[{"kind": "wire_relationships", "args": {"relationships": [
+            {"parent_attribute": r["parent"], "child_attribute": r["child"], "type": "many_to_many",
+             "retype_from": r["type"] or "one_to_many", **({"relationship_table": r["table"]} if r.get("table") else {})}
+            for r in retype]}}] if retype else None,
+        checks=[{"command": c, "expect": "no invalid relationships (export from after a Studio publish)"}
+                for c in ("probe", "join-paths")])
 
 
 def dates_filtering_through_an_entity(scope: dict, export: dict | None) -> list[dict[str, Any]]:
@@ -4393,6 +4462,8 @@ def resolved_findings(findings_doc: dict, current: list[dict],
         rel = _relationship_check(f)
         if f["id"] in now:
             out["still_present"].append(f["id"])
+        elif f["id"] == "R-invalid-relationships" and command == "join-paths" and relationships is None:
+            out["not_checked"].append(f["id"])          # only an export shows Mosaic's own status
         elif rel is None:
             out["resolved"].append(f["id"])
         elif relationships is None:
@@ -4734,19 +4805,9 @@ def check_join_paths(runner: Runner | None, project: str, scope: dict, *, export
         proposal = (gap or {}).get("proposal") or (joins[base] if base in joins and not mine else None)
         findings.append(filter_finding(n, probs, rel_note=rel_note, metrics=mets, proposal=proposal,
                                        round_no=round_no, source="join-paths"))
-    invalid = [r for r in graph.get("relationships") or [] if str(r.get("status") or "").lower() == "invalid"]
+    invalid = invalid_relationships(export)
     if invalid:
-        findings.append(integrity_finding(
-            "R-invalid-relationships", f"{len(invalid)} relationship(s) the model marks invalid", "relationship",
-            "; ".join(f"{r['parent']} -> {r['child']}" for r in invalid[:30]) + (" …" if len(invalid) > 30 else ""),
-            "Strategy flags these parent-child relationships as invalid (a parent that changes over time, such as a "
-            "period or a status, can't be a fixed parent of the entity). Proposed: remove them all "
-            "(remove_relationships). Approve, Modify to keep some (name them), or Decline.", round_no=round_no,
-            impact="medium", source="join-paths",
-            actions=[{"kind": "remove_relationships", "args": {"relationships": [
-                {"parent_attribute": _display_name(export, r["parent"]), "child_attribute": _display_name(export, r["child"])}
-                for r in invalid]}}],
-            checks=[{"command": "join-paths", "expect": "no invalid relationships"}]))
+        findings.append(invalid_relationship_finding(invalid, round_no, "join-paths"))
     prev_types = {(r["parent"], r["child"]): r.get("type") for r in prev_rels or []}
     for r in changes.get("lost") or []:
         spec = _lost_relationship_spec(export, r, prev_types.get((r["parent"], r["child"])))
@@ -4786,32 +4847,116 @@ def source_info(**paths: str | None) -> dict[str, Any]:
     return out
 
 
-def relationship_diff(before: dict, after: dict) -> dict[str, Any]:
-    """Relationships in one export and not the other (by attribute name), with the action that restores each
-    lost one where the export shows its table."""
-    b = {(r["parent"], r["child"]): r for r in _export_relationships(_export_model(before), before)}
-    a = {(r["parent"], r["child"]): r for r in _export_relationships(_export_model(after), after)}
-    lost = [b[k] for k in sorted(set(b) - set(a))]
+def _relationship_rows(export: dict, rename: dict[str, str]) -> dict[tuple[str, str], dict[str, dict]]:
+    """(parent, child) -> {relationship table: {type, status}}, names lower case and passed through `rename`. A pair
+    can be declared on several tables, and each is a path of its own."""
+    model, ids = _export_model(export) or {}, _object_ids(export)
+    hier = model.get("hierarchy") or {}
+    found: list[Any] = list(hier.get("relationships") or []) if isinstance(hier, dict) else []
+    for a in model.get("attributes") or []:
+        rr = a.get("relationships")
+        found += (rr.get("relationships") if isinstance(rr, dict) else rr) or []
+    out: dict[tuple[str, str], dict[str, dict]] = {}
+    for r in found:
+        if not isinstance(r, dict):
+            continue
+        p, c = _ref_name(r.get("parent"), ids), _ref_name(r.get("child"), ids)
+        if p and c:
+            out.setdefault((rename.get(p, p), rename.get(c, c)), {})[_ref_name(r.get("relationshipTable"), {})] = {
+                "type": str(r.get("relationshipType") or r.get("type") or ""),
+                "status": str(r.get("relationshipStatus") or r.get("status") or "")}
+    return out
+
+
+def relationship_diff(before: dict, after: dict, expected: dict | None = None) -> dict[str, Any]:
+    """What a change did to a model's relationships, lookup tables and attributes, from an export before and one after,
+    with the action that restores each lost relationship. Names follow object ids, so a rename loses nothing.
+
+    `expected` is what the plan meant to change (plan's specs/expected_phase_<n>.json): `merged` [{removed, into}],
+    `removed` and `retyped` [{parent, child, ...}], `lookups` [attribute]. Those go under `planned`; what is left in
+    lost, type_changed, lookup_changed and attributes_lost was not asked for. `not_applied` lists planned changes the
+    export after doesn't show (a step skipped)."""
+    exp = expected or {}
+
+    def low(x: Any) -> str:
+        return str(x or "").strip().lower()
+
+    ids_b, ids_a = _object_ids(before), _object_ids(after)
+    rename = {n: ids_a[i] for i, n in ids_b.items() if i in ids_a and ids_a[i] != n}
+    attrs = [{str((x.get("information") or {}).get("name") or "").lower(): x
+              for x in (_export_model(d) or {}).get("attributes") or []} for d in (before, after)]
+    attrs[0] = {rename.get(n, n): x for n, x in attrs[0].items()}
+    into = {low(x.get("removed")): low(x.get("into")) for x in exp.get("merged") or []
+            if low(x.get("removed")) not in attrs[1]}
+    b, a = _relationship_rows(before, rename), _relationship_rows(after, {})
+    planned: dict[str, list] = {k: [] for k in ("merged", "carried", "removed", "type_changed", "lookup_changed")}
+    not_applied: list[str] = []
+    lost, retyped, status, moved_table = [], [], [], []
+    for x in exp.get("merged") or []:
+        if low(x.get("removed")) in attrs[1]:
+            not_applied.append(f"'{x.get('removed')}' is still in the model (merge into '{x.get('into')}')")
+        elif low(x.get("removed")) in attrs[0]:
+            planned["merged"].append(x)
+    to_remove = {(low(x.get("parent")), low(x.get("child"))) for x in exp.get("removed") or []}
+    to_retype = {(low(x.get("parent")), low(x.get("child"))): low(x.get("type")) for x in exp.get("retyped") or []}
+    not_applied += [f"{p} -> {c} is still declared (its removal is planned)" for p, c in sorted(to_remove & set(a))]
+    not_applied += [f"{p} -> {c} is not {typ}" for (p, c), typ in sorted(to_retype.items())
+                    if not any(v["type"] == typ for v in (a.get((p, c)) or {}).values())]
+    for (p, c), tables in sorted(b.items()):
+        key = (into.get(p, p), into.get(c, c))
+        now = a.get(key) or {}
+        if key[0] == key[1]:
+            continue                        # the link between two attributes that are one now
+        gone = [x for x in tables if x not in now]
+        new = [x for x in now if x not in (b.get(key) or {})] if key == (p, c) else []
+        for i, x in enumerate(gone):
+            row = {"parent": p, "child": c, "type": tables[x]["type"], **({"table": x} if x else {})}
+            if (p, c) in to_remove:
+                planned["removed"].append(row)
+            elif i < len(new):              # the same pair on a table that wasn't there: a reloaded or replaced table
+                moved_table.append({"parent": p, "child": c, "before": x, "after": new[i]})
+            else:
+                lost.append(row)
+        for x in sorted(set(tables) & set(now)):
+            if key != (p, c):
+                planned["carried"].append({"parent": p, "child": c, "now": f"{key[0]} -> {key[1]}"})
+            elif tables[x]["type"] and now[x]["type"] and tables[x]["type"] != now[x]["type"]:
+                row = {"parent": p, "child": c, "before": tables[x]["type"], "after": now[x]["type"]}
+                (planned["type_changed"] if to_retype.get(key) == now[x]["type"] else retyped).append(row)
+            # Mosaic marks one "invalid" at the next Studio publish, and an export taken right after a REST write
+            # has no status yet
+            if key == (p, c) and tables[x]["status"] != now[x]["status"]:
+                status.append({"parent": p, "child": c, "before": tables[x]["status"] or None,
+                               "after": now[x]["status"] or None})
     restore = []
     for r in lost:
-        spec = _lost_relationship_spec(after, r, r.get("type"))
+        spec = _lost_relationship_spec(after, {"parent": into.get(r["parent"], r["parent"]),
+                                               "child": into.get(r["child"], r["child"])}, r.get("type"))
         if spec:
-            restore.append(_relationship_action(spec))
-    def lookups(x: dict) -> dict[str, str]:
-        return {str((at.get("information") or {}).get("name") or "").lower(): str((at.get("attributeLookupTable") or {})
-                                                                                   .get("name") or "")
-                for at in _export_model(x).get("attributes") or []}
-    lb, la = lookups(before), lookups(after)
-    moved = [{"attribute": n, "before": lb[n], "after": la[n]} for n in sorted(lb) if n in la and lb[n] != la[n]]
-    # the same pair with another type (one_to_many made many_to_many) or another status: Mosaic marks one "invalid" at
-    # the next Studio publish, and an export taken right after a REST write has no status yet
-    retyped = [{"parent": k[0], "child": k[1], "before": b[k]["type"], "after": a[k]["type"]} for k in sorted(set(a) & set(b))
-               if a[k].get("type") and b[k].get("type") and a[k]["type"] != b[k]["type"]]
-    status = [{"parent": k[0], "child": k[1], "before": b[k].get("status"), "after": a[k].get("status")}
-              for k in sorted(set(a) & set(b)) if a[k].get("status") != b[k].get("status")]
-    return {"before": len(b), "after": len(a), "lost": lost, "added": [a[k] for k in sorted(set(a) - set(b))],
-            "type_changed": retyped, "status_changed": status,
-            "restore_actions": restore, "lookup_changed": moved}
+            restore.append(_relationship_action({**spec, "table": spec["table"] or r.get("table") or ""}))
+    lookups = [{n: str((x.get("attributeLookupTable") or {}).get("name") or "") for n, x in d.items()} for d in attrs]
+    moved = [{"attribute": n, "before": lookups[0][n], "after": lookups[1][n]} for n in sorted(lookups[0])
+             if n in lookups[1] and lookups[0][n] != lookups[1][n]]
+    meant = {low(ids_a.get(str(x)) or x) for x in exp.get("lookups") or []}   # a name or an object id
+    planned["lookup_changed"] = [x for x in moved if x["attribute"] in meant]
+    flat_b, flat_a = ({(p, c, x) for (p, c), ts in d.items() for x in ts} for d in (b, a))
+    added = [{"parent": p, "child": c, **{k: v for k, v in a[(p, c)][x].items() if v}, **({"table": x} if x else {})}
+             for p, c, x in sorted(flat_a - flat_b)
+             if not any(m["parent"] == p and m["child"] == c and m["after"] == x for m in moved_table)
+             and not any(m["now"] == f"{p} -> {c}" for m in planned["carried"])]
+    out = {"before": len(flat_b), "after": len(flat_a), "lost": lost, "added": added, "type_changed": retyped,
+           "status_changed": status, "restore_actions": restore,
+           "lookup_changed": [x for x in moved if x["attribute"] not in meant],
+           "attributes_lost": sorted(n for n in attrs[0] if n not in attrs[1] and n not in into)}
+    if moved_table:
+        out["table_changed"] = moved_table
+    was, now_set = model_settings(before), model_settings(after)
+    if was != now_set:
+        out["settings_changed"] = [{"setting": k, "before": was.get(k), "after": now_set.get(k)}
+                                   for k in MODEL_SETTINGS if was.get(k) != now_set.get(k)]
+    if expected is not None:
+        out["planned"], out["not_applied"] = {k: v for k, v in planned.items() if v}, not_applied
+    return out
 
 
 def merge_findings(doc: dict, new: list[dict]) -> dict[str, Any]:
@@ -7170,7 +7315,7 @@ def pending_actions(f: dict) -> list[dict]:
 def action_label(f: dict, a: dict) -> str:
     """'phase 5 create_conditional_metric 'active customers'': an action in a message."""
     args = a.get("args") or {}
-    name = args.get("name") or args.get("object_name") or args.get("attribute")
+    name = args.get("name") or args.get("object_name") or args.get("attribute") or args.get("remove")
     return f"phase {action_phase(f, a)} {a.get('kind')}" + (f" '{name}'" if name else "")
 
 
@@ -7196,6 +7341,8 @@ def applied_state(f: dict, a: dict, names: set[str] | None) -> str:
         return "applied"
     if a.get("kind") == "rename_describe" or (a.get("kind") in NAMED_CREATE_KINDS and args.get("replace")):
         return "to run"
+    if a.get("kind") == "merge_attributes" and args.get("remove") and names is not None:
+        return "to run" if str(args["remove"]).casefold() in names else "applied"
     if a.get("kind") in NAMED_CREATE_KINDS and args.get("name") and names is not None:
         return "applied" if str(args["name"]).casefold() in names else "to run"
     return "unclear"
@@ -7617,6 +7764,10 @@ def action_commands(action: dict, model_id: str, python: str = "python3") -> dic
                 problems.append(f"{kind}: a relationship is missing {missing}")
             if r.get("type", "one_to_many") not in RELATIONSHIP_TYPES:
                 problems.append(f"{kind}: type '{r.get('type')}' is not one of {', '.join(RELATIONSHIP_TYPES)}")
+            was = r.get("retype_from")
+            if was and (was not in RELATIONSHIP_TYPES or was == r.get("type", "one_to_many")):
+                problems.append(f"{kind}: retype_from is the type the relationship has now (one of "
+                                f"{', '.join(RELATIONSHIP_TYPES)}), and type the one it should get")
         argv = base + ["wire-relationships", "--model-id", model_id, "--hints", RELATIONSHIP_HINTS]
         return {"dry_run": argv + ["--dry-run"], "apply": argv, "manual": None, "problems": problems}
     if kind == "add_lookup_table" and a.get("source_table"):
@@ -7674,6 +7825,14 @@ def action_commands(action: dict, model_id: str, python: str = "python3") -> dic
         argv = base + ["remove-relationships", "--model-id", model_id]
         for r in rels:
             argv += ["--pair", f"{r.get('parent_attribute')} -> {r.get('child_attribute')}"]
+        return {"dry_run": argv + ["--dry-run"], "apply": argv, "manual": None, "problems": problems}
+    if kind == "merge_attributes":
+        need("remove", "into")
+        if a.get("remove") and str(a.get("remove")).casefold() == str(a.get("into") or "").casefold():
+            problems.append(f"{kind}: remove and into are the same attribute")
+        argv = base + ["merge-attributes", "--model-id", model_id, "--merge", f"{a.get('remove', '')} -> {a.get('into', '')}"]
+        if a.get("accept_loss"):
+            argv.append("--accept-loss")
         return {"dry_run": argv + ["--dry-run"], "apply": argv, "manual": None, "problems": problems}
     if kind == "show_forms":
         forms = _arg_list(a.get("forms"))
@@ -7741,12 +7900,85 @@ def form_base_name(name: str) -> str:
 
 # step kinds whose result reached the connector only after a publish from Studio (see build_plan)
 STUDIO_PUBLISH_KINDS = ("wire_relationships", "remove_relationships", "add_time_attributes", "add_column_attribute",
-                        "create_formula_attribute",   # not add_column_fact_metric: its data showed after the REST publish
+                        "merge_attributes", "create_formula_attribute",   # not add_column_fact_metric: its data showed after the REST publish
                         "add_lookup_table")   # maps a key onto an attribute and adds forms or attributes: a change of
 #                                               attributes, like add_column_attribute (assumed; not seen otherwise)
 # patch_model_object targets that are model structure, like the kinds above (an attribute's outer-join setting, a
 # table). Derived and fact metrics are left out: their changes have reached the connector after the REST publish.
 STUDIO_PUBLISH_OBJECT_KINDS = ("attribute", "table")
+
+
+_ATTRIBUTE_ARGS = ("attribute", "parent_attribute", "child_attribute", "entity_attribute", "count_attribute",
+                   "key_attribute", "attributes")
+
+
+def named_attributes(value: Any, key: str = "") -> set[str]:
+    """The attribute names an action's args mention (casefolded): what must exist when its step runs."""
+    if isinstance(value, dict):
+        out = set().union(*(named_attributes(v, str(k)) for k, v in value.items())) if value else set()
+        if str(value.get("object_type") or "").lower() == "attribute" and value.get("current_name"):
+            out.add(str(value["current_name"]).casefold())
+        return out
+    if isinstance(value, list):
+        if key in ("and", "ranges"):                  # [attribute, value, ...]
+            return {str(c[0]).casefold() for c in value if isinstance(c, list) and c}
+        return set().union(*(named_attributes(v, key) for v in value)) if value else set()
+    return {str(value).casefold()} if key in _ATTRIBUTE_ARGS and value else set()
+
+
+def merge_problems(ordered: list[dict]) -> list[str]:
+    """Steps that name an attribute a merge_attributes step of the same or an earlier phase has removed by then."""
+    gone: dict[str, tuple[str, str, int]] = {}
+    problems = []
+    for f in ordered:
+        for a in f.get("actions") or []:
+            args = a.get("args") or {}
+            if a.get("kind") != "merge_attributes" or not args.get("remove"):
+                continue
+            k = str(args["remove"]).casefold()
+            if k in gone:
+                problems.append(f"merge_attributes: '{args['remove']}' is merged twice ({gone[k][1]} and {f['id']})")
+            gone[k] = (str(args.get("into") or ""), str(f["id"]), action_phase(f, a) or 0)
+    for f in ordered:
+        for a in f.get("actions") or []:
+            args = a.get("args") or {}
+            used = {str(args.get("into") or "").casefold()} if a.get("kind") == "merge_attributes" else named_attributes(args)
+            for n in sorted(used & set(gone)):
+                into, by, phase = gone[n]
+                if (action_phase(f, a) or 0) >= phase:
+                    problems.append(f"{f['id']}: {a.get('kind')} names '{n}', which {by} merges into '{into}' in phase "
+                                    f"{phase}; name '{into}'")
+    return problems
+
+
+def expected_changes(findings: list[dict], phase: int, rels: list[dict]) -> dict[str, list]:
+    """What a phase means to change in relationships, lookups and attributes, for relationship-diff --expected."""
+    def pair(r: dict) -> dict[str, str]:
+        return {"parent": str(r.get("parent_attribute") or ""), "child": str(r.get("child_attribute") or "")}
+
+    def key(r: dict) -> tuple[str, str]:
+        return str(r.get("parent_attribute") or "").casefold(), str(r.get("child_attribute") or "").casefold()
+
+    out: dict[str, list] = {"merged": [], "removed": [], "retyped": [], "lookups": []}
+    wired = {key(r): r for r in rels} if phase == MERGED_KINDS["wire_relationships"] else {}
+    out["retyped"] = [{**pair(r), "type": r.get("type") or "one_to_many"} for r in wired.values() if r.get("retype_from")]
+    for f in findings:
+        for a in f.get("actions") or []:
+            args, kind = a.get("args") or {}, a.get("kind")
+            if action_phase(f, a) != phase:
+                continue
+            if kind == "merge_attributes":
+                out["merged"].append({"removed": args.get("remove"), "into": args.get("into")})
+            elif kind == "remove_relationships":
+                for r in args.get("relationships") or []:
+                    again = wired.get(key(r))        # removed and declared again: what is left is its new type
+                    out["retyped" if again else "removed"].append(
+                        {**pair(r), "type": again.get("type") or "one_to_many"} if again else pair(r))
+            elif kind == "patch_model_object" and str(args.get("kind") or "").lower() == "attribute":
+                out["lookups"].append(str(args.get("object_name") or args.get("object_id") or ""))
+            elif kind == "add_lookup_table":
+                out["lookups"].append(str(args.get("key_attribute") or ""))
+    return {k: v for k, v in out.items() if v}
 
 
 def free_names_ahead(ordered: list[dict], merged: dict[str, list[dict]], problems: list[str]) -> dict[int, list[dict]]:
@@ -8018,6 +8250,7 @@ def build_plan(findings_doc: dict, *, model_id: str = "", statuses: tuple[str, .
                 continue
             seen[(p_, c_, tbl)] = typ
             rels.append(dict(r))
+    problems += merge_problems(ordered)
     files: dict[str, Any] = {}
     if merged["wire_relationships"]:
         files[bundle_path(bundle, RELATIONSHIP_HINTS)] = {"relationships": rels}
@@ -8260,7 +8493,7 @@ def build_plan(findings_doc: dict, *, model_id: str = "", statuses: tuple[str, .
     phase_numbers = sorted({_phase_of(f) for f in ordered} | set(merged_steps))
     for n in phase_numbers:
         items = [f for f in ordered if _phase_of(f) == n]
-        steps = list(merged_steps.get(n, []))
+        steps = [st for st in merged_steps.get(n, []) if st["kind"] not in CLOSING_KINDS]
         noted: set[tuple[str, str]] = set()
         lookups: list[tuple[dict, bool]] = []
         lookup_at, lookup_findings, retypes = None, [], []
@@ -8331,6 +8564,11 @@ def build_plan(findings_doc: dict, *, model_id: str = "", statuses: tuple[str, .
                 steps.append({"finding": f["id"], "title": step_title(f, action), "kind": action.get("kind"),
                               "dry_run": cmd(c["dry_run"]), "apply": cmd(c["apply"]), "manual": c["manual"],
                               "risks": (f.get("risks") or []) if first else []})
+                if kind == "merge_attributes":
+                    old = str((action.get("args") or {}).get("remove") or "")
+                    steps[-1]["risks"] = list(steps[-1]["risks"]) + [
+                        f"SQL, dashboards and reports that use '{old}' break: it is gone after this step. The question "
+                        f"bank's SQL is rewritten by references in /verify-changes."]
                 if kind == "patch_model_object":
                     steps[-1]["object_kind"] = str((action.get("args") or {}).get("kind") or "")
                 if kind == "create_time_shift_metric":
@@ -8348,6 +8586,8 @@ def build_plan(findings_doc: dict, *, model_id: str = "", statuses: tuple[str, .
                 # a table reloaded by hand can lose attribute relationships: export before and after, stop if so
                 step.update(_reload_guards(python, mid, cmd, f"phase{n}_reload"))
             steps[lookup_at:lookup_at] = [step] + retypes
+        steps += [st for st in merged_steps.get(n, []) if st["kind"] in CLOSING_KINDS]
+        guarded = guard_structure(steps, n, python, mid, cmd, bundle, files, expected_changes(ordered, n, rels))
         before = ["Save a backup copy of the model before applying this phase."]
         if n == 3:
             before.append("For every attribute removed or replaced: list the derived metrics that filter on "
@@ -8380,6 +8620,13 @@ def build_plan(findings_doc: dict, *, model_id: str = "", statuses: tuple[str, .
         if not nothing:
             after.append({"what": "Re-certify the model (edits drop certification; MCP cannot see an uncertified "
                                   "model).", "command": cmd([python, BUILD_SCRIPT, "certify", "--object-id", mid])})
+        if guarded and any(a.get("confirm") for a in after):
+            # a Studio edit has re-chosen seven attributes' lookup tables with no message (2026-12-10)
+            last, diff = guarded
+            after += [{"what": "Export the model as the Studio publish left it (read only).",
+                       "command": cmd([python, BUILD_SCRIPT, "export-model", "--model-id", mid, "--out", last])},
+                      {"what": "Compare it with the model before this phase: a Studio save or publish can move lookup "
+                               "tables and drop relationships without saying so (read only).", "command": cmd(diff)}]
         tests = sorted({t for f in items for t in f.get("tests") or []})
         for kind, target in PHASED_KINDS.items():
             if n == target and merged[kind]:
@@ -8467,6 +8714,37 @@ def _reload_guards(python: str, mid: str, cmd: Callable, label: str, lookup_chan
     return {"guard_before": [cmd([python, BUILD_SCRIPT, "export-model", "--model-id", mid, "--out", b4])],
             "guard_after": [cmd([python, BUILD_SCRIPT, "export-model", "--model-id", mid, "--out", af]),
                             cmd(diff + (["--stop-on-lookup-change"] if lookup_changes else []))]}
+
+
+def guard_structure(steps: list[dict], phase: int, python: str, mid: str, cmd: Callable, bundle: str,
+                    files: dict[str, Any], expected: dict[str, list]) -> tuple[str, list[str]] | None:
+    """Export the model before a phase's first step that changes attributes or relationships and after its last, and stop
+    the script when something went that the plan didn't mean to change. A merge, a removal or a patch can take a
+    relationship or a lookup table with it (seen 2026-12-09), and only the exports show it. Steps done by hand count
+    in the phases about tables, types and attributes; what they do to lookups isn't known, so lookup changes are
+    then only listed. Returns (export file, diff command) for a last look after the Studio publish."""
+    def changes(st: dict) -> bool:
+        return needs_studio_publish(st) or (bool(st.get("manual")) and st.get("kind") == "manual" and phase in REPUBLISH_PHASES)
+
+    at = [i for i, st in enumerate(steps) if changes(st)]
+    if not any(needs_studio_publish(steps[i]) for i in at) and not (at and phase == MERGED_KINDS["wire_relationships"]):
+        return None
+    spec = bundle_path(bundle, EXPECTED_SPEC.format(phase=phase))
+    files[spec] = expected
+    before, after, last = (f"ignore/exports/{x}_phase{phase}.json" for x in ("before", "after", "after_studio"))
+    by_hand = any(steps[i].get("kind") == "manual" for i in at)
+
+    def diff(to: str) -> list[str]:
+        return [python, ASSESS_SCRIPT, "relationship-diff", "--before", before, "--after", to, "--expected", spec,
+                "--stop-on-type-change"] + ([] if by_hand else ["--stop-on-lookup-change"])
+
+    def export(to: str) -> list[str]:
+        return [python, BUILD_SCRIPT, "export-model", "--model-id", mid, "--out", to]
+
+    first_st, last_st = steps[at[0]], steps[at[-1]]
+    first_st["guard_before"] = [cmd(export(before))] + list(first_st.get("guard_before") or [])
+    last_st["guard_after"] = list(last_st.get("guard_after") or []) + [cmd(export(after)), cmd(diff(after))]
+    return last, diff(last)
 
 
 def unanswered_by_phase(findings: list[dict]) -> dict[int, list[str]]:
@@ -8971,6 +9249,8 @@ def build_parser() -> argparse.ArgumentParser:
                         "name); exits 1 when any was lost, with the actions that restore them")
     sp.add_argument("--before", required=True)
     sp.add_argument("--after", required=True)
+    sp.add_argument("--expected", help="what the plan meant to change (its specs/expected_phase_<n>.json): those changes "
+                    "are listed as planned and don't stop the script")
     sp.add_argument("--stop-on-lookup-change", action="store_true",
                     help="also exit 1 when an attribute's lookup table changed (after a type change, where none should)")
     sp.add_argument("--stop-on-type-change", action="store_true",
@@ -9394,7 +9674,8 @@ def _offline(args: argparse.Namespace) -> int:
                          indent=2))
         return 0
     if args.cmd == "relationship-diff":
-        res = relationship_diff(_load_json(args.before), _load_json(args.after))
+        res = relationship_diff(_load_json(args.before), _load_json(args.after),
+                                _load_json(args.expected) if args.expected else None)
         print(json.dumps(res, indent=2))
         stop = False
         if res["lost"]:
@@ -9402,6 +9683,15 @@ def _offline(args: argparse.Namespace) -> int:
                   + "; ".join(f"{r['parent']} -> {r['child']}" for r in res["lost"])
                   + ". Run /verify-changes: it proposes restoring them. Don't continue this phase.", file=sys.stderr)
             stop = True
+        if res["attributes_lost"]:
+            print(f"{'STOP' if args.expected else 'NOTE'}: {len(res['attributes_lost'])} attribute(s) gone that nothing "
+                  f"planned to remove: {', '.join(res['attributes_lost'][:20])}", file=sys.stderr)
+            stop = stop or bool(args.expected)
+        if res.get("settings_changed"):
+            print("NOTE: model setting(s) changed, which can change answers: " + "; ".join(
+                f"{x['setting']}: {x['before']} -> {x['after']}" for x in res["settings_changed"]), file=sys.stderr)
+        if res.get("not_applied"):
+            print("NOTE: planned but not in the model (a step skipped?): " + "; ".join(res["not_applied"]), file=sys.stderr)
         if res["type_changed"]:
             what = "; ".join(f"{r['parent']} -> {r['child']}: {r['before']} -> {r['after']}" for r in res["type_changed"])
             print(f"{'STOP' if args.stop_on_type_change else 'NOTE'}: {len(res['type_changed'])} relationship(s) changed "

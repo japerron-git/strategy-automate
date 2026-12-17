@@ -341,7 +341,8 @@ the start of phase 1, so the source is reloaded once. A new column comes from a 
 calendar parents of dates), a derived metric for calculations, and a derived attribute only when the user
 asks for one. Change a column's type before rewriting its values:
 `plan` reports a column with both. An empty column is described, not filled. Relationships are a
-`wire_relationships` action (one command in phase 3); `plan` writes the spec files its commands read
+`wire_relationships` action (one command in phase 3, after the phase's removals, merges and new attributes; `retype_from`
+changes the type of a declared one), a duplicate attribute a `merge_attributes` action (`remove`, `into`). `plan` writes the spec files its commands read
 (`files` in change_plan.json). Once-per-entity amounts and weighted averages on snapshot facts
 are `create_level_metric` and `create_weighted_average` actions. It writes `build_mosaic.py` commands for each action
 it knows (a `--dry-run` command and an apply command), manual steps otherwise. Each phase lists:
