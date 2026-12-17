@@ -23,7 +23,8 @@ from sourced research per assessment, never from this file.
 ## Relationship review
 
 `assess_model.py relationships` tests functional dependencies in the data: child → parent holds when
-`COUNT(DISTINCT child) = COUNT(DISTINCT child || parent)` (NULL kept as a value).
+`COUNT(DISTINCT child) = COUNT(DISTINCT child || parent)` (NULL kept as a value; with several facts on one fact's
+rows, `CASE WHEN "<anchor>" IS NOT NULL`: attributes of different facts in one query change each other's counts).
 
 | Result | Meaning | Typical recommendation |
 |---|---|---|
@@ -239,14 +240,38 @@ Aggregates of fact metrics run on the fact. So:
     same facts and entity tables in 13 queries (replay asks one key test per table per pass: 3 passes). On a
     second model (4 facts; two entity tables carrying metrics, each the lookup of a larger fact) the lookup rule
     alone missed 2 of 6 live reaches; with the relationships all agree but the one child.
+  - **Keys several tables hold** (verified live 2026-12-17, two tenants): `COUNT(DISTINCT key)` reads one table
+    Mosaic picks (details and the right shapes: `reference_mcp_tools.md`). `scope` counts each such key on every
+    metric table's rows (`COUNT(DISTINCT CASE WHEN "<anchor>" IS NOT NULL THEN key END)`, one query per table):
+    `table_counts`, `undercounted_keys`; `distinct_values` becomes the most any table holds, the bare count stays
+    as `distinct_alone`. From those counts: an entity table's key has one row per value (a category looked up on
+    the customers' table doesn't make that table a dimension, nor lead to its customers); a row id has one value
+    per row; the entity is the attribute that tells the most apart among those reaching more than half the facts
+    (share of facts x log of values), so a five-value department that reaches all of them doesn't beat the
+    customer. A period is the fact's own date, or one a calendar table keyed on it holds, never a date reached
+    through an entity (a customer's signup date isn't an order's period).
+  - **A declared parent with several values per child** (an order month declared above the customer):
+    `several_parents`. It reads `many_to_many` on the child's other facts: each group is right, the groups
+    overlap. Often meant, because the relationship is what makes a filter on it reach those facts, so it is
+    reported, not proposed for removal. With the counts, reach agreed with 385 of 390 live groupings on one model
+    with 8 metric tables (321 before).
+  - **Filtering one fact by another's attribute:** an event's type doesn't filter another fact's metrics even when
+    both hold the customer (the full total comes back), while grouping works. A `many_to_many` relationship to the
+    shared key, on the attribute's own table, makes the filter keep the customers with any such row (right on two
+    tenants; written by the command and published on one, 2026-12-17: ignored before, right after, equal to a join of the
+    two lists, all totals unchanged, and ignored again once removed). `export_checks.filters_through_shared_key`; `probe` tries one per table and raises
+    `J-through-key-<table>`. Time attributes on a date used this way stop its filter (one tenant).
+  - **A CASE on such an attribute beside another metric** (`SUM(m), COUNT(DISTINCT CASE WHEN "<event date>" ...)`)
+    repeated the metric on one tenant (8,682 for 6,840) and not on the other: `probe` tries it
+    (`inflated_beside_case`).
   - **No formulas from the connector:** some models' `get_semantics` lists metrics without formulas, and then
     there is no anchor and no fact table. `scope --model-export` fills each missing formula from the export in the
     connector's shape (a fact metric `sum(TABLE.COLUMN)`; a derived one `Sum({Metric})`, `Count(Order (ID))`):
     identical to the connector's on all 34 metrics of a model that shows them. The connector names a metric
     `x_1` when an attribute is also `x`. Without the export, scope's notes say `no_formulas`.
   - **Per-fact scope:** `facts` (table, anchor, rows, metrics, the dates that reach it, its period, its row id),
-    `dimension_tables` and `entity` (an attribute reaching the most facts, then one that looks like an
-    identifier, then the most values; never a row id, a date or a fraction). A fact's row id is an attribute
+    `dimension_tables` (each with its own anchor and period) and `entity` (see "Keys several tables hold"; never
+    a row id, a date or a fraction). A fact's row id is an attribute
     with one value per row that reaches it, on its own table first: a header fact's id (an application) also
     reaches the facts that join to it. Its period prefers its own date (mapped on its table, or named like it
     without the export) over one it reaches through another table, after the period-name preference. `relationships` uses that entity
@@ -371,7 +396,13 @@ Resolved:
   `relationship-diff`, which stops the script when a
   relationship was lost and lists the actions that restore it, or when one changed type
   (`--stop-on-type-change`). It also lists status changes (`relationshipStatus`: Mosaic marks a relationship
-  `invalid` at the next Studio publish; an export taken right after a REST write has none).
+  `invalid` at the next Studio publish; an export taken right after a REST write has none), model settings that can
+  change answers (outer joins, serve mode, sampling) and a pair declared on several tables that lost one of them.
+- *Relationships Mosaic marks invalid* are in scope.json (`export_checks.invalid_relationships`, with
+  `movable_lookups`: attributes whose lookup table Strategy picks itself, and `settings`) and become one finding,
+  `R-invalid-relationships`, from `probe` or `join-paths`. It proposes many_to_many, never a removal: such a
+  relationship (a date or a status over a customer) still carries filters to other tables (live 2026-12-09), and
+  one retyped in Studio lost the flag at the next publish.
 - *Which export and scope each output used:* `lookups`, `join-paths`, `probe` and `roles` record
   `sources` (file name and a short hash); the workbook shows them, warns when outputs were made from
   different exports, and marks a lookup "out of date" when its table is no longer in the model.
@@ -450,9 +481,9 @@ Resolved:
 - *An outer aggregate over a subquery that groups attributes alone misreads* (verified live 2026-11-21, both
   tenants): `SELECT COUNT(*) FROM (SELECT a FROM m GROUP BY 1) t` read 1 on one tenant and the fact's row count
   on the other (the attribute had 10 and 5 values); `COUNT(v)` in the same query was right on one and not the
-  other. With `ORDER BY 1 LIMIT n` in the subquery both read right, as did a subquery with a metric in it
-  (`... HAVING COUNT(<anchor>) > 0`, the probe's entity count) and `COUNT(DISTINCT a)` (every value the attribute
-  lists, lookup-only ones included). `check --bank` warns (`attribute_subquery_lint`). `probe` relies on the
+  other. With `ORDER BY 1 LIMIT n` in the subquery both read right when the column is read as it is, as did a subquery with a metric in it
+  (`... HAVING COUNT(<anchor>) > 0`, the probe's entity count) and `COUNT(DISTINCT a)` for an
+  attribute one table holds (a key several tables hold counts one of them: "Keys several tables hold"). `check --bank` warns (`attribute_subquery_lint`). `probe` relies on the
   barrier: each attribute check is one row (groups, values with rows, rows kept) and the values are listed only
   when the counts show listed values without fact rows (item 32; same results as the stored lists on the
   other tenant's test model: 10 listed / 6 with rows / all rows kept, filtered and partner shapes too). Not yet
@@ -460,6 +491,17 @@ Resolved:
   the attributes the one-row checks flag, lost rows or lookup-only values, first; then clean ones in probe
   order) and records agreement and the sample under `cross_check`. The plugin runs it at full depth until a run
   agrees, ideally on an attribute with lost rows; then drop it there.
+- *An attribute computed on, with no metric beside it, is read from one table* (live 2026-12-17). `SELECT
+  CAST(a AS VARCHAR) ... GROUP BY 1` (also DISTINCT, UPPER, `||`, and inside a subquery with ORDER BY ... LIMIT) listed
+  347 of a date's 365 values and 972 of 1,495 keys on the GA tenant, with no error: the values of one table, as
+  `COUNT(DISTINCT a)` does. The bare column and `CASE WHEN a IS NOT NULL THEN CAST(a AS VARCHAR) END` list all of them.
+  On the beta tenant the CAST listed all, but counting over it failed for a time attribute's form ("Table with name
+  ... does not exist"); the CASE worked there too. `attribute_text()` writes that CASE for every list the engine asks
+  (scope's sample values, probe's lookup-only values). Before, probe could not see lookup-only values on the GA tenant.
+- *Long lists stay out of the replies.* Probe names values without fact rows only for an attribute with at most
+  `LISTED_VALUES_MAX` values; past that it gives the count (an entity key had 110,289, 2026-12-17). A fact's own period
+  with more than `PERIOD_GROUPS_MAX` values isn't grouped by. Ask the beta tenant for a few queries at a time: 22 at once
+  timed out on half, and each answered alone.
 - *The connector lags a publish* (seen 2026-11-20): right after a publish or certify, a column get_semantics
   lists (new time attributes' `<date> (month)__id`, then `month__id`) failed with MOSAIC_SQL_COLUMN_NOT_FOUND
   for about a minute, then worked as a bare column, in WHERE and in GROUP BY. Re-ask such a query once after a
@@ -551,7 +593,27 @@ model probably cannot answer.
   `sql_history`. Grading against the previous round reports `answerability`: questions that could not
   run before and now do (`newly_runnable`), paths that got simpler (`simpler_path`, e.g. expert SQL →
   governed metric) and the count answered by governed metrics before and after. Answerability gained is
-  a better progress signal than the pass rate alone.
+  a better progress signal than the pass rate alone. `--key`, `--measures` and `--metrics` change the question's
+  columns with its SQL; without `--metrics` the list becomes the model's metrics the new SQL reads.
+- **Adding and rewording questions:** `question-add --from new.json --reason ...` appends questions (the next free id
+  when one has none, the round and reason under `added`) and refuses all of them when one is wrong or already asked.
+  `question-edit --id Q1 --text ...`, or `--edits edits.json` for several or for other fields (level, key, expected
+  value...), with `--reason-kind wording|as_of|definition|decision|error` and a reason, keeps the earlier values in
+  `question_history` and lists the SQL and best answers written for the old wording under `review`. In `grade
+  --previous`, a verdict that moved with its question carries `edited`, so it isn't read as the model's doing.
+- **Tests-only rounds:** `run --only Q1,Q2 --out results.json`, then `grade --results results.json --carry
+  <last round's results.json>` (repeatable, newest first). Carried answers keep their verdict and say where they come
+  from (`carried_from`), but count in no cost, change or regression of this round, and say nothing about a model that
+  changed since; one whose SQL changed isn't carried (`not_run`). `summary.run` says what was run.
+- **The answer path comes from the SQL** (`sql_path`): `governed_metric` reads the model's metrics as they are, grouped or
+  not; a filter, CASE, arithmetic or row count makes it `simple_sql`; a subquery, CTE, join or window `expert_sql`.
+  `question-sql` sets it when `--path` isn't given, `grade` adds it per question (`sql_path`) and counts coverage and
+  answerability from it, `check --bank --scope` lists the labels that differ, and `question-edit --paths-from-sql` corrects
+  them. On one bank 120 of 285 labels differed, which hid that new metrics took governed answers from 119 to 145 of 268.
+- **What governed metrics cost and give:** `summary.coverage` holds the share of answerable questions a governed metric
+  answers and the size of the model's description (every analyst session reads it), with the previous round's; with
+  `grade --scope`, also how many of the model's metrics the questions read, those only other metrics use, and the
+  unused ones.
 - **Probes** (`assess_model.py probe`): automatic checks that compare query shapes, because the common
   defects only show in some (two live rounds on one model: a probe that tested each object alone and
   unfiltered, or filtered on the period value, or read metrics through CAST, missed the defects).
@@ -685,7 +747,8 @@ each round (assessment and every verification) tests two outcomes:
   nothing. Grouping alone misses a filter that is ignored when the attribute isn't selected (seen live:
   a flag filter returning a count unrelated to its group), so each attribute is also filtered on its
   smallest value and the count compared with that value's group. Every attribute is tested, by its key
-  form when it has several forms; one mapped directly to a fact table can't cross-join it, but its filter
+  form when it has several forms. When scope took reach from the export, only the filter tests are asked, not
+  every join (`reach_from_export`). One mapped directly to a fact table can't cross-join it, but its filter
   is still tested. Verified live: a filter is dropped when the attribute has no parent-child
   relationship to the attribute its table joins the fact through (grouping still works through the
   shared column). Numbers come back with thousands separators ("201,812"), so filter values lose them.
@@ -742,6 +805,7 @@ a title and a location, not a URL; keep the documents themselves out of the repo
                              "tolerance": 1e-6},
                 "use_case": "U1", "domain_claims": ["D1"]}]}
 ```
+Written by the commands: `added`, `question_history`, `sql_history`, `best_answer.history`.
 Result column names in `key` / `measures` must match the SQL aliases.
 `check --bank` warns when a level's share is off `target_mix` by more than 5 points, or by more than one
 question's share in a bank under 20 questions (a quick assessment can't round closer).
@@ -902,8 +966,20 @@ label column is listed as an attribute that no metric filters on.
   relationship_table, type}`, type one_to_many | many_to_many | one_to_one; `relationship_table` is
   optional: the command uses the one table both attributes read, preferring the parent's lookup table, and
   says which it chose) declares parent-child
-  relationships. `plan` merges them into one `build_mosaic.py wire-relationships` command at the start of
-  phase 3 and ships its hints file as `specs/relationships.json`.
+  relationships. `plan` merges them into one `build_mosaic.py wire-relationships` command in phase 3 and ships its
+  hints file as `specs/relationships.json`. It runs after the findings' own steps of that phase, so a relationship
+  can use an attribute, a column or a merge made there, or replace one removed there; time attributes come last.
+  `retype_from` (the type declared now) changes the type of a relationship in place.
+- **`merge_attributes`** (`remove`, `into`, `accept_loss`): folds a duplicate attribute into another
+  (`build_mosaic.py merge-attributes --merge`): columns and relationships move, then it is deleted. Don't plan its
+  relationships again. The dry run fails, and the script offers to skip, when something can't move. `plan` refuses
+  another step that still names the removed attribute, and `references --findings` rewrites the bank to the kept one.
+- **What a phase meant to change.** Every phase that changes attributes, relationships or lookups (steps by hand in
+  phase 3 included) exports the model before its first such step and after its last, and compares the two with
+  `relationship-diff --expected specs/expected_phase_<n>.json`: planned merges, removals, additions, new types and patched
+  lookups are listed as planned; any other lost relationship or attribute, changed type or moved lookup table stops the
+  script before the republish. A planned change the model doesn't show (a skipped step) is a note. The script offers
+  the same comparison again after the Studio publish, because a save in Studio can move lookup tables silently.
 - **`rename_describe`** (`items`: `{object_type: attribute | fact_metric, current_name, new_name,
   description}`, descriptions at most 250 characters): `plan` merges every item into one
   `build_mosaic.py rename-describe` command in phase 6 and ships its spec as `specs/rename_describe.json`.

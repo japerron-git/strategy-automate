@@ -86,8 +86,10 @@ that reach it, its period, its row id), `dimension_tables` (tables that carry a 
 entity: not anchors), `reach` (per attribute and fact: reaches, not_reached, cross_join, many_to_many,
 no_path) and `entity` (an attribute that reaches the most facts, never a row id). Reach comes from the
 model export (`--model-export`, offline) or, without it, from one query per fact and attribute (`--no-reach`
-skips them). `relationships`, `roles`, `probe` and `join-paths` read them: each attribute and metric is checked
-against a fact it reaches. See "Models with several fact tables" in the memory note.
+skips them; more than 60 wait for the export, or for `--ask-reach`: `notes.reach_not_asked`). `relationships`, `roles`, `probe` and `join-paths` read them: each attribute and metric is checked
+against a fact it reaches. Keys several tables hold are counted on each table (`table_counts`; a few queries,
+in replay one or two more passes): `undercounted_keys` lists those `COUNT(DISTINCT ...)` reads low, `several_parents`
+the declared parents with several values per child. See "Models with several fact tables" in the memory note.
 
 `scope` also writes a **maturity estimate** (M0 raw build → M4 analyst-ready) from names,
 descriptions, formulas and profiles: default names, metrics that look like attributes (IDs or codes
@@ -197,8 +199,9 @@ none. Its findings need the user's answer
 After any change to the model, also run `references --old-scope <previous scope.json> --scope scope.json
 --bank question_bank.json [--model-export ...] [--old-model-export ...] --apply --round <N>`: it finds
 names saved SQL uses that the model no longer has (a form added makes `attr` answer as `attr__id`; a
-renamed object keeps its export id), rewrites question, best-answer and expected SQL where one name
-replaces it (reason kind `model_change`, history kept), and proposes a finding for the rest.
+renamed object keeps its export id; a merged attribute became another, with `--findings`), rewrites question,
+best-answer and expected SQL where one name replaces it (reason kind `model_change`, history kept), with the
+question's key, result columns and saved rows, and proposes a finding for the rest.
 
 ### 1c. Lookup tables → `lookups.json` and CSV templates
 
@@ -282,6 +285,9 @@ Expected values, strongest first:
 3. **Raw-column SQL on the same model** (`expected.source: same_model_sql`) — checks consistency
    only (a governed metric vs its own columns); never call it proof of correctness.
 
+Add or reword questions later with `question-add` and `question-edit` (they keep the reason and the earlier wording),
+never by editing the file.
+
 `assess_model.py check --bank question_bank.json` validates ids, levels, paths, and reports the
 level mix against the target.
 
@@ -295,7 +301,7 @@ python3 assess_model.py grade --bank question_bank.json --results results.json -
 `run` executes every question through the MCP `query` tool and records rows, timing and errors.
 `grade` compares rows with expected values (the comparison engine of
 `skills/build-mosaic-model/scripts/strategy_validate_models.py`) and summarizes by level, path and
-use case.
+use case. To re-run some questions only: `run --only <ids>`, then `grade --carry <earlier results.json>`.
 Then review each question by hand for the parts a script cannot judge:
 
 - **Correct?** — pass / fail / error / ungraded (no expected value).
@@ -339,7 +345,8 @@ the start of phase 1, so the source is reloaded once. A new column comes from a 
 calendar parents of dates), a derived metric for calculations, and a derived attribute only when the user
 asks for one. Change a column's type before rewriting its values:
 `plan` reports a column with both. An empty column is described, not filled. Relationships are a
-`wire_relationships` action (one command in phase 3); `plan` writes the spec files its commands read
+`wire_relationships` action (one command in phase 3, after the phase's removals, merges and new attributes; `retype_from`
+changes the type of a declared one), a duplicate attribute a `merge_attributes` action (`remove`, `into`). `plan` writes the spec files its commands read
 (`files` in change_plan.json). Once-per-entity amounts and weighted averages on snapshot facts
 are `create_level_metric` and `create_weighted_average` actions. It writes `build_mosaic.py` commands for each action
 it knows (a `--dry-run` command and an apply command), manual steps otherwise. Each phase lists:
@@ -371,8 +378,8 @@ re-run exposed. The updated `findings.json` is the record for the next round.
 - Read-only until a change plan is approved; every write goes through `build-mosaic-model`.
 - Never present unsourced industry knowledge as fact.
 - Prefer governed metrics in question SQL; when a question needs raw SQL, that is evidence.
-- Avoid SQL shapes that change answers (`COUNT(DISTINCT CASE …)` next to metrics, filters inside
-  subqueries, `COUNT(*)`) — `memory/reference_mcp_tools.md`.
+- Avoid SQL shapes that change answers (`COUNT(DISTINCT CASE …)` next to metrics, `COUNT(DISTINCT <key>)` of a
+  key several tables hold, filters inside subqueries, `COUNT(*)`) — `memory/reference_mcp_tools.md`.
 - Keep tenant data, model names and results out of durable repo files; working files stay local.
 - Keep each question's SQL bounded (`LIMIT`, filters) on large models.
 

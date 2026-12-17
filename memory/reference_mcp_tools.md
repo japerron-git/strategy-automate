@@ -19,7 +19,15 @@ type: reference
   - Filters inside a subquery can be dropped silently; select the filter columns inside the subquery and filter
     in the outer `WHERE`. A join of two filtered subqueries returned too few rows with no error.
   - A group with no rows for any metric on the query is absent from the result (add an entity-count metric).
-  - `COUNT(*)` gave wrong values with some groupings; use a count metric or `COUNT(DISTINCT <key>)`.
+  - `COUNT(*)` gave wrong values with some groupings; use a governed count metric.
+  - **`COUNT(DISTINCT <key>)` counts the key in one table Mosaic picks** when several tables hold it (verified
+    2026-12-17 on two tenants: 972 of 1,495 and 6,840 of 110,289, no error). The key's lookup table doesn't decide
+    it, and a metric beside it, a filter on the key's own attributes or a GROUP BY don't change it; a filter on an
+    attribute only another fact holds does. Use a governed count guided by a fact metric (`create-conditional-metric
+    --count-attribute <key> --base-metric <metric>`), or name the fact in the query: `COUNT(DISTINCT CASE WHEN
+    "<a fact metric>" IS NOT NULL THEN "<key>" END)` (right on both, several per query). A key one table holds counts
+    right. On one tenant listing it through a function (`CAST`, `UPPER`, `||`) with no metric beside it does the same:
+    select the bare column, or `CASE WHEN "<key>" IS NOT NULL THEN CAST("<key>" AS VARCHAR) END` (2026-12-17).
 - **Form column names** (verified 2026-11-17/18, two tenants): `get_semantics` lists `<attribute>__<form>`, an
   alias the connector translates to the engine's `<attribute> (<form>)` everywhere except a GROUP BY written by name
   after its first item (MOSAIC_SQL_COLUMN_NOT_FOUND). `SHOW COLUMNS FROM "<model>"` through `query` lists the

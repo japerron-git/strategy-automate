@@ -23,6 +23,8 @@ Invoke directly; reads tenant defaults from env and signs in through `strategy_a
 - `describe-tables --source instanceId:namespace:table ...` — describe many warehouse tables in one sign-in (never loop `describe-table`).
 - `kill-sessions [--project P] [--idle-minutes N] [--yes]` — list your open Intelligence Server connections (user-connection monitor, all pages) and disconnect them with `--yes`; idle time keeps the UTC offset; `--yes` is refused when your login name can't be read; needs a monitoring privilege.
 - `release-locks` — release stuck Modeling Service changesets owned by you (owner checked with `GET /api/model/schema/lock`; this run's own changesets are never released; `DELETE /api/model/schema/lock` as the fallback).
+- `export-model` keeps a file that is already at `--out`, renamed with its time: a phase script run again after it stopped
+  half-way would otherwise overwrite the only export from before the change.
 - `search-objects --name NAME [--type N] [--subtype N]` — Quick Search wrapper for object IDs.
 - `get-model-object --kind attribute|fact_metric|legacy_attribute|... --model-id M --object-id O --show-expression-as tokens` — read Mosaic-contained or classic schema object definitions.
 
@@ -48,7 +50,7 @@ Invoke directly; reads tenant defaults from env and signs in through `strategy_a
 **Individual lifecycle ops (operate on existing models):**
 - `set-serve-mode --model-id M --mode {connect_live|in_memory|off_memory}`
 - `publish --model-id M [--skip-classify] [--poll-seconds N]` — for in-memory Mosaic models. `--skip-classify` bypasses the `GET /api/objects/{id}?type=3` surface check when you already know the target is a Mosaic model (e.g. chained right after `build`); saves one project-scoped call against the session cap. See `feedback_build_mosaic_session_leak.md`.
-- `merge-attributes` — conform differently-named FK columns by merging a child attribute's expressions into the parent (`feedback_mosaic_relationship_wiring.md`).
+- `merge-attributes` — conform differently-named FK columns, or fold a duplicate attribute into another (`--merge 'Removed -> Kept'`): all its columns and relationships move, then it is deleted; refuses what would be lost without `--accept-loss` (`feedback_mosaic_relationship_wiring.md`).
 - `validate-topology --model-id M` — structural join-graph check (isolated tables, missing join paths).
 - `wire-relationships --model-id M --hints <file.json|yaml> [--dry-run]` — post-build relationship writer with step-3 (self-reference) + step-5 (relationship_table prerequisite) validation. Skips PUTs that would trip `8004ccdb` or `8004ccc7`; issues only the ones that will succeed, in one changeset. See `feedback_mosaic_relationship_wiring.md` for the hint-file schema.
 - `refresh --model-id M [--refresh-type replace|add|update|upsert|incremental] [--poll-seconds N]` — re-publish through the verified publish path with that refresh policy on every table (`incremental` = upsert; default replace).

@@ -16,6 +16,7 @@ import re
 import sys
 import tempfile
 import unittest
+import unittest.mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "skills", "strategy-model-assessment", "scripts"))
@@ -158,7 +159,9 @@ def _structured(source="export"):
 class FactTableTests(unittest.TestCase):
     def test_export_tells_a_table_that_describes_an_entity_from_a_fact(self):
         scope, runner = _structured("export")
-        self.assertEqual(runner.calls, [])                       # the export answers everything
+        # the export answers everything but the keys several tables hold: one count per metric table
+        self.assertEqual(len(runner.calls), 3)
+        self.assertTrue(all(q.startswith("SELECT COUNT(DISTINCT CASE WHEN ") for q in runner.calls))
         self.assertEqual([f["table"] for f in scope["facts"]], ["orders", "returns"])
         self.assertEqual([(d["table"], d["key"], d["reached_by"]) for d in scope["dimension_tables"]],
                          [("stores", "store id", "orders")])
@@ -271,7 +274,7 @@ class ScopeCommandTests(unittest.TestCase):
                 scope = json.load(f)
             self.assertEqual(scope["sources"]["export"]["file"], "export.json")
             self.assertEqual(am.reach_of(scope, "return reason", "orders"), "not_reached")
-            self.assertEqual(len(runner.calls), 1)   # the anchor counts only
+            self.assertEqual(len(runner.calls), 4)   # the anchor counts, then the shared keys on each metric table
 
 
 class RelationshipReachTests(unittest.TestCase):
@@ -387,6 +390,12 @@ class ProbeTests(unittest.TestCase):
         self.assertNotIn("anchor", attrs["channel"])               # the model's anchor
         self.assertIn("filtered", attrs["return reason"].get("not_asked", {}))   # the order date doesn't reach returns
         self.assertFalse(any('"return reason"' in q and 'COUNT("order lines")' in q for q in runner.calls))
+
+    def test_a_facts_own_long_period_is_not_grouped_by(self):
+        with unittest.mock.patch.object(am, "PERIOD_GROUPS_MAX", 0):
+            out, runner = self._probe(attributes=[], metrics=["returned units"], calendar_filters=False)
+        self.assertIsNone(out["metrics"][0]["grouped_by"]["period"])
+        self.assertFalse(any(q.startswith('SELECT CAST("return date" AS VARCHAR) AS g') for q in runner.calls))
 
     def test_metrics_use_their_own_fact_and_only_reaching_groupings(self):
         out, runner = self._probe(attributes=[], calendar_filters=False)
