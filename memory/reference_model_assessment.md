@@ -258,7 +258,8 @@ Aggregates of fact metrics run on the fact. So:
   - **Filtering one fact by another's attribute:** an event's type doesn't filter another fact's metrics even when
     both hold the customer (the full total comes back), while grouping works. A `many_to_many` relationship to the
     shared key, on the attribute's own table, makes the filter keep the customers with any such row (right on two
-    tenants). `export_checks.filters_through_shared_key`; `probe` tries one per table and raises
+    tenants; written by the command and published on one, 2026-12-17: ignored before, right after, equal to a join of the
+    two lists, all totals unchanged, and ignored again once removed). `export_checks.filters_through_shared_key`; `probe` tries one per table and raises
     `J-through-key-<table>`. Time attributes on a date used this way stop its filter (one tenant).
   - **A CASE on such an attribute beside another metric** (`SUM(m), COUNT(DISTINCT CASE WHEN "<event date>" ...)`)
     repeated the metric on one tenant (8,682 for 6,840) and not on the other: `probe` tries it

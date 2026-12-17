@@ -251,8 +251,10 @@ Always tell the helper how to sign in per tenant: `MSTR_AUTH_METHOD` (`sso` for 
 - Strategy can also mark relationships `relationshipStatus: invalid` (seen: a time-varying attribute such
   as a period or a status declared as a parent of the entity); `join-paths` and `probe` report them
   (from the export) as one finding that proposes many_to_many, not a removal: an invalid relationship still carries filters
-  (live 2026-12-09). `build_mosaic.py remove-relationships` (each child's list PUT back without them) is not yet run
-  live by the command. Removing one by hand (period → entity,
+  (live 2026-12-09). Declared many_to_many by the command (`retype_from`), one lost the mark and its filter read the
+  same; declared one_to_many again it read valid right after the REST write and invalid after the Studio publish, so
+  judge the mark only on an export from after that publish (live 2026-12-17). `build_mosaic.py remove-relationships`
+  (each child's list PUT back without them) took out the one named and kept the other 27 (live, same day). Removing one by hand (period → entity,
   2026-11-15) did **not** fix the "Metric Data Redundancy Reduction" publish failure: an invalid
   relationship is a modelling defect, but the publish failure was the source/wrangle type mismatch above.
 - **A Studio data source edit discards wrangle-only types (seen 2026-11-15).** Proceeding through a table's
