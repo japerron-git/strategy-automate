@@ -15,6 +15,7 @@ import tempfile
 import types
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "skills", "build-mosaic-model", "scripts"))
@@ -471,6 +472,261 @@ class ExportStatusTests(unittest.TestCase):
         doc = {"findings": [f]}
         self.assertEqual(am.resolved_findings(doc, [], None)["not_checked"], [f["id"]])     # no export: can't tell
         self.assertEqual(am.resolved_findings(doc, [], [])["resolved"], [f["id"]])
+
+
+def question(qid, sql, **k):
+    return {"id": qid, "level": 2, "area": "Sales", "question": f"text of {qid}", "sql": sql, "expected_path": "simple_sql",
+            "key": ["region"], "measures": ["s"], "expected": {"source": "none"}, **k}
+
+
+def scope_of(*attributes, metrics=("sales",)):
+    return {"attributes": [{"name": a, "type": "varchar"} for a in attributes],
+            "metrics": [{"name": m, "formula": f} for m, f in (x if isinstance(x, tuple) else (x, "") for x in metrics)]}
+
+
+MERGED = am.reference_changes(scope_of("region", "region (1)"), scope_of("region"), renames=am.approved_renames(
+    {"findings": [finding("F2", "attribute", [MERGE])]}))
+
+
+class ReferencesTests(unittest.TestCase):
+    """Item 133: the question's key, its result columns and its saved rows follow the name, not only its SQL."""
+
+    OLD_SQL = 'SELECT "region (1)", SUM("sales") AS s FROM {{MODEL}} GROUP BY 1'
+
+    def test_a_merge_is_told_from_a_dropped_form(self):
+        (c,) = MERGED
+        self.assertEqual((c["replacement"], c["how"], c["joined"]),
+                         ("region", "the attribute it was merged into (F2, findings.json)", True))
+
+    def test_key_aliases_and_rows_follow(self):
+        q = question("Q1", self.OLD_SQL, key=["region (1)"], expected={"source": "inline", "rows": [{"region (1)": "N", "s": 1}]},
+                     best_answer={"sql": 'SELECT r AS "region (1)", SUM(x) AS s FROM (SELECT "store region" AS r, "sales" AS x '
+                                         'FROM {{MODEL}}) t GROUP BY 1'})
+        bank = {"model": "m", "questions": [q]}
+        out = am.apply_reference_changes(bank, MERGED, round_no=2, apply=True)
+        self.assertEqual(out["unresolved"], [])
+        self.assertEqual(q["key"], ["region"])
+        self.assertEqual(q["expected"]["rows"], [{"region": "N", "s": 1}])
+        self.assertIn('r AS "region"', q["best_answer"]["sql"])
+        self.assertEqual(am.bank_column_lint(q), [])
+        (h,) = q["question_history"]
+        self.assertEqual((h["key"], h["until_round"], h["reason_kind"]), (["region (1)"], 2, "model_change"))
+        self.assertEqual([c["question"] for c in out["carried"]], ["Q1"])
+
+    def test_a_best_answer_that_became_the_question_needs_a_person(self):
+        q = question("Q1", self.OLD_SQL, key=["region (1)"], best_answer={
+            "sql": 'SELECT "region" AS "region (1)", SUM("sales") AS s FROM {{MODEL}} GROUP BY 1'})
+        out = am.apply_reference_changes({"model": "m", "questions": [q]}, MERGED, apply=True)
+        (u,) = out["unresolved"]
+        self.assertEqual((u["where"], u["name"]), ("best_answer", "region (1)"))
+        self.assertIn("independent of the question's own SQL", u["why"])
+        self.assertEqual(q["key"], ["region"])
+
+    def test_sql_that_used_both_names_is_flagged(self):
+        q = question("Q1", 'SELECT "region", SUM("sales") AS s FROM {{MODEL}} WHERE "region (1)" = \'N\' GROUP BY 1')
+        out = am.apply_reference_changes({"model": "m", "questions": [q]}, MERGED)
+        self.assertIn("the two are one attribute now", out["unresolved"][0]["why"])
+        plain = am.reference_changes(scope_of("region"), scope_of("sales region"), renames={"region": ("sales region", "F1")})
+        self.assertNotIn("joined", plain[0])
+
+    def test_an_alias_the_key_does_not_name_stays(self):
+        q = question("Q1", 'SELECT "area" AS "region (1)", SUM("sales") AS s FROM {{MODEL}} GROUP BY 1', key=["x"])
+        am.apply_reference_changes({"model": "m", "questions": [q]}, MERGED, apply=True)
+        self.assertIn('AS "region (1)"', q["sql"])
+
+    def test_bare_aliases_follow_once(self):
+        sql = 'SELECT "area" AS region, SUM("sales") AS s FROM {{MODEL}} GROUP BY region ORDER BY region'
+        out, done, left = am.replace_identifier(sql, "region", "territory", aliases=True)
+        self.assertEqual((out.count('"territory"'), done, left), (3, 3, 0))
+        self.assertEqual(am.replace_identifier(sql, "region", "my region name", aliases=True)[1], 3)
+        # the word inside another quoted name is neither a mention nor rewritten
+        self.assertEqual(am.replace_identifier('SELECT SUM("all region sales") FROM t', "region", "x"),
+                         ('SELECT SUM("all region sales") FROM t', 0, 0))
+
+
+class QuestionCommandTests(unittest.TestCase):
+    """Items 110, 136, 133: the bank is added to and edited by command, with the earlier text and the reason kept."""
+
+    def setUp(self):
+        self.bank = {"model": "m", "questions": [question("Q009", 'SELECT "region", SUM("sales") AS s FROM {{MODEL}} GROUP BY 1',
+                                                          best_answer={"sql": "SELECT 1"})]}
+
+    def test_add_numbers_records_and_warns(self):
+        new = [{k: v for k, v in question("x", 'SELECT "region", SUM("sales") AS s FROM {{MODEL}} GROUP BY 1',
+                                          question=f"another {i}").items() if k != "id"} for i in (1, 2)]
+        out = am.add_questions(self.bank, new, reason="no question without a filter", round_no=2)
+        self.assertEqual((out["ok"], out["added"], out["questions"]), (True, ["Q010", "Q011"], 3))
+        self.assertEqual(self.bank["questions"][1]["added"], {"round": 2, "reason": "no question without a filter"})
+        self.assertIn("no best answer and no expected value", out["warnings"][-1])
+
+    def test_add_refuses_all_when_one_is_wrong(self):
+        good = {**question("Q1", "SELECT 1 FROM {{MODEL}}"), "question": "new"}
+        for bad, why in (({**good, "id": "Q009"}, "already in the bank"), ({**good, "level": 9}, "level must be 1-5"),
+                         ({**good, "question": " Text of  Q009 "}, "already asks this (Q009)")):
+            out = am.add_questions(self.bank, [good, {**bad, "id": bad["id"] if bad["id"] != "Q1" else "Q2"}], reason="r")
+            self.assertFalse(out["ok"])
+            self.assertIn(why, " ".join(out["problems"]))
+            self.assertEqual(len(self.bank["questions"]), 1)
+        self.assertFalse(am.add_questions(self.bank, good, reason=" ")["ok"])
+
+    def test_edit_keeps_the_old_text_and_says_what_to_review(self):
+        out = am.edit_questions(self.bank, {"Q009": "sales by region as of 31 October"}, reason_kind="as_of",
+                                reason="the data date", round_no=1)
+        self.assertEqual(out["review"], {"Q009": ["sql", "best_answer"]})
+        (h,) = self.bank["questions"][0]["question_history"]
+        self.assertEqual((h["question"], h["until_round"], h["reason"]), ("text of Q009", 1, "the data date"))
+        out = am.edit_questions(self.bank, {"Q009": {"level": 3}}, reason_kind="wording", reason="r")
+        self.assertNotIn("review", out)
+
+    def test_edit_refuses(self):
+        for edits, why in (({"Q1": "x"}, "unknown question Q1"), ({"Q009": {"sql": "x"}}, "can't set sql here"),
+                           ({"Q009": "text of Q009"}, "nothing changes"), ({"Q009": {"level": 7}}, "level must be 1-5"), ({}, "no edits")):
+            out = am.edit_questions(self.bank, edits, reason_kind="wording", reason="r")
+            self.assertIn(why, " ".join(out["problems"]))
+        self.assertNotIn("question_history", self.bank["questions"][0])
+
+    def test_question_sql_takes_the_columns_and_finds_the_metrics(self):
+        out = am.set_question_sql(self.bank, "Q009", sql='SELECT "store", SUM("net sales") AS s FROM {{MODEL}} GROUP BY 1',
+                                  reason_kind="new_object", reason="net sales added", model_metrics=["sales", "Net Sales"])
+        q = self.bank["questions"][0]
+        self.assertEqual(q["metrics"], ["Net Sales"])
+        self.assertIn("outputs no column 'region'", out["warnings"][0])
+        out = am.set_question_sql(self.bank, "Q009", sql='SELECT "store", SUM("net sales") AS n FROM {{MODEL}} GROUP BY 1',
+                                  reason_kind="decision", reason="r", columns={"key": ["store"], "measures": ["n"]})
+        self.assertFalse([w for w in out["warnings"] if w.startswith("sql:")])      # the best answer still has the old ones
+        self.assertEqual((q["key"], q["measures"]), (["store"], ["n"]))
+
+    def test_the_commands_write_the_bank_only_when_they_succeed(self):
+        with tempfile.TemporaryDirectory() as d:
+            bank, new = os.path.join(d, "bank.json"), os.path.join(d, "new.json")
+            for path, doc in ((bank, self.bank), (new, {"questions": [{**question("", "SELECT 1 FROM {{MODEL}}"),
+                                                                      "id": "Q020"}]})):
+                with open(path, "w", encoding="utf-8") as f:
+                    json.dump(doc, f)
+
+            def run(*argv):
+                with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                    return am.main([*argv, "--bank", bank])
+            self.assertEqual(run("question-add", "--from", new, "--reason", "r"), 0)
+            self.assertEqual(run("question-add", "--from", new, "--reason", "r"), 2)
+            self.assertEqual(run("question-edit", "--id", "Q020", "--text", "t", "--reason-kind", "wording", "--reason", "r"), 0)
+            self.assertEqual(run("question-edit", "--id", "Q020", "--reason-kind", "wording", "--reason", "r"), 2)
+            with open(bank, encoding="utf-8") as f:
+                self.assertEqual([q["question"] for q in json.load(f)["questions"]], ["text of Q009", "t"])
+
+
+class PartialRunTests(unittest.TestCase):
+    """Items 171 and 169 (c): a tests-only round carries the rest, and its cost and changes are its own."""
+
+    def result(self, q, value, queries=1):
+        return {"id": q["id"], "ok": True, "sql": am.svm.inject_model(q["sql"], "m"), "rows": [{"region": "N", "s": value}],
+                "cost": {"queries": queries, "sql_chars": 4, "reply_chars": 4, "est_tokens": 2}}
+
+    def setUp(self):
+        sql = 'SELECT "region", SUM("sales") AS s FROM {{MODEL}} GROUP BY 1'
+        rows = {"source": "inline", "rows": [{"region": "N", "s": 1}]}
+        self.bank = {"model": "m", "questions": [question(i, sql, expected=dict(rows)) for i in ("Q1", "Q2", "Q3")]}
+        self.q = self.bank["questions"]
+        self.old = {"generated": "2026-01-01 10:00", "semantics_cost": {"est_tokens": 100},
+                    "results": [self.result(q, v) for q, v in zip(self.q, (2, 1, 2))]}
+        self.before = am.grade_bank(self.bank, self.old)
+
+    def test_carried_answers_count_in_verdicts_only(self):
+        new = {"semantics_cost": {"est_tokens": 150}, "results": [self.result(self.q[0], 1)]}
+        out = am.grade_bank(self.bank, am.carry_results(self.bank, new, [self.old]), previous=self.before,
+                            scope=scope_of("region", metrics=("sales", "margin", ("margin %", "[net] / [sales]"), "net")))
+        s = out["summary"]
+        self.assertEqual((s["by_verdict"], s["cost"]["answers"]["queries"]), ({"pass": 2, "fail": 1}, 1))
+        self.assertEqual({k: s["run"][k] for k in ("kind", "questions_run", "carried", "not_run")},
+                         {"kind": "partial", "questions_run": 1, "carried": 2, "not_run": 0})
+        self.assertEqual([c["id"] for c in out["changes"]], ["Q1"])
+        self.assertEqual(out["questions"][1]["carried_from"], "2026-01-01 10:00")
+        cov = s["coverage"]
+        self.assertEqual((cov["description_tokens"], cov["before"]["description_tokens"]), (150, 100))
+        self.assertEqual((cov["read_by_questions"], cov["only_inside_other_metrics"], cov["unused"]),
+                         (1, ["net"], ["margin", "margin %"]))
+
+    def test_an_answer_to_earlier_sql_is_not_carried(self):
+        self.q[2]["sql"] += " ORDER BY 1"
+        out = am.grade_bank(self.bank, am.carry_results(self.bank, {"results": []}, [self.old]))
+        self.assertEqual([g["verdict"] for g in out["questions"]], ["fail", "pass", "not_run"])
+
+    def test_the_newest_run_wins_and_its_origin_is_kept(self):
+        newer = am.carry_results(self.bank, {"generated": "later", "results": [self.result(self.q[0], 1)]}, [self.old])
+        merged = am.carry_results(self.bank, {"results": []}, [newer, self.old])
+        self.assertEqual([r["carried_from"] for r in merged["results"]], ["later", "2026-01-01 10:00", "2026-01-01 10:00"])
+
+    def test_a_verdict_that_moved_with_its_question_says_so(self):
+        am.edit_questions(self.bank, {"Q2": {"expected": {"source": "inline", "rows": [{"region": "N", "s": 5}]}}},
+                          reason_kind="error", reason="r")
+        out = am.grade_bank(self.bank, self.old, previous=self.before)
+        self.assertEqual(out["changes"], [{"id": "Q2", "before": "pass", "after": "fail", "edited": ["question"]}])
+        self.assertEqual(out["summary"]["run"]["kind"], "full")
+
+
+class AttributeTextTests(unittest.TestCase):
+    """Item 130, and what it led to: text of an attribute with no metric beside it is read through a CASE."""
+
+    def test_every_attribute_only_list_uses_it(self):
+        text = am.attribute_text('"region"')
+        self.assertTrue(text.startswith("CASE WHEN"))
+        self.assertIn(text, am.sample_sql("m", "region", 5))
+        self.assertIn(text, am.sample_batch_sql("m", ["region", "store"], 5))
+
+    def test_a_limit_does_not_save_a_computed_column(self):
+        sql = 'SELECT COUNT(*) FROM (SELECT {} AS v FROM {{{{MODEL}}}} GROUP BY 1 ORDER BY 1 LIMIT 1000) t'
+        self.assertIn("read the attribute there as it is", am.attribute_subquery_lint(sql.format('CAST("loan" AS VARCHAR)'))[0])
+        for fine in ('"loan"', am.attribute_text('"loan"')):
+            self.assertEqual(am.attribute_subquery_lint(sql.format(fine)), [])
+        self.assertEqual(am.attribute_subquery_lint(sql.format('"loan" AS l, SUM("amount")')), [])
+
+
+class TimeFormTests(unittest.TestCase):
+    """Item 129: '<date> (month) (id)' is the same time attribute as '<date> (month)__id' wherever dates are judged."""
+
+    def test_both_spellings(self):
+        for seps in (("__id", "__start", "__desc"), (" (id)", " (start)", " (desc)")):
+            attrs = [{"name": "order date", "type": "date"}] + [
+                {"name": f"order date (month){s}", "type": t, "profile": {"min": "202401", "max": "202412", "distinct_values": 12,
+                                                                          "values": ["202401"]}}
+                for s, t in zip(seps, ("bigint", "timestamp", "varchar"))]
+            self.assertEqual(list(am.time_attribute_columns(attrs)), ["order date (month)"])
+            self.assertTrue(am.has_time_attributes("order date", attrs))
+            m = am.maturity_signals({"attributes": attrs, "metrics": []})
+            self.assertEqual([m[k] for k in ("dates_stored_as_numbers", "dates_stored_as_text", "numeric_attributes",
+                                             "dates_without_time_attributes")], [[]] * 4)
+            self.assertFalse(m["decoded_codes"])
+
+
+class ReachQueryTests(unittest.TestCase):
+    """Items 147 and 131 (a): reach comes from the export; many queries are sent for it only on request."""
+
+    SCOPE = {"model": "m", "attributes": [{"name": f"a{i}", "type": "varchar", "profile": {"distinct_values": 5}} for i in range(40)],
+             "metrics": [{"name": "sales", "formula": "sum(ORDERS.X)"}, {"name": "returned", "formula": "sum(RETURNS.X)"}]}
+
+    def test_a_large_reach_stage_waits_for_the_export(self):
+        asked = []
+
+        def ask(sql):
+            asked.append(sql)
+            return {"ok": True, "rows": [{"groups": "5", "with_rows": "5", "kept": "10"}]}
+        tables = {"orders": {"table": "ORDERS", "anchor": "sales", "rows": 10.0}, "returns": {"table": "RETURNS", "anchor": "returned", "rows": 8.0}}
+        with mock.patch.object(am, "metric_tables", lambda scope: copy.deepcopy(tables)):
+            out = am.tables_by_query(ask, self.SCOPE)
+            self.assertEqual((out["not_asked"], out["reach"], asked), (80, {}, []))
+            out = am.tables_by_query(ask, self.SCOPE, ask_reach=True)
+            self.assertEqual((len(out["reach"]), len(asked)), (40, 80))
+            few = {**self.SCOPE, "attributes": self.SCOPE["attributes"][:5]}
+            self.assertEqual(len(am.tables_by_query(ask, few)["reach"]), 5)
+
+    def test_join_paths_asks_only_filters_when_the_export_gave_reach(self):
+        facts = [{"table": "orders", "anchor": "sales", "rows": 10}, {"table": "returns", "anchor": "returned", "rows": 8}]
+        scope = {**self.SCOPE, "facts": facts, "export_checks": {}, "fact_source": "export",
+                 "reach": {f"a{i}": {t: {"verdict": "reaches"} for t in ("orders", "returns")} for i in range(40)}}
+        plan = am.join_path_plan(scope, None, filter_sample=3)
+        self.assertEqual((plan["queries"], plan["reach_from_export"]), (14, {"orders": 37, "returns": 37}))
+        asked = am.join_path_plan({**scope, "fact_source": "query"}, None, filter_sample=3)
+        self.assertEqual(asked["queries"], 2 * (1 + 40 + 3))
 
 
 if __name__ == "__main__":

@@ -26,7 +26,8 @@ type: reference
     attribute only another fact holds does. Use a governed count guided by a fact metric (`create-conditional-metric
     --count-attribute <key> --base-metric <metric>`), or name the fact in the query: `COUNT(DISTINCT CASE WHEN
     "<a fact metric>" IS NOT NULL THEN "<key>" END)` (right on both, several per query). A key one table holds counts
-    right.
+    right. On one tenant listing it through a function (`CAST`, `UPPER`, `||`) with no metric beside it does the same:
+    select the bare column, or `CASE WHEN "<key>" IS NOT NULL THEN CAST("<key>" AS VARCHAR) END` (2026-12-17).
 - **Form column names** (verified 2026-11-17/18, two tenants): `get_semantics` lists `<attribute>__<form>`, an
   alias the connector translates to the engine's `<attribute> (<form>)` everywhere except a GROUP BY written by name
   after its first item (MOSAIC_SQL_COLUMN_NOT_FOUND). `SHOW COLUMNS FROM "<model>"` through `query` lists the

@@ -480,7 +480,7 @@ Resolved:
 - *An outer aggregate over a subquery that groups attributes alone misreads* (verified live 2026-11-21, both
   tenants): `SELECT COUNT(*) FROM (SELECT a FROM m GROUP BY 1) t` read 1 on one tenant and the fact's row count
   on the other (the attribute had 10 and 5 values); `COUNT(v)` in the same query was right on one and not the
-  other. With `ORDER BY 1 LIMIT n` in the subquery both read right, as did a subquery with a metric in it
+  other. With `ORDER BY 1 LIMIT n` in the subquery both read right when the column is read as it is, as did a subquery with a metric in it
   (`... HAVING COUNT(<anchor>) > 0`, the probe's entity count) and `COUNT(DISTINCT a)` for an
   attribute one table holds (a key several tables hold counts one of them: "Keys several tables hold"). `check --bank` warns (`attribute_subquery_lint`). `probe` relies on the
   barrier: each attribute check is one row (groups, values with rows, rows kept) and the values are listed only
@@ -490,6 +490,13 @@ Resolved:
   the attributes the one-row checks flag, lost rows or lookup-only values, first; then clean ones in probe
   order) and records agreement and the sample under `cross_check`. The plugin runs it at full depth until a run
   agrees, ideally on an attribute with lost rows; then drop it there.
+- *An attribute computed on, with no metric beside it, is read from one table* (live 2026-12-17). `SELECT
+  CAST(a AS VARCHAR) ... GROUP BY 1` (also DISTINCT, UPPER, `||`, and inside a subquery with ORDER BY ... LIMIT) listed
+  347 of a date's 365 values and 972 of 1,495 keys on the GA tenant, with no error: the values of one table, as
+  `COUNT(DISTINCT a)` does. The bare column and `CASE WHEN a IS NOT NULL THEN CAST(a AS VARCHAR) END` list all of them.
+  On the beta tenant the CAST listed all, but counting over it failed for a time attribute's form ("Table with name
+  ... does not exist"); the CASE worked there too. `attribute_text()` writes that CASE for every list the engine asks
+  (scope's sample values, probe's lookup-only values). Before, probe could not see lookup-only values on the GA tenant.
 - *The connector lags a publish* (seen 2026-11-20): right after a publish or certify, a column get_semantics
   lists (new time attributes' `<date> (month)__id`, then `month__id`) failed with MOSAIC_SQL_COLUMN_NOT_FOUND
   for about a minute, then worked as a bare column, in WHERE and in GROUP BY. Re-ask such a query once after a
@@ -581,7 +588,22 @@ model probably cannot answer.
   `sql_history`. Grading against the previous round reports `answerability`: questions that could not
   run before and now do (`newly_runnable`), paths that got simpler (`simpler_path`, e.g. expert SQL →
   governed metric) and the count answered by governed metrics before and after. Answerability gained is
-  a better progress signal than the pass rate alone.
+  a better progress signal than the pass rate alone. `--key`, `--measures` and `--metrics` change the question's
+  columns with its SQL; without `--metrics` the list becomes the model's metrics the new SQL reads.
+- **Adding and rewording questions:** `question-add --from new.json --reason ...` appends questions (the next free id
+  when one has none, the round and reason under `added`) and refuses all of them when one is wrong or already asked.
+  `question-edit --id Q1 --text ...`, or `--edits edits.json` for several or for other fields (level, key, expected
+  value...), with `--reason-kind wording|as_of|definition|decision|error` and a reason, keeps the earlier values in
+  `question_history` and lists the SQL and best answers written for the old wording under `review`. In `grade
+  --previous`, a verdict that moved with its question carries `edited`, so it isn't read as the model's doing.
+- **Tests-only rounds:** `run --only Q1,Q2 --out results.json`, then `grade --results results.json --carry
+  <last round's results.json>` (repeatable, newest first). Carried answers keep their verdict and say where they come
+  from (`carried_from`), but count in no cost, change or regression of this round, and say nothing about a model that
+  changed since; one whose SQL changed isn't carried (`not_run`). `summary.run` says what was run.
+- **What governed metrics cost and give:** `summary.coverage` holds the share of answerable questions a governed metric
+  answers and the size of the model's description (every analyst session reads it), with the previous round's; with
+  `grade --scope`, also how many of the model's metrics the questions read, those only other metrics use, and the
+  unused ones.
 - **Probes** (`assess_model.py probe`): automatic checks that compare query shapes, because the common
   defects only show in some (two live rounds on one model: a probe that tested each object alone and
   unfiltered, or filtered on the period value, or read metrics through CAST, missed the defects).
@@ -715,7 +737,8 @@ each round (assessment and every verification) tests two outcomes:
   nothing. Grouping alone misses a filter that is ignored when the attribute isn't selected (seen live:
   a flag filter returning a count unrelated to its group), so each attribute is also filtered on its
   smallest value and the count compared with that value's group. Every attribute is tested, by its key
-  form when it has several forms; one mapped directly to a fact table can't cross-join it, but its filter
+  form when it has several forms. When scope took reach from the export, only the filter tests are asked, not
+  every join (`reach_from_export`). One mapped directly to a fact table can't cross-join it, but its filter
   is still tested. Verified live: a filter is dropped when the attribute has no parent-child
   relationship to the attribute its table joins the fact through (grouping still works through the
   shared column). Numbers come back with thousands separators ("201,812"), so filter values lose them.
@@ -772,6 +795,7 @@ a title and a location, not a URL; keep the documents themselves out of the repo
                              "tolerance": 1e-6},
                 "use_case": "U1", "domain_claims": ["D1"]}]}
 ```
+Written by the commands: `added`, `question_history`, `sql_history`, `best_answer.history`.
 Result column names in `key` / `measures` must match the SQL aliases.
 `check --bank` warns when a level's share is off `target_mix` by more than 5 points, or by more than one
 question's share in a bank under 20 questions (a quick assessment can't round closer).

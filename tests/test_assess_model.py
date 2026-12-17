@@ -137,7 +137,7 @@ class ScopeTests(unittest.TestCase):
     def test_profiles_each_attribute_and_samples_low_cardinality_ones(self):
         runner = FakeRunner({
             'COUNT(DISTINCT "region")': _text(_md(["distinct_values", "min_value", "max_value"], [[3, "East", "West"]])),
-            'SELECT DISTINCT CAST("region"': _text(_md(["value"], [["East"], ["North"], ["West"]])),
+            'SELECT DISTINCT CASE WHEN "region" IS NOT NULL': _text(_md(["value"], [["East"], ["North"], ["West"]])),
             'COUNT(DISTINCT "snapshot month")': _text(_md(["distinct_values", "min_value", "max_value"],
                                                           [[38, "2023-01-01", "2026-02-01"]])),
         })
@@ -922,7 +922,7 @@ class ReplayTests(unittest.TestCase):
         self.assertNotIn('"ok": true', printed.getvalue())
         with open(os.path.join(self.dir, "pending.json"), encoding="utf-8") as f:
             (sample,) = json.load(f)["calls"]
-        self.assertIn('SELECT DISTINCT CAST("region" AS VARCHAR)', sample["arguments"]["query"])
+        self.assertIn('SELECT DISTINCT ' + am.attribute_text('"region"'), sample["arguments"]["query"])
         self._save(sample["file"], _md(["value"], [["East"], ["West"]]))
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(am.main(argv), 0)
@@ -1072,13 +1072,13 @@ class TableRunner:
     def call(self, tool, arguments):
         self.calls += 1
         sql = arguments["query"]
-        sample = re.match(r'SELECT DISTINCT CAST\("([^"]+)" AS VARCHAR\) AS value', sql)
+        sample = re.match(r'SELECT DISTINCT CASE WHEN "([^"]+)" IS NOT NULL THEN .* END AS value', sql)
         if sample:
             values = sorted({str(r[sample.group(1)]) for r in self.rows})
             return _text(_md(["value"], [[v] for v in values]))
         if " UNION ALL " in sql or sql.startswith("SELECT DISTINCT '"):
             out = []
-            for label, name in re.findall(r"SELECT DISTINCT '([^']+)' AS attribute, CAST\(\"([^\"]+)\" AS VARCHAR\)", sql):
+            for label, name in re.findall(r"SELECT DISTINCT '([^']+)' AS attribute, CASE WHEN \"([^\"]+)\" IS NOT NULL", sql):
                 out += [[label, v] for v in sorted({str(r[name]) for r in self.rows})]
             return _text(_md(["attribute", "value"], out))
         cols, row = [], []
@@ -2128,6 +2128,8 @@ def _aggregating(answer):
     """probe's one-row checks (an outer COUNT / SUM over a grouped subquery behind an ORDER BY ... LIMIT barrier),
     answered from the inner query's rows as the test answers it: the tests keep describing the data as lists."""
     def wrapped(sql):
+        # an attribute-only list reads its text through a CASE (attribute_text): the same values here
+        sql = re.sub(r'CASE WHEN ("[^"]+") IS NOT NULL THEN (CAST\(\1 AS VARCHAR\)) END', r"\2", sql)
         m = _ONE_ROW.match(sql)
         if not m:
             return answer(sql)
