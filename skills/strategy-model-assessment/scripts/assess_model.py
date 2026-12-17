@@ -7068,6 +7068,46 @@ def set_best_answer(bank: dict, qid: str, *, sql: str = "", not_answerable: str 
     return {"ok": True, "id": qid, "version": best_answer_version(q)}
 
 
+_READ_PLAIN = re.compile(r"\b(?:sum|avg|min|max)\s*\(\s*$", re.I)
+
+
+def sql_path(sql: str, metrics: Any) -> str:
+    """The answer path the SQL itself takes (the plugin's rubric uses the same three): governed_metric when it only
+    reads the model's metrics as they are, grouped or not; simple_sql with a filter, a CASE, arithmetic, a row count or an
+    aggregate of anything else; expert_sql with a subquery, a CTE, a join or window logic. '' when the model's metrics
+    aren't known or there is no SQL. A label typed by hand drifts: on one bank of 285 questions 120 didn't match (2026-12-17)."""
+    names = {str(n).casefold() for n in metrics or []}
+    text = _SQL_LITERAL.sub("''", sql or "")
+    if not names or not text.strip():
+        return ""
+    masked = _mask_names(text)
+    if len(re.findall(r"\bselect\b", masked, re.I)) != 1 or re.search(r"\b(with|join|union|over|qualify)\b", masked, re.I):
+        return "expert_sql"
+    if re.search(r"\b(where|having|case)\b", masked, re.I):
+        return "simple_sql"
+    body = re.search(r"\bselect\b(.*?)\bfrom\b", masked, re.I | re.S)
+    if not body or re.search(r"[-+*/%]", body.group(1)):
+        return "simple_sql"
+    start, read = body.start(1), 0
+    for m in re.finditer(r'"([^"]*)"', text[start:body.end(1)]):
+        before = text[start:start + m.start()]
+        if m.group(1).casefold() in names and not re.search(r"\bas\s*$", before, re.I):
+            if re.search(r"\w\s*\(\s*(?:distinct\s*)?$", before, re.I) and not _READ_PLAIN.search(before):
+                return "simple_sql"      # COUNT(metric), or a function over it
+            read += 1
+    return "governed_metric" if read and read >= len(_AGG_CALL.findall(body.group(1))) else "simple_sql"
+
+
+def path_mismatches(bank: dict, metrics: Any) -> dict[str, str]:
+    """{question id: the path its SQL takes} where the label says another; a question marked not answerable is left out."""
+    out = {}
+    for q in bank.get("questions") or []:
+        path = sql_path(q.get("sql") or "", metrics)
+        if path and q.get("expected_path") not in (path, "not_answerable"):
+            out[str(q.get("id"))] = path
+    return out
+
+
 QUESTION_SQL_REASONS = ("new_object", "sql_error", "type_change", "decision", "model_change")
 # model_change: the model renamed a column the SQL names (a form added, an object renamed); rewritten by
 # `references --apply`, never to change what the SQL computes.
@@ -7081,7 +7121,7 @@ def set_question_sql(bank: dict, qid: str, *, sql: str = "", not_answerable: boo
     wrong (sql_error), a type change altered the values it filters on (type_change), or the user decided
     (decision). The earlier SQL stays in `sql_history`, so the round it became answerable is on record.
     `columns` sets key / measures / metrics with it; without metrics, the list becomes the model's metrics the new
-    SQL reads (`model_metrics`, from the scope). Columns the SQL doesn't output are returned as warnings."""
+    SQL reads (`model_metrics`, from the scope). Without `path`, the path is the one the new SQL takes (sql_path). Columns the SQL doesn't output are returned as warnings."""
     q = next((x for x in bank.get("questions") or [] if x.get("id") == qid), None)
     if q is None:
         return {"ok": False, "problems": [f"unknown question {qid}"]}
@@ -7111,6 +7151,8 @@ def set_question_sql(bank: dict, qid: str, *, sql: str = "", not_answerable: boo
         q["expected_path"] = "not_answerable"
     elif path:
         q["expected_path"] = path
+    elif reason_kind != "model_change" and sql_path(sql, model_metrics):
+        q["expected_path"] = sql_path(sql, model_metrics)
     elif q.get("expected_path") == "not_answerable":
         q["expected_path"] = "governed_metric" if reason_kind == "new_object" else "simple_sql"
     fields: dict[str, Any] = {k: v for k, v in (columns or {}).items() if v}
@@ -7124,7 +7166,7 @@ def set_question_sql(bank: dict, qid: str, *, sql: str = "", not_answerable: boo
 
 
 QUESTION_FIELDS = ("question", "level", "area", "use_case", "domain_claims", "key", "measures", "metrics", "expected",
-                   "zero_is_blank")     # question-edit sets these; SQL and best answers have their own commands
+                   "expected_path", "zero_is_blank")     # question-edit sets these; SQL and best answers have their own commands
 QUESTION_EDIT_REASONS = ("wording", "as_of", "definition", "decision", "error")
 
 
@@ -7281,8 +7323,15 @@ def freeze_baselines(bank: dict, results: dict, ids: list[str], *, round_no: int
     return {"frozen": done, "skipped": skipped, "unknown": missing}
 
 
+def path_taken(graded: dict) -> str:
+    """How a graded question is answered: by its SQL, else by its label."""
+    return str(graded.get("sql_path") or graded.get("expected_path") or "")
+
+
 def grade_bank(bank: dict, results: dict, *, bank_dir: str = ".", tolerance: float | None = None,
                previous: dict | None = None, scope: dict | None = None) -> dict[str, Any]:
+    metric_names = ([m.get("name") for m in (scope or {}).get("metrics") or []]
+                    or [n for q in bank.get("questions") or [] for n in q.get("metrics") or []])
     by_id = {r.get("id"): r for r in results.get("results") or []}
     graded = []
     for q in bank.get("questions") or []:
@@ -7292,6 +7341,8 @@ def grade_bank(bank: dict, results: dict, *, bank_dir: str = ".", tolerance: flo
                                 "strength": exp.get("strength") or ("same_model" if exp.get("source") == "same_model_sql"
                                                                     else None),
                                 "versions": question_versions(q)}
+        if item["expected_path"] != "not_answerable":
+            item["sql_path"] = sql_path(q.get("sql") or "", metric_names) or None
         res = by_id.get(q.get("id"))
         carried = (res or {}).get("carried_from")
         best_q = q.get("best_answer") or {}
@@ -7381,16 +7432,19 @@ def grade_bank(bank: dict, results: dict, *, bank_dir: str = ".", tolerance: flo
         summary["run"]["note"] = ("carried verdicts come from earlier runs: the model may have changed since, so they "
                                   "say nothing about this round")
     answerable = [g for g in graded if g.get("expected_path") != "not_answerable"]
-    governed = sum(1 for g in answerable if g.get("expected_path") == "governed_metric")
+    # counted from the SQL, not from the label someone gave the question; the label only where the SQL can't tell
+    governed = sum(1 for g in answerable if path_taken(g) == "governed_metric")
     size = (results.get("semantics_cost") or {}).get("est_tokens")
     summary["coverage"] = {"governed_metric": governed, "answerable": len(answerable),
                            "share": round(governed / len(answerable), 3) if answerable else None,
                            "description_tokens": size, **(metrics_in_bank(bank, scope) if scope else {})}
     if previous:
         was = ((previous.get("summary") or {}).get("cost") or {}).get("model_description") or {}
-        before_paths = [g.get("expected_path") for g in previous.get("questions") or [] if g.get("expected_path") != "not_answerable"]
+        before_paths = [path_taken(g) for g in previous.get("questions") or [] if g.get("expected_path") != "not_answerable"]
+        by_sql = any(g.get("sql_path") for g in previous.get("questions") or [])   # else counted from labels: not comparable
         summary["coverage"]["before"] = {
-            "governed_metric": sum(1 for x in before_paths if x == "governed_metric"), "answerable": len(before_paths),
+            "governed_metric": sum(1 for x in before_paths if x == "governed_metric") if by_sql else None,
+            "answerable": len(before_paths),
             "description_tokens": was.get("est_tokens")}
     summary["baseline"] = {}
     for g in graded:
@@ -7439,13 +7493,13 @@ def grade_bank(bank: dict, results: dict, *, bank_dir: str = ".", tolerance: flo
                 continue
             if g["id"] not in runnable_before and g.get("verdict") not in ("error", "timeout", "not_run") and not g.get("no_sql"):
                 newly.append(g["id"])
-            before_path, after_path = p.get("expected_path"), g.get("expected_path")
+            both = p.get("sql_path") and g.get("sql_path")
+            before_path, after_path = (p["sql_path"], g["sql_path"]) if both else (p.get("expected_path"), g.get("expected_path"))
             if before_path in rank and after_path in rank and rank[after_path] < rank[before_path]:
                 simpler.append({"id": g["id"], "before": before_path, "after": after_path})
         out["answerability"] = {"newly_runnable": newly, "simpler_path": simpler,
-                                "governed_now": sum(1 for g in graded if g.get("expected_path") == "governed_metric"),
-                                "governed_before": sum(1 for g in previous.get("questions") or []
-                                                       if g.get("expected_path") == "governed_metric")}
+                                "governed_now": sum(1 for g in graded if path_taken(g) == "governed_metric"),
+                                "governed_before": out["summary"]["coverage"]["before"]["governed_metric"]}
     return out
 
 
@@ -9484,6 +9538,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--id", help="one question, with --text")
     sp.add_argument("--text", help="its new wording")
     sp.add_argument("--edits", help="JSON for several, or for other fields: {\"Q1\": \"new text\", \"Q2\": {\"key\": [...]}}")
+    sp.add_argument("--paths-from-sql", action="store_true",
+                    help="set every expected_path to the path the question's SQL takes (needs the scope's metric names)")
+    sp.add_argument("--scope", help="scope.json, for --paths-from-sql (default: the one beside --bank)")
     sp.add_argument("--reason-kind", required=True, choices=QUESTION_EDIT_REASONS)
     sp.add_argument("--reason", required=True)
     sp.add_argument("--round", type=int, default=None)
@@ -10113,8 +10170,13 @@ def _offline(args: argparse.Namespace) -> int:
         if args.cmd == "question-add":
             out = add_questions(bank, _load_json(args.source), reason=args.reason, round_no=args.round,
                                 time_shift=_bank_time_shift(args))
-        elif bool(args.edits) == bool(args.id and args.text):
-            out = {"ok": False, "problems": ["give --id and --text, or --edits"]}
+        elif sum((bool(args.edits), bool(args.id and args.text), args.paths_from_sql)) != 1:
+            out = {"ok": False, "problems": ["give --id and --text, or --edits, or --paths-from-sql"]}
+        elif args.paths_from_sql:
+            names = _bank_metrics(args)
+            labels = {i: {"expected_path": p} for i, p in path_mismatches(bank, names).items()}
+            out = (edit_questions(bank, labels, reason_kind="error", reason=args.reason, round_no=args.round) if labels else
+                   {"ok": bool(names), **({"edited": {}} if names else {"problems": ["give --scope: it names the model's metrics"]})})
         else:
             out = edit_questions(bank, _load_json(args.edits) if args.edits else {args.id: args.text},
                                  reason_kind=args.reason_kind, reason=args.reason, round_no=args.round)
@@ -10184,6 +10246,13 @@ def _offline(args: argparse.Namespace) -> int:
         report["bank"] = check_bank(_load_json(args.bank), time_shift_from_scope(getattr(args, "scope", None) or ""))
         if not getattr(args, "scope", None):
             report["bank"]["notes"] = ["no --scope: the time-shift SQL check was skipped"]
+        else:
+            labels = path_mismatches(_load_json(args.bank), _bank_metrics(args))
+            if labels:
+                report["bank"]["warnings"].append(
+                    f"{len(labels)} question(s) have an expected_path their SQL doesn't take (grade counts from the SQL): "
+                    f"{', '.join(f'{i} {p}' for i, p in list(labels.items())[:15])}{' …' if len(labels) > 15 else ''}. "
+                    f"question-edit --paths-from-sql sets them all")
     if args.findings:
         report["findings"] = check_findings(_load_json(args.findings))
     if args.domain:

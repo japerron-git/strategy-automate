@@ -605,6 +605,11 @@ model probably cannot answer.
   <last round's results.json>` (repeatable, newest first). Carried answers keep their verdict and say where they come
   from (`carried_from`), but count in no cost, change or regression of this round, and say nothing about a model that
   changed since; one whose SQL changed isn't carried (`not_run`). `summary.run` says what was run.
+- **The answer path comes from the SQL** (`sql_path`): `governed_metric` reads the model's metrics as they are, grouped or
+  not; a filter, CASE, arithmetic or row count makes it `simple_sql`; a subquery, CTE, join or window `expert_sql`.
+  `question-sql` sets it when `--path` isn't given, `grade` adds it per question (`sql_path`) and counts coverage and
+  answerability from it, `check --bank --scope` lists the labels that differ, and `question-edit --paths-from-sql` corrects
+  them. On one bank 120 of 285 labels differed, which hid that new metrics took governed answers from 119 to 145 of 268.
 - **What governed metrics cost and give:** `summary.coverage` holds the share of answerable questions a governed metric
   answers and the size of the model's description (every analyst session reads it), with the previous round's; with
   `grade --scope`, also how many of the model's metrics the questions read, those only other metrics use, and the

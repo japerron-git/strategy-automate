@@ -801,6 +801,60 @@ class ReachQueryTests(unittest.TestCase):
         self.assertEqual(asked["queries"], 2 * (1 + 40 + 3))
 
 
+class SqlPathTests(unittest.TestCase):
+    """Item 169 (b): the answer path comes from the SQL, not from a label someone typed."""
+    METRICS = ["Sales", "margin %", "size (cm)"]
+
+    def test_paths(self):
+        for sql, want in (
+                ('SELECT "region", SUM("sales") AS s FROM {{MODEL}} GROUP BY 1 ORDER BY 2 DESC LIMIT 5', "governed_metric"),
+                ('SELECT AVG("margin %") AS "sales" FROM {{MODEL}}', "governed_metric"),
+                ('SELECT "region", "sales", MAX("size (cm)") FROM {{MODEL}} GROUP BY 1, 2', "governed_metric"),
+                ("SELECT SUM(\"sales\") AS s FROM {{MODEL}} WHERE \"region\" = 'N'", "simple_sql"),
+                ('SELECT 1.0 * SUM("sales") / SUM("size (cm)") AS r FROM {{MODEL}}', "simple_sql"),
+                ('SELECT COUNT("sales") AS n FROM {{MODEL}}', "simple_sql"),
+                ('SELECT COUNT(DISTINCT "region") AS n FROM {{MODEL}}', "simple_sql"),
+                ('SELECT SUM("sales") AS s, MAX("order date") AS d FROM {{MODEL}}', "simple_sql"),
+                ('SELECT AVG(s) AS a FROM (SELECT "region", SUM("sales") AS s FROM {{MODEL}} GROUP BY 1) t', "expert_sql"),
+                ('SELECT "region", SUM(SUM("sales")) OVER () AS t FROM {{MODEL}} GROUP BY 1', "expert_sql"),
+                ("", "")):
+            self.assertEqual(am.sql_path(sql, self.METRICS), want, sql)
+        self.assertEqual(am.sql_path('SELECT SUM("sales") FROM m', []), "")      # the model's metrics aren't known
+
+    def bank(self):
+        plain, filtered = 'SELECT SUM("sales") AS s FROM {{MODEL}}', "SELECT SUM(\"sales\") AS s FROM {{MODEL}} WHERE \"region\" = 'N'"
+        return {"model": "m", "questions": [question("Q1", plain, expected_path="simple_sql"),
+                                            question("Q2", filtered, expected_path="governed_metric"),
+                                            question("Q3", plain, expected_path="governed_metric")]}
+
+    def test_new_sql_sets_the_path_unless_it_is_given(self):
+        bank = self.bank()
+        new = 'SELECT "region", SUM("margin %") AS s FROM {{MODEL}} GROUP BY 1'
+        kw = {"reason_kind": "new_object", "reason": "r", "model_metrics": self.METRICS}
+        self.assertEqual(am.set_question_sql(bank, "Q1", sql=new, **kw)["expected_path"], "governed_metric")
+        self.assertEqual(am.set_question_sql(bank, "Q2", sql=new, path="simple_sql", **kw)["expected_path"], "simple_sql")
+
+    def test_coverage_counts_the_sql_and_labels_can_be_corrected(self):
+        bank = self.bank()
+        self.assertEqual(am.path_mismatches(bank, self.METRICS), {"Q1": "governed_metric", "Q2": "simple_sql"})
+        scope = scope_of("region", metrics=("sales",))
+        labels_only = {"questions": [{"id": q["id"], "verdict": "ungraded", "expected_path": q["expected_path"]} for q in bank["questions"]]}
+        out = am.grade_bank(bank, {"results": []}, scope=scope, previous=labels_only)
+        self.assertEqual(out["summary"]["coverage"]["governed_metric"], 2)
+        self.assertIsNone(out["summary"]["coverage"]["before"]["governed_metric"])   # labels don't compare with the SQL
+        again = am.grade_bank(bank, {"results": []}, scope=scope, previous=out)
+        self.assertEqual((again["summary"]["coverage"]["before"]["governed_metric"], again["answerability"]["simpler_path"]), (2, []))
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        for name, doc in (("bank.json", bank), ("scope.json", scope)):
+            Path(d, name).write_text(json.dumps(doc), encoding="utf-8")
+        with redirect_stdout(io.StringIO()):
+            code = am.main(["question-edit", "--bank", os.path.join(d, "bank.json"), "--paths-from-sql", "--reason-kind", "error",
+                            "--reason", "labels from the SQL"])
+        fixed = json.loads(Path(d, "bank.json").read_text(encoding="utf-8"))
+        self.assertEqual((code, [q["expected_path"] for q in fixed["questions"]]), (0, ["governed_metric", "simple_sql", "governed_metric"]))
+
+
 class QuotedNameTests(unittest.TestCase):
     """A keyword, comma or parenthesis inside a quoted name isn't SQL."""
 
