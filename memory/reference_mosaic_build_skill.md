@@ -23,6 +23,8 @@ Invoke directly; reads tenant defaults from env and signs in through `strategy_a
 - `describe-tables --source instanceId:namespace:table ...` — describe many warehouse tables in one sign-in (never loop `describe-table`).
 - `kill-sessions [--project P] [--idle-minutes N] [--yes]` — list your open Intelligence Server connections (user-connection monitor, all pages) and disconnect them with `--yes`; idle time keeps the UTC offset; `--yes` is refused when your login name can't be read; needs a monitoring privilege.
 - `release-locks` — release stuck Modeling Service changesets owned by you (owner checked with `GET /api/model/schema/lock`; this run's own changesets are never released; `DELETE /api/model/schema/lock` as the fallback).
+- `export-model` keeps a file that is already at `--out`, renamed with its time: a phase script run again after it stopped
+  half-way would otherwise overwrite the only export from before the change.
 - `search-objects --name NAME [--type N] [--subtype N]` — Quick Search wrapper for object IDs.
 - `get-model-object --kind attribute|fact_metric|legacy_attribute|... --model-id M --object-id O --show-expression-as tokens` — read Mosaic-contained or classic schema object definitions.
 

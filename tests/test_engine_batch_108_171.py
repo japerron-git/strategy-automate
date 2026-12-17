@@ -10,11 +10,13 @@ import copy
 import io
 import json
 import os
+import shutil
 import sys
 import tempfile
 import types
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
 from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -227,6 +229,62 @@ class MergeAttributesTests(unittest.TestCase):
         self.assertEqual(code, 0, text)
         self.assertIn(("REGION_CODE", "BUDGET"), columns_of(f.attrs["A_REGION"]))
         self.assertIn("child never existed", text)
+
+    def locked(self, f, owner="U1", foreign=""):
+        """The server as seen live: a committed schemaEdit changeset keeps the schema lock. -> its state"""
+        state = {"lock": foreign, "n": 0, "opened": 0}
+
+        def opened(c):
+            if "schemaEdit=true" not in c.path:
+                return Resp(201, {"id": "CSREL"})
+            state["opened"] += 1
+            if state["lock"]:
+                return Resp(400, {"errors": [{"code": "8004cc41", "message": "in use by another user", "additionalProperties": {
+                    "existingLock": {"ownerId": owner, "comment": f"<LOCKID>{state['lock']}</LOCKID>"}}}]})
+            state["n"] += 1
+            state["lock"] = f"AB{state['n']}"
+            return Resp(201, {"id": state["lock"]})
+
+        def freed(c):
+            state["lock"] = ""
+            return Resp(204)
+        f.m.s.routes = [*{
+            ("POST", r"/api/model/changesets(\?schemaEdit=true)?"): opened,
+            ("POST", r"/api/model/changesets/\w+/commit"): Resp(200, {}),
+            ("DELETE", r"/api/model/changesets/\w+"): Resp(500, {"code": "8004cb15"}),
+            ("GET", r"/api/sessions/userInfo"): Resp(200, {"id": "U1"}),
+            ("GET", r"/api/model/schema/lock"): lambda c: Resp(200, {"ownerId": owner, "comment": f"<LOCKID>{state['lock']}</LOCKID>"}),
+            ("DELETE", r"/api/model/schema/lock"): freed}.items(), *f.m.s.routes]
+        return state
+
+    def test_the_lock_its_own_commit_leaves_does_not_stop_the_delete(self):
+        f = self.model()
+        state = self.locked(f)
+        code, text = f.merge("Region (1) -> Region")
+        self.assertEqual(code, 0, text)
+        self.assertNotIn("A_REGION2", f.attrs)
+        self.assertEqual(state["opened"], 3)     # columns, refused, delete
+
+    def test_someone_elses_lock_leaves_it_half_done_and_a_rerun_finishes(self):
+        f = self.model()
+        state = self.locked(f, owner="U2")       # the lock is another user's when the delete starts
+        code, text = f.merge("Region (1) -> Region")
+        self.assertNotEqual(code, 0)
+        self.assertIn("HALF DONE: 2 column(s) and 2 relationship(s) are written, and 'Region (1)' still to be deleted", text)
+        self.assertEqual(calls(f.m, "DELETE", r"/api/model/schema/lock"), [])
+        state["lock"], state["opened"] = "", 0
+        code, text = f.merge("Region (1) -> Region")
+        self.assertEqual(code, 0, text)
+        self.assertEqual((state["opened"], "A_REGION2" in f.attrs), (1, False))   # nothing left to move: the delete only
+        self.assertEqual(f.pairs(), [("A_REGION", "A_STORE", "TARGETS"), ("A_YEAR", "A_REGION", "BUDGET")])
+
+    def test_a_lock_this_run_did_not_leave_needs_the_option(self):
+        f = self.model()
+        self.locked(f, foreign="FF9")            # the same account, but another job's
+        code, text = f.merge("Region (1) -> Region")
+        self.assertNotEqual(code, 0)
+        self.assertIn("release-locks", text)
+        self.assertEqual(calls(f.m, "DELETE", r"/api/model/schema/lock") + calls(f.m, "PATCH"), [])
 
     def test_names_that_do_not_work(self):
         f = self.model()
@@ -744,6 +802,22 @@ class QuotedNameTests(unittest.TestCase):
         sql = 'SELECT COUNT(*) AS n FROM (SELECT {} AS v FROM "m" GROUP BY 1 ORDER BY 1 LIMIT 1000) t'
         self.assertEqual(am.attribute_subquery_lint(sql.format('"order date (month) (id)"')), [])
         self.assertEqual(len(am.attribute_subquery_lint(sql.format('CAST("order date (month) (id)" AS VARCHAR)'))), 1)
+
+class ExportKeptTests(unittest.TestCase):
+    def test_an_earlier_export_is_set_aside(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        path = os.path.join(d, "before_phase3.json")
+        self.assertEqual(bm._set_aside(path), "")
+        kept = []
+        for text in ("one", "two"):
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(text)
+            os.utime(path, (1_700_000_000, 1_700_000_000))
+            kept.append(bm._set_aside(path))
+        self.assertFalse(os.path.exists(path))
+        self.assertEqual([Path(k).read_text(encoding="utf-8") for k in kept], ["one", "two"])
+
 
 if __name__ == "__main__":
     unittest.main()

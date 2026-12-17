@@ -269,6 +269,7 @@ class MSTR:
         self.s.headers.update({"Content-Type":"application/json","Accept":"application/json"})
         # Changesets opened and not yet committed/discarded; main() discards leftovers.
         self.open_changesets: set[str] = set()
+        self.committed_changesets: set[str] = set()   # a committed schemaEdit changeset keeps its lock: see open_cs
         host = urllib.parse.urlsplit(self.base).hostname or ""
         if self.preset_session_cookie:
             self.s.cookies.set("JSESSIONID", self.preset_session_cookie, domain=host)
@@ -1275,7 +1276,7 @@ def classify_columns(cols, attr_override: set[str], metric_override: set[str]):
 
 _STALE_LOCK_HINT = (
     "A prior Modeling Service session left an open changeset on this project. "
-    "Run `build_mosaic.py release-locks` to free locks owned by the current "
+    "Run `python skills/build-mosaic-model/scripts/build_mosaic.py release-locks` to free locks owned by the current "
     "user, then retry. Locks held by other users age out on their own."
 )
 
@@ -1330,6 +1331,10 @@ def open_cs(m: MSTR, *, schema_edit: bool = False, release_self_locks: bool = Fa
                               account running another job against the project
                               owns that lock too.
 
+    A lock left by a schemaEdit changeset this same run has committed is released without the opt-in: the
+    server keeps it after the commit, so a command's second schemaEdit changeset would always fail (seen live
+    2026-12-17: an attribute merge moved its columns and couldn't delete the removed attribute).
+
     Implementation note: Strategy ignores `schemaEdit: true` in the JSON body
     on this endpoint; it has to be passed as a query param (`?schemaEdit=true`)
     for the lock to actually be acquired. We send both so old and new server
@@ -1344,7 +1349,9 @@ def open_cs(m: MSTR, *, schema_edit: bool = False, release_self_locks: bool = Fa
     if not r.ok:
         # Lock-conflict recovery path — 8004cc41 with a lock this user provably owns.
         err_body = _json_or(r, {})
-        if release_self_locks and _extract_lockid_from_error(err_body) and _release_own_lock(m, err_body):
+        lockid = _extract_lockid_from_error(err_body)
+        ours = (lockid or "").casefold() in {x.casefold() for x in getattr(m, "committed_changesets", None) or ()}
+        if lockid and (release_self_locks or ours) and _release_own_lock(m, err_body):
             r = m.post(path, json=body)
         if not r.ok:
             hint = ""
@@ -1389,6 +1396,8 @@ def commit_cs(m: MSTR, cs: str):
         die(f"commit {cs}: {format_mstr_error(r)}")
     if isinstance(getattr(m, "open_changesets", None), set):
         m.open_changesets.discard(cs)
+    if isinstance(getattr(m, "committed_changesets", None), set):
+        m.committed_changesets.add(cs)
 
 
 def _lock_owner_from_error(body) -> str:
@@ -4187,10 +4196,11 @@ def cmd_merge_attributes(m: MSTR, args):
     write_failures = 0          # role-playing skips (8004cc77) are expected, not failures
     blocked: set[str] = set()   # removed attributes whose columns or relationships didn't all move: never deleted
     ok = 0
-    cs = open_cs(m, schema_edit=True, release_self_locks=bool(args.release_locks))
+    todo = [(kid, b, f"{attr_name(full[kid])} += {where(b)}", rid) for rid, kid, exprs in moves for b in exprs] + \
+        [(kid, b, label, "") for kid, b, label in adds]
+    # a rerun after a half-done merge has no column left to move: no changeset, so no lock either
+    cs = open_cs(m, schema_edit=True, release_self_locks=bool(args.release_locks)) if todo else ""
     try:
-        todo = [(kid, b, f"{attr_name(full[kid])} += {where(b)}", rid) for rid, kid, exprs in moves for b in exprs] + \
-            [(kid, b, label, "") for kid, b, label in adds]
         for kid, block, label, rid in todo:
             # Re-fetch the kept attribute each time: earlier merges in this changeset
             # changed it, and the PATCH must include the cumulative forms list.
@@ -4222,7 +4232,8 @@ def cmd_merge_attributes(m: MSTR, args):
                 continue
             print(f"  + {label}", file=sys.stderr)
             ok += 1
-        commit_cs(m, cs)
+        if cs:
+            commit_cs(m, cs)
     except Exception:
         discard_cs(m, cs)
         raise
@@ -4258,7 +4269,13 @@ def cmd_merge_attributes(m: MSTR, args):
     deleted = 0
     doomed = [r for r in into if r not in blocked]
     if doomed:
-        cs = open_cs(m, schema_edit=True, release_self_locks=bool(args.release_locks))
+        try:
+            cs = open_cs(m, schema_edit=True, release_self_locks=bool(args.release_locks))
+        except SystemExit:
+            print(f"[merge-attributes] HALF DONE: {ok} column(s) and {carried} relationship(s) are written, and "
+                  f"{', '.join(repr(attr_name(full[x])) for x in doomed)} still to be deleted. Nothing is lost: once the lock "
+                  f"is free, run the same command again and it finishes.", file=sys.stderr)
+            raise
         try:
             for rid in doomed:
                 dr = m.delete(f"/api/model/dataModels/{model_id}/attributes/{rid}")
@@ -5186,6 +5203,21 @@ def _expression_params(args) -> dict:
     return params
 
 
+def _set_aside(path: str) -> str:
+    """Rename an existing export to <name>.<its time>.json and return the new name ('' when there is none): a phase
+    script run again after it stopped half-way would overwrite the only copy from before the change."""
+    if not os.path.isfile(path):
+        return ""
+    base, ext = os.path.splitext(path)
+    stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(os.path.getmtime(path)))
+    kept, n = f"{base}.{stamp}{ext}", 1
+    while os.path.exists(kept):
+        n += 1
+        kept = f"{base}.{stamp}-{n}{ext}"
+    os.replace(path, kept)
+    return kept
+
+
 def cmd_export_model(m: MSTR, args):
     """The model's full definition (tables, columns, attributes with their lookup tables, metrics) to a private
     file: what assess_model.py lookups --model-export reads to name existing lookup tables."""
@@ -5193,11 +5225,13 @@ def cmd_export_model(m: MSTR, args):
     r = m.post(f"/api/model/dataModels/{args.model_id}/export")
     if not r.ok:
         die(f"export-model: {format_mstr_error(r)}")
+    earlier = _set_aside(args.out)
     _write_private(args.out, r.json())
     body = r.json()
     model = (body.get("model") or [{}])[0] if isinstance(body.get("model"), list) else body.get("model") or {}
     print(json.dumps({"ok": True, "saved_to": args.out, "tables": len(model.get("tables") or []),
                       "attributes": len(model.get("attributes") or []),
+                      **({"earlier_export_kept_as": earlier} if earlier else {}),
                       "note": "holds IDs of your tenant: keep it out of repos"}, indent=2))
 
 
