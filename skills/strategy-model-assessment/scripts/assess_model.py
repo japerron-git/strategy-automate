@@ -4983,7 +4983,7 @@ def relationship_diff(before: dict, after: dict, expected: dict | None = None) -
     with the action that restores each lost relationship. Names follow object ids, so a rename loses nothing.
 
     `expected` is what the plan meant to change (plan's specs/expected_phase_<n>.json): `merged` [{removed, into}],
-    `removed` and `retyped` [{parent, child, ...}], `lookups` [attribute]. Those go under `planned`; what is left in
+    `removed`, `retyped` and `added` [{parent, child, ...}], `lookups` [attribute]. Those go under `planned`; what is left in
     lost, type_changed, lookup_changed and attributes_lost was not asked for. `not_applied` lists planned changes the
     export after doesn't show (a step skipped)."""
     exp = expected or {}
@@ -4999,7 +4999,7 @@ def relationship_diff(before: dict, after: dict, expected: dict | None = None) -
     into = {low(x.get("removed")): low(x.get("into")) for x in exp.get("merged") or []
             if low(x.get("removed")) not in attrs[1]}
     b, a = _relationship_rows(before, rename), _relationship_rows(after, {})
-    planned: dict[str, list] = {k: [] for k in ("merged", "carried", "removed", "type_changed", "lookup_changed")}
+    planned: dict[str, list] = {k: [] for k in ("merged", "carried", "removed", "added", "type_changed", "lookup_changed")}
     not_applied: list[str] = []
     lost, retyped, status, moved_table = [], [], [], []
     for x in exp.get("merged") or []:
@@ -5009,6 +5009,8 @@ def relationship_diff(before: dict, after: dict, expected: dict | None = None) -
             planned["merged"].append(x)
     to_remove = {(low(x.get("parent")), low(x.get("child"))) for x in exp.get("removed") or []}
     to_retype = {(low(x.get("parent")), low(x.get("child"))): low(x.get("type")) for x in exp.get("retyped") or []}
+    to_add = {(low(x.get("parent")), low(x.get("child"))) for x in exp.get("added") or []}
+    not_applied += [f"{p} -> {c} is not declared (the plan adds it)" for p, c in sorted(to_add - set(a) - to_retype.keys())]
     not_applied += [f"{p} -> {c} is still declared (its removal is planned)" for p, c in sorted(to_remove & set(a))]
     not_applied += [f"{p} -> {c} is not {typ}" for (p, c), typ in sorted(to_retype.items())
                     if not any(v["type"] == typ for v in (a.get((p, c)) or {}).values())]
@@ -5054,6 +5056,8 @@ def relationship_diff(before: dict, after: dict, expected: dict | None = None) -
              for p, c, x in sorted(flat_a - flat_b)
              if not any(m["parent"] == p and m["child"] == c and m["after"] == x for m in moved_table)
              and not any(m["now"] == f"{p} -> {c}" for m in planned["carried"])]
+    planned["added"] = [x for x in added if (x["parent"], x["child"]) in to_add]
+    added = [x for x in added if x not in planned["added"]]
     out = {"before": len(flat_b), "after": len(flat_a), "lost": lost, "added": added, "type_changed": retyped,
            "status_changed": status, "restore_actions": restore,
            "lookup_changed": [x for x in moved if x["attribute"] not in meant],
@@ -8271,7 +8275,7 @@ def expected_changes(findings: list[dict], phase: int, rels: list[dict]) -> dict
     def key(r: dict) -> tuple[str, str]:
         return str(r.get("parent_attribute") or "").casefold(), str(r.get("child_attribute") or "").casefold()
 
-    out: dict[str, list] = {"merged": [], "removed": [], "retyped": [], "lookups": []}
+    out: dict[str, list] = {"merged": [], "removed": [], "retyped": [], "added": [], "lookups": []}
     wired = {key(r): r for r in rels} if phase == MERGED_KINDS["wire_relationships"] else {}
     out["retyped"] = [{**pair(r), "type": r.get("type") or "one_to_many"} for r in wired.values() if r.get("retype_from")]
     for f in findings:
@@ -8290,6 +8294,8 @@ def expected_changes(findings: list[dict], phase: int, rels: list[dict]) -> dict
                 out["lookups"].append(str(args.get("object_name") or args.get("object_id") or ""))
             elif kind == "add_lookup_table":
                 out["lookups"].append(str(args.get("key_attribute") or ""))
+    again_declared = [(x["parent"].casefold(), x["child"].casefold()) for x in out["retyped"]]
+    out["added"] = [pair(r) for k, r in wired.items() if k not in again_declared]
     return {k: v for k, v in out.items() if v}
 
 

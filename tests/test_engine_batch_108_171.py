@@ -476,6 +476,20 @@ class RelationshipDiffTests(unittest.TestCase):
         self.assertEqual(len(res["not_applied"]), 3)
         self.assertEqual(res["lost"], [])
 
+    def test_a_planned_new_relationship_is_planned_or_missing_never_a_surprise(self):
+        want = {"added": [{"parent": "Year", "child": "Region"}]}
+        after = copy.deepcopy(export(self.ATTRS, [("3", "2", "budget", "one_to_many"), ("3", "4", "orders", "one_to_many"),
+                                                  ("1", "4", "orders", "one_to_many"), ("1", "4", "returns", "one_to_many"),
+                                                  ("3", "1", "budget", "one_to_many"), ("2", "4", "orders", "one_to_many")]))
+        res = am.relationship_diff(self.BEFORE, after, want)
+        self.assertEqual([(x["parent"], x["child"]) for x in res["planned"]["added"]], [("year", "region")])
+        self.assertEqual([(x["parent"], x["child"]) for x in res["added"]], [("region (1)", "order")])    # nobody planned it
+        self.assertEqual(res["not_applied"], [])
+        self.assertEqual(am.relationship_diff(self.BEFORE, self.BEFORE, want)["not_applied"],
+                         ["year -> region is not declared (the plan adds it)"])
+        rels = [{"parent_attribute": "Year", "child_attribute": "Region", "type": "one_to_many"}]
+        self.assertEqual(am.expected_changes([], 3, rels), want)
+
     def test_a_pair_lost_on_one_of_its_tables_is_a_loss_a_moved_one_is_not(self):
         rows = [("3", "2", "budget", "one_to_many"), ("3", "4", "orders", "one_to_many"), ("1", "4", "orders", "one_to_many")]
         res = am.relationship_diff(self.BEFORE, export(self.ATTRS, rows))

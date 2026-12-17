@@ -971,7 +971,7 @@ label column is listed as an attribute that no metric filters on.
   another step that still names the removed attribute, and `references --findings` rewrites the bank to the kept one.
 - **What a phase meant to change.** Every phase that changes attributes, relationships or lookups (steps by hand in
   phase 3 included) exports the model before its first such step and after its last, and compares the two with
-  `relationship-diff --expected specs/expected_phase_<n>.json`: planned merges, removals, new types and patched
+  `relationship-diff --expected specs/expected_phase_<n>.json`: planned merges, removals, additions, new types and patched
   lookups are listed as planned; any other lost relationship or attribute, changed type or moved lookup table stops the
   script before the republish. A planned change the model doesn't show (a skipped step) is a note. The script offers
   the same comparison again after the Studio publish, because a save in Studio can move lookup tables silently.
