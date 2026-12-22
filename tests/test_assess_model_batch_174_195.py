@@ -384,5 +384,60 @@ class FindingTests(unittest.TestCase):
         self.assertTrue(any("no object_name" in w for w in am.check_findings(self._doc(object_id="OLD1"))["warnings"]))
 
 
+class CommandTests(unittest.TestCase):
+    """The options that reach the functions above, through the command line."""
+
+    def _run(self, docs, argv, runner=None):
+        with tempfile.TemporaryDirectory() as d:
+            for name, doc in docs.items():
+                with open(os.path.join(d, name), "w", encoding="utf-8") as f:
+                    json.dump(doc, f)
+            argv = [os.path.join(d, a[1:]) if a.startswith("@") else a for a in argv]
+            with contextlib.redirect_stdout(io.StringIO()) as printed, contextlib.redirect_stderr(io.StringIO()):
+                code = am.main(argv, **({"runner_factory": lambda a: runner} if runner else {}))
+            out = os.path.join(d, "out.json")
+            saved = None
+            if os.path.exists(out):
+                with open(out, encoding="utf-8") as f:
+                    saved = json.load(f)
+            return code, json.loads(printed.getvalue()), saved
+
+    def test_plan_takes_object_ids_from_the_export_it_is_given(self):
+        doc = FindingTests()._doc(object_id="OLD1", object_name="Region", body={"information": {"name": "Area"}})
+        argv = ["plan", "--findings", "@findings.json", "--model-id", "MID", "--out", "@out.json"]
+        _, _, before = self._run({"findings.json": doc}, argv)
+        self.assertIn("OLD1", json.dumps(before["phases"]))
+        code, printed, after = self._run({"findings.json": doc, "export.json": FindingTests.EXPORT},
+                                         argv + ["--model-export", "@export.json"])
+        self.assertEqual((code, printed["problems"]), (0, []))
+        self.assertIn("NEW1", json.dumps(after["phases"]))
+        self.assertNotIn("OLD1", json.dumps(after["phases"]))
+        lost = FindingTests()._doc(object_id="OLD1", object_name="Gone", body={"information": {"name": "Area"}})
+        code, printed, _ = self._run({"findings.json": lost, "export.json": FindingTests.EXPORT},
+                                     argv + ["--model-export", "@export.json"])
+        self.assertEqual(code, 1)
+        self.assertIn("isn't in the export", " ".join(printed["problems"]))
+
+    def test_join_paths_repeats_the_filters_of_its_findings(self):
+        import test_assess_model_several_facts as retail
+        scope, _ = retail._structured("export")
+        scope["export_checks"] = {"filter_path_gaps": []}
+
+        def finding(name, status):
+            return {"id": f"J-filter-{name}", "source": "join-paths", "status": status, "checks": [
+                {"command": "join-paths", "attribute": name, "expect": "filter ok", "anchors": ["order lines"]}]}
+        docs = {"scope.json": scope, "export.json": retail._export(),
+                "findings.json": {"findings": [finding("channel", "approved"), finding("order line", "declined")]}}
+        argv = ["join-paths", "--project", "retail", "--scope", "@scope.json", "--model-export", "@export.json",
+                "--filter-sample", "1", "--out", "@out.json"]
+        _, _, without = self._run(docs, argv, retail._Connector())
+        self.assertNotIn("filter", without["attributes"].get("channel", {}).get("order lines", {}))
+        code, _, out = self._run(docs, argv + ["--findings", "@findings.json"], retail._Connector())
+        self.assertEqual(code, 0)
+        self.assertEqual(out["attributes"]["channel"]["order lines"]["filter"]["verdict"], "ok")
+        self.assertEqual(out["earlier_findings"], {"resolved": ["J-filter-channel"], "still_present": [],
+                                                   "not_checked": ["J-filter-order line"]})
+
+
 if __name__ == "__main__":
     unittest.main()
