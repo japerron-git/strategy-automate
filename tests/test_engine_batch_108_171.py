@@ -624,7 +624,7 @@ class QuestionCommandTests(unittest.TestCase):
                                                           best_answer={"sql": "SELECT 1"})]}
 
     def test_add_numbers_records_and_warns(self):
-        new = [{k: v for k, v in question("x", 'SELECT "region", SUM("sales") AS s FROM {{MODEL}} GROUP BY 1',
+        new = [{k: v for k, v in question("x", 'SELECT "region", SUM("sales") AS s FROM {{MODEL}} WHERE "year" = %d GROUP BY 1' % i,
                                           question=f"another {i}").items() if k != "id"} for i in (1, 2)]
         out = am.add_questions(self.bank, new, reason="no question without a filter", round_no=2)
         self.assertEqual((out["ok"], out["added"], out["questions"]), (True, ["Q010", "Q011"], 3))

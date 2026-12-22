@@ -131,8 +131,11 @@ class CountsPerTableTests(unittest.TestCase):
         scope, _ = _structured()                       # customer is looked up on tickets, region on customers
         self.assertIn("customers", [f["table"] for f in scope["facts"]])
         scope, _ = _structured(customer_lookup="CUSTOMERS")
-        dim = next(d for d in scope["dimension_tables"] if d["table"] == "customers")
-        self.assertEqual((dim["key"], dim["anchor"], dim["period"]), ("customer", "balance", "signup date"))
+        # other facts join through it, but it is keyed on the model's entity and its balance adds up: a fact as well
+        fact = next(f for f in scope["facts"] if f["table"] == "customers")
+        self.assertEqual((fact["row_id"], fact["anchor"], fact["period"], fact["entity_table"], fact["reached_by"]),
+                         ("customer", "balance", "signup date", True, "orders"))
+        self.assertEqual(scope["dimension_tables"], [])
 
     def test_entity_row_ids_and_periods_come_from_the_facts_own_rows(self):
         scope, _ = _structured()

@@ -162,9 +162,10 @@ class FactTableTests(unittest.TestCase):
         # the export answers everything but the keys several tables hold: one count per metric table
         self.assertEqual(len(runner.calls), 3)
         self.assertTrue(all(q.startswith("SELECT COUNT(DISTINCT CASE WHEN ") for q in runner.calls))
-        self.assertEqual([f["table"] for f in scope["facts"]], ["orders", "returns"])
-        self.assertEqual([(d["table"], d["key"], d["reached_by"]) for d in scope["dimension_tables"]],
-                         [("stores", "store id", "orders")])
+        self.assertEqual([f["table"] for f in scope["facts"]], ["orders", "returns", "stores"])
+        stores = scope["facts"][-1]            # the entity's own table, with a metric that adds up: a fact as well
+        self.assertEqual((stores["entity_table"], stores["row_id"], stores["reached_by"]), (True, "store id", "orders"))
+        self.assertEqual(scope["dimension_tables"], [])
         self.assertEqual(am.reach_of(scope, "return reason", "orders"), "not_reached")
         self.assertEqual(am.reach_of(scope, "return reason", "returns"), "reaches")
         self.assertEqual(am.reach_of(scope, "region", "returns"), "reaches")      # through the store's lookup
@@ -175,9 +176,8 @@ class FactTableTests(unittest.TestCase):
 
     def test_queries_tell_them_apart_without_the_export(self):
         scope, runner = _structured("queries")
-        self.assertEqual([f["table"] for f in scope["facts"]], ["orders", "returns"])
-        self.assertEqual(scope["dimension_tables"][0]["table"], "stores")
-        self.assertEqual(scope["dimension_tables"][0]["key"], "store id")
+        self.assertEqual([(f["table"], f.get("entity_table")) for f in scope["facts"]],
+                         [("orders", None), ("returns", None), ("stores", True)])
         self.assertEqual(am.reach_of(scope, "return reason", "orders"), "cross_join")
         self.assertEqual(am.reach_of(scope, "month", "returns"), "no_path")
         self.assertEqual(am.reach_of(scope, "channel", "orders"), "reaches")
@@ -367,7 +367,7 @@ class JoinPathTests(unittest.TestCase):
         scope, _ = _structured("export")
         runner = _Connector()
         out = am.check_join_paths(runner, "retail", scope)
-        self.assertEqual([f["anchor"] for f in out["facts"]], ["order lines", "returned units"])  # no store anchor
+        self.assertEqual([f["anchor"] for f in out["facts"]], ["order lines", "returned units", "floor area"])
         self.assertFalse(any('"return reason"' in q and 'COUNT("order lines")' in q for q in runner.calls))
         self.assertEqual(out["attributes"]["return reason"]["order lines"]["verdict"], "not_reached")
         ids = [f["id"] for f in out["findings"]]
@@ -404,7 +404,8 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual(mets["returns counted"]["fact"], "returns")
         self.assertEqual(mets["return rate"].get("fact"), None)    # reads two facts: model-wide as before
         self.assertFalse(any("not the fact table" in i for m in mets.values() for i in m["issues"]))
-        self.assertTrue(any("one row per 'store id'" in i for i in mets["floor area"]["issues"]))
+        self.assertEqual(mets["floor area"]["issues"], [])
+        self.assertTrue(any("one row per 'store id'" in i for i in mets["floor area"]["notes"]))
         self.assertIsNone(mets["floor area"]["grouped_by"]["period"])
         for q in runner.calls:      # a query never mixes two tables' metrics
             names = re.findall(r'SUM\("([^"]+)"\)', q)

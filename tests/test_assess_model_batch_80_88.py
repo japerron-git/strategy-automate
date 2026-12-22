@@ -281,9 +281,8 @@ class WrappedAggregateLintTests(unittest.TestCase):
     AGG = {"orders counted": "count", "revenue per row": "avg"}
 
     def test_a_non_sum_fact_metric_in_case_cast_or_a_window_is_warned(self):
-        case = ('SELECT "region", 1.0 * SUM(CASE WHEN "status" = \'Open\' THEN "orders counted" END) / '
-                'SUM("orders counted") FROM m GROUP BY 1')
-        window = ('SELECT m, n, LAG(n) OVER (ORDER BY m) FROM (SELECT "month" AS m, SUM("orders counted") AS n '
+        case = 'SELECT "region", SUM(CASE WHEN "status" = \'Open\' THEN "revenue per row" END) FROM m GROUP BY 1'
+        window = ('SELECT m, n, LAG(n) OVER (ORDER BY m) FROM (SELECT "month" AS m, AVG("revenue per row") AS n '
                   'FROM x GROUP BY 1) t')
         self.assertIn("inside CASE", am.wrapped_aggregate_lint(case, self.AGG)[0])
         self.assertIn("window function", am.wrapped_aggregate_lint(window, self.AGG)[0])
@@ -298,7 +297,7 @@ class WrappedAggregateLintTests(unittest.TestCase):
         bank = {"model": "m", "questions": [{"id": "Q1", "level": 1, "question": "q", "expected_path": "simple_sql",
                                              "sql": 'SELECT SUM(CASE WHEN "x" = 1 THEN "orders counted" END) FROM {{MODEL}}'}]}
         res = am.check_bank(bank, {am.AGGREGATES_KEY: am.non_sum_fact_metrics(metrics)})
-        self.assertTrue(any("isn't a sum" in w for w in res["warnings"]))
+        self.assertTrue(any("sums a count metric" in w for w in res["warnings"]))
 
 
 class RolesTests(unittest.TestCase):

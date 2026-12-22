@@ -590,7 +590,7 @@ def scope_model(runner: Runner, project: str, model: str, *, profile: bool = Tru
         return out
     # a time attribute's __start timestamp holds the same periods as its __id: not profiled (saves replay queries)
     starts = {c["name"] for cols in time_attribute_columns(semantics["attributes"]).values() for c in cols
-              if time_form_alias(c["name"].lower()).endswith("__start")}
+              if form_alias(c["name"].lower()).endswith("__start")}
     for a in semantics["attributes"]:
         if a["name"] in starts:
             a["profile"] = {"skipped": "a time attribute's start timestamp: same periods as its __id"}
@@ -1016,10 +1016,10 @@ TIME_INTERVALS = ("year", "quarter", "month", "week", "day")
 
 def time_attribute_columns(attrs: list) -> dict[str, list[dict]]:
     """Studio time attributes by name: '<t>__id' with a timestamp '<t>__start' beside it (and often '<t>__desc'), in
-    either spelling ('<date> (month)__id', '<date> (month) (id)').
+    either spelling ('<date> (month)__id', '<date> (month) (id)', 'order month (id)').
     Their __id is a yyyyMM-style number by design, not a date stored as a number. Takes attribute dicts; a list
     of names finds none (no types)."""
-    by = {time_form_alias((a.get("name") or "").lower()): a for a in attrs if isinstance(a, dict)}
+    by = {form_alias((a.get("name") or "").lower()): a for a in attrs if isinstance(a, dict)}
     out: dict[str, list[dict]] = {}
     for n, a in by.items():
         if not n.endswith("__id"):
@@ -1409,6 +1409,10 @@ def changed_objects(old_scope: dict | None, new_scope: dict, findings: dict | No
             args = a.get("args") or {}
             vals = [args.get(k) for k in ("name", "attribute", "column", "source_metric", "new_name")]
             vals += [n.get("name") if isinstance(n, dict) else n for n in args.get("new_attributes") or []]
+            vals.append(args.get("into"))              # a merge: the attribute that took the other's columns
+            rels = args.get("relationships")            # both ends of each relationship added, retyped or removed
+            vals += [r.get(k) for r in (rels if isinstance(rels, list) else []) if isinstance(r, dict)
+                     for k in ("parent_attribute", "child_attribute", "parent", "child")]
             for v in vals:
                 for key in ("attributes", "metrics"):
                     hit = names[key].get(str(v or "").lower())
@@ -1455,6 +1459,13 @@ def time_form_alias(name: str) -> str:
 CONTINUOUS_VALUES = 50
 
 
+def form_alias(name: str) -> str:
+    """Any '<attribute> (id | start | desc | description)' in the '__' spelling: for lists known to hold the matching
+    '(id)' (a time attribute may have a name of its own: 'order month (start)'). '(description)' reads as __desc."""
+    return re.sub(r" \((id|start|desc|description)\)$", lambda m: "__" + m.group(1).lower().replace("description", "desc"),
+                  str(name or ""), flags=re.I)
+
+
 def trim_probe_list(names: list[str], scope: dict) -> tuple[list[str], dict[str, str]]:
     """The changed attributes worth probing value by value, and why the rest are not: a form of an attribute
     (`<a>__desc`, `<a>__id`) when the attribute itself is in the scope or the list; a new date's time attributes other
@@ -1463,9 +1474,9 @@ def trim_probe_list(names: list[str], scope: dict) -> tuple[list[str], dict[str,
     attrs = {a["name"].casefold(): a for a in scope.get("attributes") or []}
     kept, skipped = [], {}
     listed = {x.casefold() for x in names}
-    spelled = {time_form_alias(x).casefold() for x in list(attrs) + names}
+    spelled = {form_alias(x).casefold() for x in list(attrs) + names}
     for n in names:
-        alias = time_form_alias(n)
+        alias = form_alias(n)
         bare = n.split("__", 1)[0]
         t = _TIME_FORM.match(n)
         a = attrs.get(n.casefold()) or {}
@@ -1473,7 +1484,7 @@ def trim_probe_list(names: list[str], scope: dict) -> tuple[list[str], dict[str,
             skipped[n] = f"a form of '{bare}'"
         elif re.search(r"__(start|desc)$", alias, re.I) and \
                 re.sub(r"__(start|desc)$", "__id", alias, flags=re.I).casefold() in spelled:
-            skipped[n] = f"a form of time attribute '{alias.rsplit('__', 1)[0]}': its __id is probed"
+            skipped[n] = f"a form of '{alias.rsplit('__', 1)[0]}': its id form is probed"
         elif t and str((attrs.get(t.group(1).casefold()) or {}).get("type") or "").lower().startswith("date") \
                 and t.group(2).lower() != "year":
             skipped[n] = f"time attribute of '{t.group(1)}': its (year) is probed"
@@ -1653,19 +1664,31 @@ def _metric_fact_key(name: str, mets_by: dict[str, dict], attrs_by: dict[str, di
     """The table (casefolded) a metric's rows come from: its own for a raw metric; for a derived one, the one
     table its operands read, else the largest fact the attribute it counts reaches ('Count(Order (ID))').
     None when that isn't one table."""
+    keys = _metric_fact_keys(name, mets_by, attrs_by, scope, depth)
+    return next(iter(keys)) if len(keys) == 1 else None
+
+
+def _metric_fact_keys(name: str, mets_by: dict[str, dict], attrs_by: dict[str, dict], scope: dict,
+                      depth: int = 0) -> set[str | None]:
+    """Every table (casefolded) a metric's rows come from; None stands for an operand whose table can't be told."""
     m = mets_by.get(name) or {}
     t = _metric_table(m)
     if t:
-        return t.casefold()
+        return {t.casefold()}
     formula = m.get("formula") or ""
-    keys = {_metric_fact_key(o, mets_by, attrs_by, scope, depth + 1) for o in formula_operands(formula, list(mets_by))
-            if o != name} if depth < 4 else set()
+    keys: set[str | None] = set()
+    for o in formula_operands(formula, list(mets_by)) if depth < 4 else []:
+        if o != name:
+            keys |= _metric_fact_keys(o, mets_by, attrs_by, scope, depth + 1) or {None}
     for hit in _COUNT_REF.finditer(formula):
         ref = (hit.group(1) or hit.group(2) or "").strip().casefold()
+        if ref in {n.casefold() for n in mets_by}:
+            continue                                # a count of a metric: read as an operand above
         names = [a for a in attrs_by if _base_name(a) == ref or a.casefold() == ref]
-        reached = reached_facts(scope, names[0]) if names else None
+        home = home_table(scope, names[0]) if names else None     # the table that holds what it counts
+        reached = [home] if home else (reached_facts(scope, names[0]) if names else None)
         keys.add(str(reached[0]["table"]).casefold() if reached else None)
-    return next(iter(keys)) if len(keys) == 1 else None
+    return keys
 
 
 def probe_objects(runner: Runner, project: str, scope: dict, *, attributes: list[str] | None = None,
@@ -1721,6 +1744,10 @@ def probe_objects(runner: Runner, project: str, scope: dict, *, attributes: list
         r = rows_of(ask(sql))
         return _num(r[0].get("n")) if r else None
 
+    several_facts = len(scope.get("facts") or []) > 1 and bool(scope.get("reach"))
+    if several_facts and not period and not filter_spec:   # the anchor fact's own period, not any small attribute
+        own = guess_period(scope)
+        period = own if 2 <= (_distinct(attrs_by.get(own) or {}) or 0) <= PERIOD_GROUPS_MAX else ""
     filt, filt_value, partner = _companion_attributes(scope, period, split, filter_spec)
     total_r = rows_of(ask(f"SELECT CAST(COUNT({A}) AS VARCHAR) AS n FROM {M}{base}"))  # nosec B608
     total = _num(total_r[0].get("n")) if total_r else None
@@ -1763,7 +1790,7 @@ def probe_objects(runner: Runner, project: str, scope: dict, *, attributes: list
     # Several facts (scope.json `facts` and `reach`): each attribute is checked against the largest fact it reaches,
     # and the filter and partner are used only where they reach that fact (item 71). One fact: the model's anchor.
     facts = scope.get("facts") or []
-    multi = len(facts) > 1 and bool(scope.get("reach"))
+    multi = several_facts
     fact_by_table = {str(f["table"]).casefold(): f for f in facts}
     dim_by_table = {str(d["table"]).casefold(): d for d in scope.get("dimension_tables") or []}
 
@@ -1773,10 +1800,10 @@ def probe_objects(runner: Runner, project: str, scope: dict, *, attributes: list
         r = rows_of(ask(f"SELECT CAST(COUNT({quote_ident(anchor_name)}) AS VARCHAR) AS n FROM {M}{base}"))  # nosec B608
         return _num(r[0].get("n")) if r else None
 
-    def filtered_rows(anchor_name: str, _fcond: str = fcond, _rows: float | None = filt_rows) -> float | None:
-        if anchor_name == anchor:
+    def filtered_rows(anchor_name: str, where_sql: str, _fcond: str = fcond, _rows: float | None = filt_rows) -> float | None:
+        if anchor_name == anchor and where_sql == _fcond:
             return _rows
-        r = rows_of(ask(f"SELECT CAST(COUNT({quote_ident(anchor_name)}) AS VARCHAR) AS n FROM {M}{_fcond}"))  # nosec B608
+        r = rows_of(ask(f"SELECT CAST(COUNT({quote_ident(anchor_name)}) AS VARCHAR) AS n FROM {M}{where_sql}"))  # nosec B608
         return _num(r[0].get("n")) if r else None
 
     def fits(attribute: str, table: str, *, strict: bool = False) -> bool:   # may the attribute group this table?
@@ -1785,9 +1812,31 @@ def probe_objects(runner: Runner, project: str, scope: dict, *, attributes: list
         verdict = reach_of(scope, attribute, table)
         return verdict == "reaches" or (verdict is None and not strict)
 
-    def fact_of_attribute(n: str) -> dict | None:
+    def fact_of_attribute(n: str) -> dict | None:   # the entity's own table for what it holds, else the largest reached
         reached = reached_facts(scope, n) if multi else None
-        return reached[0] if reached else None
+        home = home_table(scope, n, facts_only=True) if reached else None
+        return home if home and home.get("entity_table") else reached[0] if reached else None
+
+    own_filters: dict[str, tuple[str, str | None, str]] = {}
+
+    def filter_for(table: str, anchor_name: str, own_period: str, *, strict: bool = False,
+                   _probe: tuple[str, str | None, str] = (filt, filt_value, fcond)) -> tuple[str, str | None, str]:
+        """(attribute, value, WHERE) of the filtered checks on one table: the probe's filter where it reaches the
+        table; else, unless a filter was asked for, the table's own period at its latest value (the largest group of an
+        event date). ('', None, '') when it has none."""
+        if _probe[2] and fits(_probe[0], table, strict=strict):
+            return _probe
+        if filter_spec or not own_period or not 2 <= (_distinct(attrs_by.get(own_period) or {}) or 0) <= PERIOD_GROUPS_MAX:
+            return "", None, ""
+        if table not in own_filters:
+            got = rows_of(ask(f"SELECT CAST({quote_ident(own_period)} AS VARCHAR) AS v, CAST(COUNT({quote_ident(anchor_name)}) "  # nosec B608  # identifiers are quoted; the connector is read-only
+                              f"AS VARCHAR) AS n FROM {M}{base} GROUP BY 1"))
+            held = [(str(r.get("v")), _num(r.get("n")) or 0) for r in got or [] if not _blank(r.get("v")) and _num(r.get("n"))]
+            top = max(held, key=lambda x: x[1])[0] if held else None
+            value = (latest_observed([v for v, _ in held], scope)[0] or top) if period_kind(scope, own_period) == "snapshot" else top
+            own_filters[table] = ("", None, "") if value is None else (own_period, value, cond(
+                f"{quote_ident(own_period)} = {_typed_literal(value, str((attrs_by.get(own_period) or {}).get('type') or ''))}"))
+        return own_filters[table]
 
     # gaps: periods with no fact rows inside a partner value's range (a deal-month missing from the data)
     gaps: list[dict[str, Any]] = []
@@ -1836,9 +1885,10 @@ def probe_objects(runner: Runner, project: str, scope: dict, *, attributes: list
             several.setdefault(fact["table"], anchor_n)
         if fact and anchor_n != anchor:
             item["anchor"] = anchor_n
-        f_ok = bool(fcond) and (fact is None or fits(filt, fact["table"]))
         p_ok = bool(partner) and (fact is None or fits(partner, fact["table"]))
-        fcond_n = fcond if f_ok else ""
+        filt_n, value_n, fcond_n = (filter_for(fact["table"], anchor_n, str(fact.get("period") or "")) if fact else
+                                    (filt, filt_value, fcond))
+        f_ok = bool(fcond_n)
         partner_n = partner if p_ok else ""
         for label, wanted, ok in (("filtered", filt, f_ok), ("grouped with", partner, p_ok)):
             if wanted and not ok and n != wanted:
@@ -1853,11 +1903,11 @@ def probe_objects(runner: Runner, project: str, scope: dict, *, attributes: list
         alone_res = ask(_alone_sql(M, N, A_n, base))
         alone_r = rows_of(alone_res)
         shapes = [("alone", alone_res, total_n)]
-        if fcond_n and n != filt and not filter_error:
+        if fcond_n and n != filt_n and not (filter_error and fcond_n == fcond):
             sql = (f"SELECT CAST(COUNT(*) AS VARCHAR) AS groups, CAST(SUM(n) AS VARCHAR) AS kept FROM (SELECT "  # nosec B608
-                   f"{V.format(col=N)}, COUNT({A_n}) AS n FROM {M}{fcond} GROUP BY 1 ORDER BY 1 LIMIT {PROBE_GROUP_LIMIT}) t")
-            shapes.append((f"filtered to {filt} = {filt_value}", ask(sql),
-                           filtered_rows(anchor_n) if total_n is not None else None))
+                   f"{V.format(col=N)}, COUNT({A_n}) AS n FROM {M}{fcond_n} GROUP BY 1 ORDER BY 1 LIMIT {PROBE_GROUP_LIMIT}) t")
+            shapes.append((f"filtered to {filt_n} = {value_n}", ask(sql),
+                           filtered_rows(anchor_n, fcond_n) if total_n is not None else None))
         if partner_n and n != partner:
             P = quote_ident(partner)
             sql = (f"SELECT CAST(COUNT(*) AS VARCHAR) AS groups, CAST(SUM(n) AS VARCHAR) AS kept FROM (SELECT "  # nosec B608
@@ -1928,7 +1978,7 @@ def probe_objects(runner: Runner, project: str, scope: dict, *, attributes: list
                 item["issues"].append(f"{count:,.0f} value(s) only in its lookup (listed, but no fact rows"
                                       + (f" of '{anchor_n}'; another fact table may hold them" if multi else "") + f"): {shown}")
         if cross_check and (listed or 0) <= LISTED_VALUES_MAX:   # asked after the loop, for a sample: flagged attributes first
-            later[n] = (N, A_n, fcond_n, partner_n, listed, with_rows)
+            later[n] = (N, A_n, fcond_n, partner_n, listed, with_rows, filt_n)
         if (a.get("type") or "").lower() in _NUMERIC and not _CODE_LIKE.search(_words(n)) \
                 and not looks_like_integer_date(a) and total_n:
             cr = rows_of(ask(f"SELECT CAST(COUNT({N}) AS VARCHAR) AS n FROM {M}{base}"))  # nosec B608
@@ -1939,6 +1989,27 @@ def probe_objects(runner: Runner, project: str, scope: dict, *, attributes: list
                                       f"fact has {total_n:,.0f} rows, so AVG or SUM over it averages the lookup's values")
         warnings += [f"attribute '{n}': {x}" for x in item["issues"]]
         attr_out.append(item)
+
+    # What the entity's own table holds is checked on that table, where nothing can be lost. The other facts join it
+    # through the entity's key, the same join for all its attributes: one of them is tried per fact.
+    for ent in [f for f in facts if f.get("entity_table")] if multi else []:
+        mine = [it for it in attr_out if it.get("shapes", {}).get("alone") and it.get("anchor", anchor) == ent["anchor"]
+                and str(ent["table"]).casefold() in (held_on(scope, it["name"]) or [])]
+        it = min(mine, key=lambda x: _distinct(attrs_by[x["name"]]) or 0, default=None)
+        for f in facts if it else []:
+            if f is ent or f.get("anchor_reads_several_tables") or reach_of(scope, it["name"], f["table"]) != "reaches":
+                continue
+            r = rows_of(ask(_alone_sql(M, quote_ident(it["name"]), quote_ident(f["anchor"]), base)))
+            kept, expected = (_num(r[0].get("kept")) or 0 if r else None), total_of(f["anchor"])
+            if kept is None or expected is None:
+                continue
+            it["shapes"][f"alone, with '{f['anchor']}'"] = {"rows": kept, "expected": expected}
+            if kept < expected - 0.5:
+                it["issues"].append(f"alone, with '{f['anchor']}': keeps {kept:,.0f} of {expected:,.0f} fact rows "
+                                    f"({expected - kept:,.0f} lost: keys '{ent['table']}' lacks, often the blank one; the "
+                                    f"same for every attribute of that table)")
+                it.setdefault("lost_anchor", f["anchor"])
+                warnings.append(f"attribute '{it['name']}': {it['issues'][-1]}")
 
     if unknown_reach:
         warnings.append(f"{len(unknown_reach)} attribute(s) have no reach in scope.json, so they were checked against the "
@@ -1958,9 +2029,9 @@ def probe_objects(runner: Runner, project: str, scope: dict, *, attributes: list
         order = [it for it in attr_out if it["name"] in later]
         sample = ([it for it in order if flagged(it)] + [it for it in order if not flagged(it)])[:max(cross_check, 0)]
         for it in sample:
-            N_s, A_s, fcond_s, partner_s, listed_s, with_rows_s = later[it["name"]]
+            N_s, A_s, fcond_s, partner_s, listed_s, with_rows_s, filt_s = later[it["name"]]
             it["cross_check"] = _probe_cross_check(ask, rows_of, M, N_s, A_s, base, fcond_s, partner_s, it["name"],
-                                                   filt, it, listed_s, with_rows_s)
+                                                   filt_s, it, listed_s, with_rows_s)
             sampled.append(it["name"])
             if not it["cross_check"]["agree"]:
                 warnings.append(f"attribute '{it['name']}': cross-check: the one-row checks and the full lists disagree "
@@ -1977,7 +2048,7 @@ def probe_objects(runner: Runner, project: str, scope: dict, *, attributes: list
         for t in _testable_attributes(scope, None):
             if not _CALENDAR_NAME.search(_words(t["attribute"])) or (wanted is not None and t["attribute"] not in wanted):
                 continue
-            if (_distinct(attrs_by.get(t["name"]) or {}) or 0) < 2 or time_form_alias(t["name"].casefold()).endswith("__start"):
+            if (_distinct(attrs_by.get(t["name"]) or {}) or 0) < 2 or form_alias(t["name"].casefold()).endswith("__start"):
                 continue
             fact = fact_of_attribute(t["name"])
             if multi and fact is None and reached_facts(scope, t["name"]) == []:
@@ -2127,18 +2198,33 @@ def probe_objects(runner: Runner, project: str, scope: dict, *, attributes: list
     # Several facts: each metric is checked with its own fact's anchor, and grouped or filtered only by attributes
     # that reach its table (a fact's metric grouped by another fact's period repeats one value in every group). A
     # query mixing two facts' metrics fails as a whole when one can't reach the grouping, so chunks keep one table.
-    keys = {n: _metric_fact_key(n, mets_by, attrs_by, scope) if multi else None for n in mnames}
-    by_key: dict[str | None, list[str]] = {}
+    every = {n: _metric_fact_keys(n, mets_by, attrs_by, scope) if multi else set() for n in mnames}
+    keys: dict[str, Any] = {n: next(iter(ks)) if len(ks) == 1 else tuple(sorted(str(k or "") for k in ks)) if multi else None
+                            for n, ks in every.items()}
+    by_key: dict[Any, list[str]] = {}
     for n in mnames:
         by_key.setdefault(keys[n], []).append(n)
     queue = [names[i:i + max(batch, 1)] for names in by_key.values() for i in range(0, len(names), max(batch, 1))]
-    model_wide = (period, filt, fcond, partner, filt_rows, ent_total, ent_filtered, total)
+    model_wide = (period, filt, fcond, partner, filt_rows, ent_total, ent_filtered, total, filt_value)
     while queue:
         chunk = queue.pop(0)
         log(f"probe {len(chunk)} metrics")
-        period, filt, fcond, partner, filt_rows, ent_total, ent_filtered, total = model_wide
+        period, filt, fcond, partner, filt_rows, ent_total, ent_filtered, total, filt_value = model_wide
         A_c, mkey = A, keys[chunk[0]]
-        if mkey:
+        left_out: dict[str, str] = {}
+        if multi and (mkey is None or isinstance(mkey, tuple)):
+            # several tables, or one that can't be told: grouped and filtered only by what reaches them all (by one
+            # fact's period, another's metric reads blank or 0 in every group)
+            tabs = [t for t in mkey or ()]
+            why = "the table it reads can't be told" if not tabs or "" in tabs else f"it reads {', '.join(tabs)}"
+            for label, name in (("period", period), ("filter", filt), ("partner", partner)):
+                if name and (not tabs or "" in tabs or not all(fits(name, t, strict=True) for t in tabs)):
+                    left_out[label] = f"'{name}' not used: {why}, and it isn't known to reach " + ("it" if len(tabs) < 2 else "them all")
+            period, partner = ("" if "period" in left_out else period), ("" if "partner" in left_out else partner)
+            if "filter" in left_out:
+                fcond, filt, filt_rows, ent_total, ent_filtered = "", "", None, None, None
+            mkey = None
+        elif mkey:
             mfact, mdim = fact_by_table.get(mkey), dim_by_table.get(mkey)
             tab = str((mfact or mdim or {}).get("table") or mkey)
             strict = mfact is None   # a dimension table (or one scope doesn't know): only what is known to reach it
@@ -2149,10 +2235,11 @@ def probe_objects(runner: Runner, project: str, scope: dict, *, attributes: list
             new_period = period if fits(period, tab, strict=strict) else own_period
             anchor_c = home.get("anchor") or anchor
             A_c = quote_ident(anchor_c)
-            if fcond and not fits(filt, tab, strict=strict):
-                fcond, filt, filt_rows, ent_total, ent_filtered = "", "", None, None, None
-            elif fcond and anchor_c != anchor:
-                filt_rows = filtered_rows(anchor_c)
+            filt, filt_value, fcond = filter_for(tab, anchor_c, own_period, strict=strict)
+            if not fcond:
+                filt_rows, ent_total, ent_filtered = None, None, None
+            elif anchor_c != anchor or fcond != model_wide[2]:
+                filt_rows = filtered_rows(anchor_c, fcond)
                 ent_total, ent_filtered = entities(base, "", A_c), entities(fcond, "", A_c)
             if partner and not fits(partner, tab, strict=strict):
                 partner = ""
@@ -2186,6 +2273,8 @@ def probe_objects(runner: Runner, project: str, scope: dict, *, attributes: list
             if mkey:
                 item.update(fact=mkey, grouped_by={"period": period or None, "partner": partner or None},
                             **({"anchor": anchor_c} if anchor_c != anchor else {}))
+            if left_out:
+                item["not_checked"] = dict(left_out)
             if tot is None:
                 item["pending" if tot_res is None else "error"] = True
                 if tot_res is not None:   # the plain read analysts write first fails: say so, and what works instead
@@ -2284,6 +2373,10 @@ def probe_objects(runner: Runner, project: str, scope: dict, *, attributes: list
                                       f"joins through: it is read per {key_n}, and next to '{dim.get('reached_by')}' "
                                       f"metrics or grouped finer than {key_n} it repeats each {key_n}'s value. Say so in "
                                       f"its description (one finding for the table's metrics)")
+            elif (fact_by_table.get(table.casefold()) or {}).get("entity_table") and fact_by_table[table.casefold()].get("reached_by"):
+                ent = fact_by_table[table.casefold()]
+                item["notes"].append(f"reads '{table}', one row per '{ent['row_id']}': next to metrics of '{ent['reached_by']}' "
+                                     f"grouped finer than {ent['row_id']}, it repeats each {ent['row_id']}'s value")
             elif not facts and table and anchor_table and table != anchor_table:
                 item["issues"].append(f"reads table '{table}', not the fact table of the anchor ('{anchor_table}'): if "
                                       f"it is a lookup or mapping table, aggregating it reads that table's rows, not "
@@ -2291,7 +2384,7 @@ def probe_objects(runner: Runner, project: str, scope: dict, *, attributes: list
             warnings += [f"metric '{n}': {x}" for x in item["issues"]]
             met_out.append(item)
 
-    period, filt, fcond, partner, filt_rows, ent_total, ent_filtered, total = model_wide
+    period, filt, fcond, partner, filt_rows, ent_total, ent_filtered, total, filt_value = model_wide
 
     if ignores:
         seen = [it["name"] for it in met_out if it["name"].casefold() in {x.casefold() for x in ignores}
@@ -2361,6 +2454,22 @@ def probe_objects(runner: Runner, project: str, scope: dict, *, attributes: list
         for i, n in enumerate(chunk):
             ref_groups[n] = {d: [[r.get("g"), _num(r.get(f"m{i}"))] for r in rows[:PROBE_GROUPS_KEPT]]
                              for d, rows in rows_by.items() if rows}
+    # An operand that is blank on the whole model: a compound over it reads 0 everywhere, which looks like an answer
+    # (Mosaic reads a blank numerator over a filled denominator as 0; live 2026-12-22 on two tenants)
+    totals = {it["name"]: it["total"] for it in met_out if "total" in it}
+    zero = [it for it in met_out if it.get("total") == 0 and formula_operands(mets_by[it["name"]].get("formula") or "", list(mets_by))]
+    unread = list(dict.fromkeys(o for it in zero for o in formula_operands(mets_by[it["name"]]["formula"], list(mets_by)) if o not in totals))
+    for chunk in [unread[i:i + max(batch, 1)] for i in range(0, len(unread), max(batch, 1))]:
+        r = rows_of(ask("SELECT " + ", ".join(f"SUM({quote_ident(o)}) AS m{i}" for i, o in enumerate(chunk)) + f" FROM {M}{base}"))  # nosec B608
+        if r:
+            totals.update({o: _num(r[0].get(f"m{i}")) for i, o in enumerate(chunk)})
+    for it in zero:
+        empty = [o for o in formula_operands(mets_by[it["name"]]["formula"], list(mets_by)) if o in totals and totals[o] is None]
+        if empty:
+            it["issues"].append(f"reads 0 on the whole model because {', '.join(repr(o) for o in empty)} "
+                                f"{'is' if len(empty) == 1 else 'are'} blank everywhere: not a real 0. Fix that metric first "
+                                f"(its aggregation or its condition)")
+            warnings.append(f"metric '{it['name']}': {it['issues'][-1]}")
     prev_items = {m.get("name"): m for m in (previous or {}).get("metrics") or []}
     for n, it in probed.items():
         ops = operands.get(n) or []
@@ -2786,26 +2895,35 @@ def relationship_pairs(scope: dict, *, entity: str = "", levels: dict[str, str] 
 
 
 def pair_fact(scope: dict, child: str, parent: str) -> dict[str, Any] | None:
-    """The table whose rows a pair is tested on, with several facts: one that both reach, where the child has the
-    most values (its counted ones, else the table's rows). None with one fact, or when the scope doesn't say."""
+    """The table whose rows a pair is tested on, with several facts: one that holds both (no join: a join to a table
+    with fewer keys drops the other rows, and both counts with them), else one that both reach; then where the child
+    has the most values (its counted ones, else the table's rows). None with one fact, or when the scope doesn't say."""
     if reached_facts(scope, child) is None or reached_facts(scope, parent) is None:
         return None
     tables = [t for t in [*(scope.get("facts") or []), *(scope.get("dimension_tables") or [])]
               if t.get("anchor") and not t.get("anchor_reads_several_tables")
               and reach_of(scope, child, t["table"]) == reach_of(scope, parent, t["table"]) == "reaches"]
-    return max(tables, key=lambda t: (values_on(scope, child, t["table"]) or 0, t.get("rows") or 0), default=None)
+    both = set(held_on(scope, child) or ()) & set(held_on(scope, parent) or ())
+    return max(tables, key=lambda t: (t["table"].casefold() in both, values_on(scope, child, t["table"]) or 0,
+                                      t.get("rows") or 0), default=None)
 
 
 def relationship_queries(model: str, pairs: list[dict], *, where: str = "", batch: int = 10,
                          scope: dict | None = None) -> list[dict[str, Any]]:
     """Distinct children, parents and pairs, several pairs per query. With several facts (`scope`) each query reads
     one fact's rows: attributes of different facts in one attribute-only query change each other's counts (seen
-    2026-12-08: 134,250 events read 109,954 and 7,697 beside other columns), and made pairs look dependent."""
+    2026-12-08: 134,250 events read 109,954 and 7,697 beside other columns), and made pairs look dependent. An
+    attribute on another table brings that table's join into the whole query, so only pairs that need the same
+    tables share one (live 2026-12-22: 134,250 events beside columns of the fact's own table and of a table with
+    every key, 7,697 beside a column of a table with 6% of the keys)."""
     clause = f" WHERE {where}" if where else ""
-    by_fact: dict[str, tuple[dict | None, list[dict]]] = {}
+    by_fact: dict[tuple[str, tuple[str, ...]], tuple[dict | None, list[dict]]] = {}
     for pr in pairs:
         fact = pair_fact(scope, pr["child"], pr["parent"]) if scope else None
-        by_fact.setdefault(str((fact or {}).get("table") or ""), (fact, []))[1].append(pr)
+        table = str((fact or {}).get("table") or "")
+        joined = {"/".join(ts) for n in (pr["child"], pr["parent"]) for ts in [held_on(scope, n) or []]
+                  if ts and table.casefold() not in ts} if scope and fact else set()
+        by_fact.setdefault((table, tuple(sorted(joined))), (fact, []))[1].append(pr)
     queries = []
     for fact, chunk in [(f, ps[i:i + max(batch, 1)]) for f, ps in by_fact.values() for i in range(0, len(ps), max(batch, 1))]:
         def count(expr: str, _fact: dict | None = fact) -> str:
@@ -2852,9 +2970,10 @@ def review_relationships(runner: Runner, project: str, scope: dict, *, entity: s
     tests: list[dict[str, Any]] = []
     pending = 0
 
-    def run(pairs: list[dict]) -> None:
+    def run(pairs: list[dict], size: int = batch) -> None:
         nonlocal pending
-        queries = relationship_queries(model, pairs, where=where, batch=batch, scope=scope)
+        queries = relationship_queries(model, pairs, where=where, batch=size, scope=scope)
+        again: list[dict] = []
         for i, q in enumerate(queries):
             log(f"relationships {i + 1}/{len(queries)}")
             try:
@@ -2869,11 +2988,21 @@ def review_relationships(runner: Runner, project: str, scope: dict, *, entity: s
             counts = {n: svm.number(row.get(f"a{k}")) for k, n in enumerate(q["attributes"])}
             for j, pr in enumerate(q["pairs"]):
                 pv = svm.number(row.get(f"p{j}"))
+                # fewer children than the fact is known to hold: a column of this query joined a table that lacks some
+                known = values_on(scope, pr["child"], q["fact"]) if q["fact"] and not where else None
+                short = known is not None and (counts.get(pr["child"]) or 0) < 0.99 * known
+                if short and len(q["pairs"]) > 1:
+                    again.append(pr)
+                    continue
                 if counts.get(pr["child"]) is None or pv is None:
                     tests.append({**pr, "verdict": "error", "error": "missing counts in reply"})
                     continue
                 tests.append({**pr, **classify_pair(counts[pr["child"]], counts[pr["parent"]] or 0, pv, pr["kind"]),
-                              **({"fact": q["fact"]} if q["fact"] else {})})
+                              **({"fact": q["fact"]} if q["fact"] else {}),
+                              **({"matched_only": f"{counts[pr['child']]:,.0f} of {known:,.0f} values: the parent's table "
+                                                  f"lacks the rest"} if short else {})})
+        if again:
+            run(again, 1)
 
     # Phase 1: the entity key against every attribute; phase 2: same-level candidate pairs.
     run(entity_pairs(scope, entity))
@@ -2945,6 +3074,48 @@ def _object_ids(export: dict | None) -> dict[str, str]:
             if oid and info.get("name"):
                 out[str(oid)] = str(info["name"]).lower()
     return out
+
+
+def objects_by_name(findings_doc: dict, export: dict, statuses: tuple[str, ...]) -> tuple[list[str], list[str]]:
+    """Object ids belong to one copy of a model; names travel. For each planned action (or item in it) that carries an
+    `object_id`: kept when the export has it; else taken from the export by its `object_name` when exactly one object
+    of its kind has that name. Edits the findings in place; returns (problems, warnings)."""
+    model = _export_model(export) or {}
+    ids: dict[str, str] = {}
+    named: dict[tuple[str, str], list[str]] = {}
+    for key, kind in (("tables", "table"), ("attributes", "attribute"), ("factMetrics", "metric"), ("metrics", "metric")):
+        for o in model.get(key) or []:
+            info = o.get("information") or {}
+            oid, name = info.get("objectId") or o.get("id") or info.get("id"), info.get("name")
+            if oid and name:
+                ids[str(oid)] = str(name)
+                for k in (kind, ""):
+                    named.setdefault((k, str(name).casefold()), []).append(str(oid))
+    problems, warnings = [], []
+
+    def fix(fid: str, args: dict) -> None:
+        oid = str(args.get("object_id") or "")
+        if oid and oid not in ids:
+            name = str(args.get("object_name") or args.get("current_name") or "")
+            word = str(args.get("kind") or args.get("object_type") or "").lower()
+            kind = next((k for k in ("attribute", "metric", "table") if k in word), "")
+            hits = named.get((kind, name.casefold()), []) if name else []
+            if len(hits) == 1:
+                args["object_id"] = hits[0]
+                warnings.append(f"{fid}: '{name}' has another object id in this copy of the model: taken from the export")
+            else:
+                problems.append(f"{fid}: object id {oid[:8]}… isn't in the export, and "
+                                + (f"{len(hits)} objects are named '{name}'" if name else "the action has no object_name to find it by"))
+    for f in findings_doc.get("findings") or []:
+        if f.get("status") not in statuses:
+            continue
+        for a in f.get("actions") or []:
+            args = a.get("args") or {}
+            fix(str(f.get("id")), args)
+            for it in args.get("items") or [] if isinstance(args.get("items"), list) else []:
+                if isinstance(it, dict):
+                    fix(str(f.get("id")), it)
+    return problems, warnings
 
 
 def _is_interval(name: str, base: str) -> bool:
@@ -3110,7 +3281,10 @@ def apply_reference_changes(bank: dict, changes: list[dict], *, round_no: int | 
                             apply: bool = False) -> dict[str, Any]:
     """Find saved SQL (question, best answer, expected) naming a name the model no longer has. With apply,
     rewrite it when the name has exactly one replacement (reason kind model_change, history kept); the rest
-    is unresolved: no replacement, several candidates, or an unquoted mention."""
+    is unresolved: no replacement, several candidates, an unquoted mention, or a rewrite the bank's own rules refuse
+    (a best answer that would equal the question's SQL). A dry run goes through the same rules on a copy."""
+    if not apply:
+        return {**apply_reference_changes(copy.deepcopy(bank), changes, round_no=round_no, apply=True), "applied": False}
     gone = [c for c in changes]
     rewritten, unresolved = [], []
     for q in bank.get("questions") or []:
@@ -3170,6 +3344,7 @@ def apply_reference_changes(bank: dict, changes: list[dict], *, round_no: int | 
                     unresolved[:] = [u for u in unresolved if not (u["question"] == q.get("id") and u["where"] == where
                                                                    and u["name"] in names)]
                     unresolved.append({"question": q.get("id"), "where": where, "name": ", ".join(names), "candidates": [],
+                                       "refused": True,
                                        "why": "; ".join(res.get("problems") or []) + ": write it again for the new names"})
                     continue
             rewritten.append(entry)
@@ -3334,10 +3509,13 @@ def reference_findings(changes: list[dict], usage: dict, round_no: int | None) -
     for name, items in by_name.items():
         qs = sorted({str(u["question"]) for u in items})
         cands = next((u["candidates"] for u in items if u["candidates"]), [])
+        refused = all(u.get("refused") for u in items)       # the new name is known; the rewritten SQL isn't accepted
         out.append(integrity_finding(
             f"N-{_slug(name)}", f"Saved SQL names '{name}', which the model no longer has", "attribute",
             f"{len(qs)} question(s) ({', '.join(qs[:10])}) name '{name}' in {sorted({u['where'] for u in items})}: "
             + "; ".join(sorted({u['why'] for u in items})) + (f". Candidates: {cands}" if cands else ""),
+            "The new name is known, but the rewritten SQL is refused for the reason above. Write a new best answer for "
+            "each question, independent of its own SQL (best-answer, reason kind model_change), or decline." if refused else
             "Say which name replaces it (the SQL is then rewritten with reason kind model_change), or decline to "
             "rewrite the questions as not answerable. A best answer whose value moves after a rewrite needs your "
             "confirmation.", round_no=round_no, questions=qs, source="references"))
@@ -3670,8 +3848,10 @@ def tables_from_export(scope: dict, export: dict | None, counted: dict | None = 
                                          "many_to_many" if a in loose[t] else "not_reached",
                                          "source": "export"} for t in tables}
     own = {t: set(graph["on_table"].get(t, ())) for t in tables}
+    held = {a: sorted(ts) for a, ts in sorted(graph["attr_tables"].items()) if ts}
     keys = {t: sorted(a for a, lt in graph["lookup"].items() if lt == t) for t in tables}
     return {"tables": tables, "dimensions": dims, "reach": reach, "source": "export", "own": own, "keys": keys,
+            "attribute_tables": held,
             "own_dates": {t: _own_dates(t, graph, scope, metric_tabs) for t in tables}}
 
 
@@ -3808,8 +3988,8 @@ def reached_facts(scope: dict, name: str) -> list[dict[str, Any]] | None:
 
 
 def _dates_reaching(scope: dict, table: str) -> list[str]:
-    return [a["name"] for a in scope.get("attributes") or []
-            if (a.get("type", "").lower() in ("date", "timestamp") or looks_like_stored_date(a))
+    dates = dated_attributes(scope)
+    return [a["name"] for a in scope.get("attributes") or [] if a["name"] in dates
             and reach_of(scope, a["name"], table) == "reaches" and (_distinct(a) or 0) >= 2]
 
 
@@ -3874,6 +4054,40 @@ def multi_fact_entity(scope: dict) -> dict[str, Any] | None:
                     f"reaches {best[2]} of {len(facts)} fact tables: no attribute reaches them all"}
 
 
+def entity_facts(scope: dict, dimensions: list[dict], entity: str) -> list[dict]:
+    """Dimension tables that are facts as well: keyed on the model's entity, with a metric that adds its rows up (a Sum
+    or a Count: headcount on the employees' table, balances on the accounts'). Larger facts join through it, which made
+    it look like a dimension only, but it is what the entity's own totals are read from. A table with averages alone,
+    or one that describes another entity, stays a dimension."""
+    formulas = {m["name"]: str(m.get("formula") or "") for m in scope.get("metrics") or []}
+    return [d for d in dimensions if _base_name(str(d.get("key") or "")) == _base_name(entity) and d.get("anchor")
+            and any(re.match(r"\s*(sum|count)\s*\(", formulas.get(n, ""), re.I) for n in d.get("metrics") or [])]
+
+
+def held_on(scope: dict, name: str) -> list[str] | None:
+    """The tables an attribute's forms read, casefolded (scope.json `attribute_tables`, from the model export; a time
+    attribute's are its date's), or None when the scope doesn't say."""
+    tables = scope.get("attribute_tables") or {}
+    base = _base_name(name)
+    if base not in tables:
+        m = _TIME_FORM.match(base)
+        base = m.group(1).casefold() if m else base
+    return tables.get(base)
+
+
+def home_table(scope: dict, name: str, *, facts_only: bool = False) -> dict[str, Any] | None:
+    """The metric table (one of scope's facts or dimension tables) that holds an attribute itself: the one with the
+    most of its values, then the one keyed on it, then the largest. None when none does or the scope doesn't say."""
+    held = held_on(scope, name)
+    if not held:
+        return None
+    tables = [t for t in [*(scope.get("facts") or []), *([] if facts_only else scope.get("dimension_tables") or [])]
+              if str(t.get("table")).casefold() in held and t.get("anchor")]
+    return max(tables, key=lambda t: (values_on(scope, name, t["table"]) or 0,
+                                      _base_name(str(t.get("row_id") or t.get("key") or "")) == _base_name(name), _rows(t)),
+               default=None)
+
+
 def reuse_fact_structure(scope: dict, previous: dict) -> dict[str, Any] | None:
     """A metric-only round (scope --reuse-profiles) keeps the previous round's facts, dimension tables, reach and
     entity when the same tables carry the raw metrics: no fact or attribute changed. The rows come from this
@@ -3886,7 +4100,7 @@ def reuse_fact_structure(scope: dict, previous: dict) -> dict[str, Any] | None:
     if set(tables) != before:
         return None
     out = {k: copy.deepcopy(previous[k]) for k in ("facts", "dimension_tables", "reach", "entity", "table_counts",
-                                                     "undercounted_keys", "several_parents") if k in previous}
+                                                     "undercounted_keys", "several_parents", "attribute_tables") if k in previous}
     for f in out["facts"] + out.get("dimension_tables", []):
         f["rows"] = tables[str(f["table"]).casefold()]["rows"]
     out["fact_source"] = f"{previous.get('fact_source') or 'previous round'} (reused: only derived metrics changed)"
@@ -3933,6 +4147,8 @@ def fact_structure(runner: Runner | None, project: str, scope: dict, *, export: 
             if res["source"] == "export":
                 res = tables_from_export(scope, export, counted) or res
     out: dict[str, Any] = {"fact_source": res["source"], "reach": res["reach"]}
+    if res.get("attribute_tables"):
+        out["attribute_tables"] = res["attribute_tables"]
     if res.get("not_asked"):
         out["reach_not_asked"] = res["not_asked"]
     if counted.get("pending"):
@@ -3977,6 +4193,16 @@ def fact_structure(runner: Runner | None, project: str, scope: dict, *, export: 
     entity = multi_fact_entity(view)
     if entity:
         out["entity"] = entity
+        promoted = entity_facts(scope, out["dimension_tables"], entity["attribute"])
+        if promoted:
+            out["dimension_tables"] = [d for d in out["dimension_tables"] if d not in promoted]
+            facts += [{**{k: v for k, v in d.items() if k not in ("key", "evidence")}, "row_id": entity["attribute"],
+                       "entity_table": True} for d in promoted]
+            facts.sort(key=lambda f: -_rows(f))
+            for k in ("facts", "facts_reached"):
+                entity[k] += len(promoted)
+            entity["note"] = ("reaches every fact table" if entity["facts_reached"] == entity["facts"] else
+                              f"reaches {entity['facts_reached']} of {entity['facts']} fact tables: no attribute reaches them all")
     if res["source"] == "query" and not reach and len(facts) > 1:
         out["reach_note"] = "reach not tested (--no-reach): checks use the model's one anchor"
     if pending:
@@ -4444,6 +4670,7 @@ def dates_filtering_through_an_entity(scope: dict, export: dict | None) -> list[
     rows = {str(f["table"]).casefold(): _num(f.get("rows")) for f in scope.get("facts") or []}
     distinct = {_base_name(a["name"]): _distinct(a) for a in scope.get("attributes") or [] if _distinct(a)}
     tables = {n: {t.casefold() for t in ts} for n, ts in _attribute_tables(model).items()}
+    on_rows = {t.casefold(): {_base_name(a): _num(n) for a, n in v.items()} for t, v in (scope.get("table_counts") or {}).items()}
     names = {str((a.get("information") or {}).get("name") or "").casefold(): a for a in model.get("attributes") or []}
     out = []
     for r in _export_relationships(model, export):
@@ -4451,7 +4678,8 @@ def dates_filtering_through_an_entity(scope: dict, export: dict | None) -> list[
         if not kinds & {"date", "time_stamp"}:
             continue
         for t in sorted(tables.get(r["parent"], set()) & tables.get(r["child"], set())):
-            n, d = rows.get(t), distinct.get(r["child"])
+            # the entities on that table's own rows when counted: the model may hold many more of them
+            n, d = rows.get(t), (on_rows.get(t) or {}).get(r["child"]) or distinct.get(r["child"])
             if n and d and n > 1.01 * d:
                 out.append({"date": str((names[r["parent"]].get("information") or {}).get("name")), "entity": r["child"],
                             "table": t, "rows": n, "entities": d})
@@ -4544,12 +4772,14 @@ def _relationship_check(f: dict) -> list[tuple[str, str]] | None:
 
 
 def resolved_findings(findings_doc: dict, current: list[dict],
-                      relationships: list[dict] | None = None, command: str = "join-paths") -> dict[str, list[str]]:
+                      relationships: list[dict] | None = None, command: str = "join-paths",
+                      tested: Callable[[dict], bool] | None = None) -> dict[str, list[str]]:
     """Findings an earlier join-paths or references run raised, or any finding whose check names `command`
     (probe's findings name probe or join-paths): the ones this run no longer raises are resolved (their check
     passes now), the rest still present. A lost relationship (L-) is raised only in the round it goes missing,
     so it is resolved only when the relationship is in this export again; without an export it is
-    "not_checked"."""
+    "not_checked". `tested(finding)` says whether this run repeated the finding's own test: join-paths filters a
+    sample of the attributes, and one outside it is "not_checked", never resolved."""
     now = {x for f in current for x in [f["id"]] + list(f.get("covers") or [])}
     have = {(str(r.get("parent") or "").casefold(), str(r.get("child") or "").casefold())
             for r in relationships or []}
@@ -4569,7 +4799,7 @@ def resolved_findings(findings_doc: dict, current: list[dict],
         elif f["id"] == "R-invalid-relationships" and command == "join-paths" and relationships is None:
             out["not_checked"].append(f["id"])          # only an export shows Mosaic's own status
         elif rel is None:
-            out["resolved"].append(f["id"])
+            out["resolved" if tested is None or tested(f) else "not_checked"].append(f["id"])
         elif relationships is None:
             out["not_checked"].append(f["id"])
         else:
@@ -4578,6 +4808,35 @@ def resolved_findings(findings_doc: dict, current: list[dict],
     if not out["not_checked"]:
         del out["not_checked"]
     return out
+
+
+def join_paths_tested(attributes: dict[str, dict[str, dict]]) -> Callable[[dict], bool]:
+    """Did this join-paths run (its `attributes` results) repeat a finding's test? A filter finding needs the filter
+    applied on each fact it was raised for (its check's `anchors`; at least one fact for older findings), a join
+    finding needs the attribute's groups read. A finding that names no attribute was judged on the whole run."""
+    by = {_base_name(n): per for n, per in attributes.items()}
+
+    def tested(f: dict) -> bool:
+        for c in f.get("checks") or []:
+            if c.get("command") != "join-paths" or not c.get("attribute"):
+                continue
+            per = by.get(_base_name(str(c["attribute"]))) or {}
+            if "filter" in str(c.get("expect") or ""):
+                applied = {a for a, r in per.items() if (r.get("filter") or {}).get("verdict") == "ok"}
+                if not applied or not set(c.get("anchors") or []) <= applied:
+                    return False
+            elif not any(r.get("verdict") in ("joined", "single_value") for r in per.values()):
+                return False
+        return True
+    return tested
+
+
+def filters_to_retest(findings_doc: dict) -> set[str]:
+    """Attributes (base names) of the filter findings the user didn't decline: join-paths tests these filters whatever
+    the sample, since verify-changes closes the findings on the result."""
+    return {_base_name(str(c["attribute"])) for f in findings_doc.get("findings") or [] if f.get("status") != "declined"
+            for c in f.get("checks") or [] if c.get("command") == "join-paths" and c.get("attribute")
+            and "filter" in str(c.get("expect") or "")}
 
 
 def filter_finding(n: str, probs: list[dict], *, rel_note: str = "", metrics: list[str] | None = None,
@@ -4598,7 +4857,8 @@ def filter_finding(n: str, probs: list[dict], *, rel_note: str = "", metrics: li
            if proposal else "Create the relationship (wire_relationships); say which, or decline."),
         round_no=round_no, source=source,
         actions=[_relationship_action(proposal)] if proposal else None,
-        checks=[{"command": "join-paths", "attribute": n, "expect": "filter ok"}])
+        checks=[{"command": "join-paths", "attribute": n, "expect": "filter ok",
+                 **({"anchors": sorted({str(p["anchor"]) for p in probs})} if probs else {})}])
 
 
 def parent_counts(ask: Callable[[str], dict | None], M: str, base: str, gaps: list[dict],
@@ -4680,12 +4940,13 @@ JOIN_PATHS_FILTER_SAMPLE = 8   # per fact: attributes the export predicts safe w
 
 
 def join_path_plan(scope: dict, export: dict | None, *, max_attributes: int = 300,
-                   filter_sample: int = JOIN_PATHS_FILTER_SAMPLE) -> dict[str, Any]:
+                   filter_sample: int = JOIN_PATHS_FILTER_SAMPLE, retest: set[str] | None = None) -> dict[str, Any]:
     """Which checks join-paths asks, per fact, and how many queries that is (`--estimate` prints it before any
     query). With scope's export checks (scope --model-export), the filter test runs for every attribute the
     export predicts ignored (to confirm) and for a sample of the others (`filter_sample` per fact; 0 = all); an
     attribute mapped on the fact's own table and not in the sample isn't asked at all (it can't cross-join that
-    fact). Without them every attribute gets both tests, as before."""
+    fact). Without them every attribute gets both tests, as before. `retest`: attributes (filters_to_retest) whose
+    filter is tested in any case."""
     facts = fact_anchors(scope)
     multi = len(facts) > 1 and bool(scope.get("reach"))
     todo = _testable_attributes(scope, export)[:max_attributes]
@@ -4716,7 +4977,7 @@ def join_path_plan(scope: dict, export: dict | None, *, max_attributes: int = 30
                 if ftable else att["attribute"] in predicted
             if checks is None or filter_sample <= 0:
                 want_filter = True
-            elif gap:
+            elif gap or att["attribute"].casefold() in (retest or ()):
                 want_filter = True
             else:
                 want_filter = sampled < filter_sample
@@ -4742,7 +5003,7 @@ def join_path_plan(scope: dict, export: dict | None, *, max_attributes: int = 30
 def check_join_paths(runner: Runner | None, project: str, scope: dict, *, export: dict | None = None,
                      previous: dict | None = None, where: str = "", round_no: int | None = None,
                      max_attributes: int = 300, filter_sample: int = JOIN_PATHS_FILTER_SAMPLE,
-                     log: Callable[[str], None] = lambda s: None) -> dict[str, Any]:
+                     retest: set[str] | None = None, log: Callable[[str], None] = lambda s: None) -> dict[str, Any]:
     """Does every attribute join each fact table, and does filtering on it filter? Through the connector,
     per fact table's anchor: COUNT(<anchor>) grouped by the attribute, two smallest groups; both equal to
     the anchor's total is a cross join (no join path), and an error naming a join is the same verdict. Then
@@ -4755,7 +5016,7 @@ def check_join_paths(runner: Runner | None, project: str, scope: dict, *, export
     facts = fact_anchors(scope)
     multi = len(facts) > 1 and bool(scope.get("reach"))
     todo = _testable_attributes(scope, export)[:max_attributes]
-    asked = join_path_plan(scope, export, max_attributes=max_attributes, filter_sample=filter_sample)
+    asked = join_path_plan(scope, export, max_attributes=max_attributes, filter_sample=filter_sample, retest=retest)
     results: dict[str, dict[str, dict]] = {}
     skipped: dict[str, list[str]] = {}
     for fact in facts:
@@ -5320,7 +5581,18 @@ def existing_lookup_tables(scope: dict, *, relationships: dict | None = None, pr
 
 _PERIOD_PREFERRED = re.compile(r"\b(period|reporting|snapshot|as of|activity|month)\b", re.I)
 PERIOD_EVENT_SHARE = 0.9      # at least this share of entities with one period: an event date, not a snapshot period
+PERIOD_ROWS_TOLERANCE = 1.01  # rows per entity and period up to here: one each (a snapshot at the entity's grain)
 PERIOD_SNAPSHOT_AVG = 1.5     # at least this many periods per entity on average: a snapshot period
+
+
+def dated_attributes(scope: dict) -> set[str]:
+    """Attributes that hold dates: typed, or stored as a number or text. A time attribute is read by its id form; its
+    start and label forms are left out."""
+    attrs = scope.get("attributes") or []
+    forms = {c["name"]: form_alias(c["name"].lower()).endswith("__id")
+             for cols in time_attribute_columns(attrs).values() for c in cols}
+    return {a["name"] for a in attrs
+            if forms.get(a["name"], (a.get("type") or "").lower() in ("date", "timestamp") or looks_like_stored_date(a))}
 
 
 def guess_period(scope: dict, among: list[str] | None = None, own: set[str] | None = None) -> str:
@@ -5334,8 +5606,8 @@ def guess_period(scope: dict, among: list[str] | None = None, own: set[str] | No
         if main.get("period"):
             return str(main["period"])
         among = [a["name"] for a in scope.get("attributes") or [] if reach_of(scope, a["name"], main["table"]) != "not_reached"]
-    dated = [a for a in scope.get("attributes") or []
-             if (a.get("type", "").lower() in ("date", "timestamp") or looks_like_stored_date(a))
+    dates = dated_attributes(scope)
+    dated = [a for a in scope.get("attributes") or [] if a["name"] in dates
              and _PERIOD_NAME.search(_words(a["name"])) and (_distinct(a) or 0) >= 2
              and (among is None or a["name"] in among)]
     if not dated:
@@ -5434,13 +5706,23 @@ def period_profile(runner: Runner, project: str, model: str, scope: dict, where:
         return out
     share = (one or 0) / n
     kind = "event" if share >= PERIOD_EVENT_SHARE else "snapshot" if (avg or 0) >= PERIOD_SNAPSHOT_AVG else "mixed"
+    # a snapshot holds one row per entity and period. More rows than that: the entity repeats for another reason
+    # (it has several events), or the snapshot is kept at a finer grain. No row id to tell which
+    rows, keyed_on_row = _num(((scope.get("anchor") or {}).get("counts") or {}).get(anchor)), entity == (main or {}).get("row_id")
+    per_period = rows / (n * avg) if kind == "snapshot" and rows and avg and not where and not keyed_on_row else None
+    if per_period and per_period > PERIOD_ROWS_TOLERANCE:
+        kind = "mixed"
+        out["rows_per_entity_and_period"] = round(per_period, 3)
     out.update({"kind": kind, "entity": entity, "entities": n, "one_period_share": round(share, 4),
                 "avg_periods_per_entity": avg,
                 "note": {"event": "one period per entity: an event date. Time attributes give its calendar; a "
                                   "latest-period flag would mean nothing",
                          "snapshot": "entities repeat across periods: a snapshot. 'Latest' is the latest observed "
                                      "period",
-                         "mixed": "neither clearly a snapshot nor an event date: check before adding a "
+                         "mixed": (f"entities repeat across periods, but with {per_period:.2f} rows per entity and "
+                                   f"period: events, or a snapshot at a finer grain. No latest-period flag unless it "
+                                   f"is a snapshot") if per_period and kind == "mixed" else
+                                  "neither clearly a snapshot nor an event date: check before adding a "
                                   "latest-period flag"}[kind]})
     return out
 
@@ -5519,7 +5801,7 @@ def lookup_suggestions(scope: dict, *, period: str = "", max_code_values: int = 
                     "load_format": (load_formats(export).get(_table_key(table)) if from_export else None)})
     lost_by = {a["name"]: [x for x in a.get("issues") or [] if "keeps" in x and "fact rows" in x]
                for a in (probes or {}).get("attributes") or []}
-    anchor_of = {a["name"]: a.get("anchor") for a in (probes or {}).get("attributes") or []}
+    anchor_of = {a["name"]: a.get("lost_anchor") or a.get("anchor") for a in (probes or {}).get("attributes") or []}
     for n, lost in lost_by.items():
         if lost and n in names:   # rows lost through an attribute's lookup, whether or not it gets a CSV
             g = existing.get(in_table.get(n, ""), {})
@@ -5553,7 +5835,9 @@ def lookup_suggestions(scope: dict, *, period: str = "", max_code_values: int = 
                     "action": {"kind": "show_forms", "args": {"attribute": h["attribute"], "forms": [h["form"]]}},
                     "columns": [], "new_forms": [], "new_attributes": []})
     period_attr = period or guess_period(scope)
-    event_period = period_kind(scope, period_attr) == "event"   # an event date: a 'latest' flag means nothing
+    # an event date: a 'latest' flag means nothing. Nor is it offered for a period that may be one (scope's note says why)
+    event_period = period_kind(scope, period_attr) == "event" or (
+        (scope.get("period") or {}).get("attribute") == period_attr and "rows_per_entity_and_period" in scope["period"])
     latest = any("latest" in n.lower() or "current period" in n.lower() for n in names)
     if time_attributes:
         for a in attrs:
@@ -5880,13 +6164,14 @@ def _blank_note(blank: float | None, attribute: str, lost: list[str] | None = No
 
 def _read_table_rows(runner: Runner, project: str, model: str, read_as: dict[str, str], columns: list[str],
                      where: str = "") -> tuple[list[list[str]] | None, str | None]:
-    """A table's rows through the connector: an attribute-only query reads the lookup itself. Blanks stay blank
-    (CAST alone turns a NULL into 0). Columns with no connector name come back blank."""
+    """A table's rows through the connector: an attribute-only query reads the lookup itself, rows with no fact
+    included, but only when each column is read with attribute_text (a CASE with an ELSE is worked out on one table
+    Mosaic picks: 11 of 18 and 972 of 1,495 rows, live 2026-12-22 on two tenants). Blanks stay blank (CAST alone turns
+    a NULL into 0). Columns with no connector name come back blank."""
     readable = [c for c in columns if read_as.get(c)]
     if not readable:
         return [], None
-    cols = ", ".join(f"CASE WHEN {quote_ident(read_as[c])} IS NULL THEN '' ELSE CAST({quote_ident(read_as[c])} AS VARCHAR) "
-                     f"END AS c{i}" for i, c in enumerate(readable))
+    cols = ", ".join(f"{attribute_text(quote_ident(read_as[c]))} AS c{i}" for i, c in enumerate(readable))
     clause = f" WHERE {where}" if where else ""
     sql = f"SELECT {cols} FROM {quote_model(model)}{clause} GROUP BY {', '.join(str(i + 1) for i in range(len(readable)))}"  # nosec B608  # identifiers are quoted; the connector is read-only
     parsed = parse_query_result(runner.call("query", {"project": project, "query": sql}))
@@ -6268,6 +6553,9 @@ def _compare(q: dict, rows: list[dict], ref: list[dict], tol: float,
         cmp = svm.compare_rows(rows, ref, keys, measures, float(tol), str(q.get("id")))
         if blank_only:
             cmp["blank_only_rows"] = blank_only   # left out of the pairing on both sides
+        if cmp["status"] == "empty" and "--allow-empty" in str(cmp.get("note") or ""):   # that command's option, not grade's
+            cmp["note"] = ("both sides returned no rows; check the query or, when none is the right answer, mark the "
+                           "question \"zero_is_blank\": true (question-edit --edits)")
         return {"ok": "pass", "mismatch": "fail", "empty": "empty"}.get(cmp["status"], "fail"), cmp, None
     except SystemExit as e:
         msg = str(e)
@@ -6486,19 +6774,24 @@ def compound_metric_names(metrics: list[dict]) -> dict[str, str]:
     return out
 
 
+DERIVED_COUNT = "derived count"
 _ONE_CALL = re.compile(r"^\s*\w+\s*\((?:[^()]|\([^()]*\))*\)\s*$")   # one function call, nothing after it
 
 
 def non_sum_fact_metrics(metrics: list[dict]) -> dict[str, str]:
-    """Fact metrics that don't aggregate with Sum (Count, Avg, Min, Max), and derived counts: {name: aggregation}."""
+    """Fact metrics that don't aggregate with Sum (Count, Avg, Min, Max), and derived counts: {name: aggregation}. A
+    count is "count" when it counts a table's column and DERIVED_COUNT when it is a derived metric (conditional,
+    guided, or a count of another metric): the two read right in opposite shapes (count_metric_lint)."""
     out = {}
     for m in metrics or []:
         f = str(m.get("formula") or "").strip()
         agg = (re.match(r"^\s*(\w+)\(", f) or [None, ""])[1].lower()
         # a derived count too: a conditional count's formula is one Count(...) call (seen live 2026-12-11: SUM(CASE ...
         # THEN <conditional count> END) read every row's share as 100%)
-        if agg in ("count", "avg", "min", "max") and (_RAW_METRIC.match(f) or (agg == "count" and _ONE_CALL.match(f))):
+        if agg in ("count", "avg", "min", "max") and _RAW_METRIC.match(f):
             out[str(m.get("name") or "")] = agg
+        elif agg == "count" and _ONE_CALL.match(f):
+            out[str(m.get("name") or "")] = DERIVED_COUNT
     return out
 
 
@@ -6611,15 +6904,13 @@ def _call_spans(text: str, name: str) -> list[tuple[int, int]]:
 
 
 def wrapped_aggregate_lint(sql: str, aggregates: dict[str, str] | None) -> list[str]:
-    """A fact metric that isn't a sum (Count, Avg, Min, Max) read inside CASE or CAST, or in a query with a window
-    function, loses its own aggregation: the outer function aggregates the raw column. A count of ids then sums
-    the ids (seen live 2026-11-24: an approval rate of 776.7 from SUM(CASE ... THEN <count metric> END), and a
-    LAG over a subquery's SUM(<count metric>) reading 267,821 for about 200). Read it plain in a subquery, or
-    count the entity's rows another way."""
+    """A fact metric that averages (Avg, Min, Max) read inside CASE or CAST, or in a query with a window function,
+    loses its own aggregation: the outer function aggregates the raw column (seen live 2026-11-24). Read it plain in a
+    subquery. Counts have their own rule (count_metric_lint)."""
     if not aggregates or not (sql or "").strip():
         return []
     text = _SQL_LITERAL.sub("''", sql)
-    named = [n for n in aggregates if _mentions(text, n)]
+    named = [n for n, agg in aggregates.items() if agg not in ("count", DERIVED_COUNT) and _mentions(text, n)]
     if not named:
         return []
     spans = [("CASE", a, b) for a, b in _case_spans(text)] + [("CAST", a, b) for a, b in _call_spans(text, "cast")]
@@ -6636,12 +6927,117 @@ def wrapped_aggregate_lint(sql: str, aggregates: dict[str, str] | None) -> list[
         return []
     shown = "; ".join(f"'{n}' ({aggregates[n]}) inside {', '.join(k)}" for n, k in hits.items())
     return [f"it reads a fact metric that isn't a sum outside its own aggregation ({shown}): Mosaic then aggregates "
-            f"the raw column with the outer function, so a count of ids sums the ids. "
-            + ("For a count, filter with WHERE in place of the CASE. In a subquery compare its values with a flat query "
-               "first: in some shapes SUM or COUNT of a count metric reads 1 per group there"
-               if any(aggregates[n] == "count" for n in hits) else
-               "Read the metric plain in a subquery (SUM(\"<metric>\") with no CASE, CAST or window), or count the rows "
-               "with another metric")]
+            f"the raw column with the outer function. Read the metric plain in a subquery (AVG(\"<metric>\") with no CASE, "
+            f"CAST or window), or count the rows with another metric"]
+
+
+_IN_SELECT = re.compile(r"\bin\s*\(\s*select\b", re.I)
+_CTE_BODY = re.compile(r"(?:\bwith\b(?:\s+recursive\b)?|,|\))\s*(?:[A-Za-z_]\w*|\"[^\"]*\")\s*(?:\([^()]*\)\s*)?\bas\s*\(\s*select\b", re.I)
+
+
+def _query_blocks(text: str) -> list[tuple[int, int]]:
+    """(start, end) of each subquery in a FROM or JOIN and of each WITH query; text has its literals blanked."""
+    out = _from_subqueries(text)
+    masked = _mask_names(text)
+    if re.match(r"\s*with\b", masked, re.I):
+        for m in _CTE_BODY.finditer(masked):
+            i, d = masked.index("(", re.search(r"\bas\s*\(\s*select\b", masked[m.start():m.end()], re.I).start() + m.start()), 0
+            for j in range(i, len(masked)):
+                d += {"(": 1, ")": -1}.get(masked[j], 0)
+                if d == 0:
+                    out.append((i + 1, j))
+                    break
+    return sorted(set(out))
+
+
+def _own_text(text: str, block: tuple[int, int], blocks: list[tuple[int, int]]) -> str:
+    """A query block's text without the subqueries inside it."""
+    a, b = block
+    for x, y in sorted((x for x in blocks if x != block and a <= x[0] and x[1] <= b), reverse=True):
+        if y <= b:
+            text, b = text[:x] + text[y:], b - (y - x)
+    return text[a:b]
+
+
+def count_metric_lint(sql: str, aggregates: dict[str, str] | None) -> list[str]:
+    """Counts read right in one form only, and the form depends on where the count is defined (every shape below live
+    2026-12-22, same on two tenants, with several metrics):
+    - a count of a table's column (a fact metric): COUNT("<metric>") is right in every shape tried. SUM is right in a
+      flat query, but SUM in a subquery whose result is summed again reads the number of groups (6 for 266; right when
+      the outer query holds a CASE, which keeps the two aggregations apart), SUM
+      beside a filter on a subquery (IN (SELECT ...)) reads the number of values, SUM(CASE ... THEN metric END) sums
+      the counted column (25,472 for 30, or blank for a text key), and a window function over a subquery's SUM too;
+    - a derived count (conditional, guided, a count of another metric): SUM("<metric>") is right, also in those
+      shapes; COUNT("<metric>") reads 1 per group. Inside a CASE neither works: SUM ignores the CASE's condition and
+      COUNT reads 1. Its condition belongs in WHERE."""
+    if not aggregates or not (sql or "").strip():
+        return []
+    text = _SQL_LITERAL.sub("''", sql)
+    counts = {n: agg for n, agg in aggregates.items() if agg in ("count", DERIVED_COUNT) and _mentions(text, n)}
+    if not counts:
+        return []
+    blocks = _query_blocks(text)
+    whole = (0, len(text))
+    masked = _mask_names(text)       # a quoted name can hold a keyword ("end date")
+    cases = _case_spans(masked)
+    sums, tallies = _call_spans(masked, "sum"), _call_spans(masked, "count")
+
+    def inside(spans: list[tuple[int, int]], at: int) -> tuple[int, int] | None:
+        hits = [x for x in spans if x[0] <= at < x[1]]
+        return min(hits, key=lambda x: x[1] - x[0]) if hits else None
+
+    def case_value(call: tuple[int, int], at: int) -> bool:   # the THEN or ELSE value of a CASE inside the call
+        c = inside([x for x in cases if call[0] <= x[0] and x[1] <= call[1]], at)
+        last = re.findall(r"\b(when|then|else)\b", masked[c[0]:at], re.I) if c else []
+        return bool(last) and last[-1].lower() != "when"
+
+    def aggregated_again(block: tuple[int, int]) -> bool:
+        # outwards from the subquery. Mosaic merges a level that only sums (or shifts) into the one below; a CASE
+        # anywhere in a level keeps them apart, and its sums are then right
+        around = sorted((b for b in blocks if b != block and b[0] <= block[0] and block[1] <= b[1]), key=lambda b: b[1] - b[0])
+        for level in around + [whole]:
+            own = _mask_names(_own_text(text, level, blocks))
+            if re.search(r"\bcase\b", own, re.I):
+                return False
+            if re.search(r"\bsum\s*\(|\)\s*over\s*\(", own, re.I):
+                return True
+        return False
+
+    facts: dict[str, set[str]] = {}
+    derived: dict[str, set[str]] = {}
+    for n, agg in counts.items():
+        bare = rf'|(?<![\w".]){re.escape(n)}(?![\w"(])' if re.fullmatch(r"[A-Za-z_]\w*", n) else ""
+        for m in re.finditer(rf'"{re.escape(n)}"{bare}', text, re.I):
+            at = m.start()
+            summed, tallied = inside(sums, at), inside(tallies, at)
+            if agg == DERIVED_COUNT:
+                if tallied and case_value(tallied, at):
+                    derived.setdefault(n, set()).add("COUNT(CASE ...) reads 1 per group")
+                elif tallied and re.fullmatch(r"\w+\s*\(\s*(?:all\s+)?", text[tallied[0]:at], re.I):
+                    derived.setdefault(n, set()).add("COUNT(...) reads 1 per group")
+                elif summed and case_value(summed, at):
+                    derived.setdefault(n, set()).add("SUM(CASE ...) ignores the CASE's condition")
+                continue
+            if not summed:
+                continue
+            block = inside(blocks, at) or whole
+            if case_value(summed, at):
+                facts.setdefault(n, set()).add("SUM(CASE ...) sums the counted column")
+            elif block != whole and aggregated_again(block):
+                facts.setdefault(n, set()).add("SUM in a subquery, summed or windowed again outside, reads the number of "
+                                               "groups or the counted column")
+            elif _IN_SELECT.search(_mask_names(_own_text(text, block, blocks))):
+                facts.setdefault(n, set()).add("SUM beside a filter on a subquery (IN (SELECT ...)) reads the number of values")
+    out = []
+    if facts:
+        out.append("it sums a count metric where Mosaic doesn't keep its own aggregation ("
+                   + "; ".join(f"'{n}': {', '.join(sorted(w))}" for n, w in facts.items())
+                   + "). Read it with COUNT(\"<metric>\") in place of SUM: right in every shape for a count of a table's column")
+    if derived:
+        out.append("it reads a derived count outside its own aggregation ("
+                   + "; ".join(f"'{n}': {', '.join(sorted(w))}" for n, w in derived.items())
+                   + "). Read it with SUM(\"<metric>\") and put the condition in WHERE")
+    return out
 
 
 def unqueryable_alias_lint(sql: str) -> list[str]:
@@ -6919,7 +7315,8 @@ def _sql_lint(sql: str, shifted: dict[str, dict] | None = None) -> list[str]:
     return (out + form_group_by_lint(sql) + time_shift_sql_lint(sql, shifted) + avg_decimal_lint(sql)
             + compound_filter_lint(sql, (shifted or {}).get(COMPOUNDS_KEY)) + attribute_subquery_lint(sql)
             + ntile_lint(sql) + window_shift_lint(sql)
-            + wrapped_aggregate_lint(sql, (shifted or {}).get(AGGREGATES_KEY)) + unqueryable_alias_lint(sql)
+            + wrapped_aggregate_lint(sql, (shifted or {}).get(AGGREGATES_KEY))
+            + count_metric_lint(sql, (shifted or {}).get(AGGREGATES_KEY)) + unqueryable_alias_lint(sql)
             + ignored_filter_lint(sql, (shifted or {}).get(IGNORED_FILTERS_KEY), (shifted or {}).get(METRIC_FACTS_KEY))
             + undercounted_key_lint(sql, (shifted or {}).get(UNDERCOUNTED_KEY)))
 
@@ -7216,6 +7613,12 @@ def edit_questions(bank: dict, edits: dict[str, Any], *, reason_kind: str, reaso
                                             "each still answers the question, else question-sql / best-answer"} if review else {})}
 
 
+def _same_sql_key(sql: str) -> str:
+    """SQL with its spaces and letter case levelled, literals kept as they are."""
+    parts = _SQL_LITERAL.split((sql or "").strip().rstrip(";"))
+    return "".join(p if i % 2 else re.sub(r"\s*([(),=<>])\s*", r"\1", _WS.sub(" ", p)).lower() for i, p in enumerate(parts)).strip()
+
+
 def add_questions(bank: dict, new: Any, *, reason: str, round_no: int | None = None,
                   time_shift: dict[str, dict] | None = None) -> dict[str, Any]:
     """Append questions to the bank, each with the round and the reason it was added for. One without an id gets the
@@ -7230,6 +7633,7 @@ def add_questions(bank: dict, new: Any, *, reason: str, round_no: int | None = N
     last = max(numbered, key=lambda m: int(m.group(2))) if numbered else None
     prefix, width, n = (last.group(1), len(last.group(2)), int(last.group(2))) if last else ("Q", 3, 0)
     texts = {_WS.sub(" ", str(q.get("question") or "")).strip().casefold(): q.get("id") for q in have}
+    sqls = {_same_sql_key(q["sql"]): q.get("id") for q in have if str(q.get("sql") or "").strip()}
     ready = []
     for q in items:
         q = {"domain_claims": [], "expected": {"source": "none"}, **copy.deepcopy(q)}
@@ -7244,6 +7648,13 @@ def add_questions(bank: dict, new: Any, *, reason: str, round_no: int | None = N
         same = texts.get(_WS.sub(" ", str(q.get("question") or "")).strip().casefold())
         if same:
             problems.append(f"{q['id']}: the bank already asks this ({same})")
+        key = _same_sql_key(str(q.get("sql") or ""))
+        if key and key in sqls and not same:
+            problems.append(f"{q['id']}: the same SQL as {sqls[key]}, so it tests nothing new: change what it asks, or "
+                            f"edit {sqls[key]}'s wording (question-edit)")
+        texts.setdefault(_WS.sub(" ", str(q.get("question") or "")).strip().casefold(), q["id"])
+        if key:
+            sqls.setdefault(key, q["id"])
         q["added"] = {"round": round_no, "reason": reason.strip()}
         ready.append({"id": q.pop("id"), **q})
     checked = check_bank({**bank, "questions": ready}, time_shift)
@@ -7268,10 +7679,12 @@ def question_versions(q: dict) -> dict[str, int]:
 
 def carry_results(bank: dict, results: dict, earlier: list[dict]) -> dict[str, Any]:
     """`results` (some of the bank's questions) completed with earlier runs' results for the rest, newest run first.
-    Each one says which run it is from. One whose SQL has changed since isn't carried: it needs a run."""
+    Each one says which run it is from. One whose SQL has changed since, or was run on another model, isn't carried:
+    it needs a run. `not_carried` says which and why."""
     model = str(bank.get("model") or "")
     have = {r.get("id") for r in results.get("results") or []}
     rows = list(results.get("results") or [])
+    left: dict[str, list[str]] = {}
     for q in bank.get("questions") or []:
         if q.get("id") in have:
             continue
@@ -7284,8 +7697,13 @@ def carry_results(bank: dict, results: dict, earlier: list[dict]) -> dict[str, A
                    svm.inject_model(best, model) if best.strip() else "")
             if now == (res.get("sql") or "", (res.get("best_run") or {}).get("sql") or ""):
                 rows.append({**res, "carried_from": res.get("carried_from") or doc.get("generated") or "an earlier run"})
+            else:
+                was = str(doc.get("model") or "")
+                left.setdefault(f"the earlier run is of another model ('{was}', this bank's is '{model}')"
+                                if was and was.casefold() != model.casefold() else
+                                "its SQL has changed since that run", []).append(str(q.get("id")))
             break
-    return {**results, "results": rows}
+    return {**results, "results": rows, **({"not_carried": left} if left else {})}
 
 
 def metrics_in_bank(bank: dict, scope: dict) -> dict[str, Any]:
@@ -7428,6 +7846,8 @@ def grade_bank(bank: dict, results: dict, *, bank_dir: str = ".", tolerance: flo
         lambda g: g.get("carried_from"), lambda g: g["verdict"] == "not_run"))
     summary["run"] = {"kind": "full" if not n_carried and not n_not else "partial",
                       "questions_run": len(graded) - n_carried - n_not, "carried": n_carried, "not_run": n_not}
+    if results.get("not_carried"):
+        summary["run"]["not_carried"] = results["not_carried"]
     if n_carried:
         summary["run"]["note"] = ("carried verdicts come from earlier runs: the model may have changed since, so they "
                                   "say nothing about this round")
@@ -8485,8 +8905,9 @@ def untokenized_expressions(kind: str, body: dict) -> list[str]:
 def build_plan(findings_doc: dict, *, model_id: str = "", statuses: tuple[str, ...] = PLANNED_STATUSES,
                python: str = "python3", quoting: str = "posix", project: str = "",
                bank: str = "question_bank.json", bundle_dir: str | None = None,
-               scope: dict | None = None) -> dict[str, Any]:
+               scope: dict | None = None, export: dict | None = None) -> dict[str, Any]:
     findings_doc = copy.deepcopy(findings_doc)    # inline specs become file paths below; leave the input alone
+    moved = objects_by_name(findings_doc, export, statuses) if export else ([], [])
     bundle = default_bundle_dir(str(findings_doc.get("model") or "")) if bundle_dir is None else bundle_dir.rstrip("/")
     copies: dict[str, str] = {}                   # bundle path -> source: lookup CSVs the scripts load
     for f in findings_doc.get("findings") or []:
@@ -8497,8 +8918,8 @@ def build_plan(findings_doc: dict, *, model_id: str = "", statuses: tuple[str, .
                 dest = bundle_path(bundle, "lookups/" + os.path.basename(str(ar["csv"])))
                 copies[dest] = str(ar["csv"])
                 ar["csv_source"], ar["csv"] = str(ar["csv"]), dest
-    problems: list[str] = list(check_findings(findings_doc)["problems"])
-    warnings: list[str] = []
+    problems: list[str] = list(check_findings(findings_doc)["problems"]) + moved[0]
+    warnings: list[str] = list(moved[1])
     every = findings_doc.get("findings") or []
     by_id = {f.get("id"): f for f in every}
     chosen = []
@@ -8560,7 +8981,12 @@ def build_plan(findings_doc: dict, *, model_id: str = "", statuses: tuple[str, .
                                 f"({_phase_of(d)}); move one of them")
     ordered = _order(chosen, problems)
 
+    own_paths = {str((a.get("args") or {}).get("before_out")) for f in findings_doc.get("findings") or [] for a in f.get("actions") or []}
+
     def cmd(argv: list[str] | None) -> dict[str, Any] | None:
+        if argv and bundle:      # exports sit with the plan they belong to, not with every other model's
+            argv = [f"{bundle}/exports/{x[len('ignore/exports/'):]}" if str(x).startswith("ignore/exports/") and x not in own_paths
+                    else x for x in argv]
         return None if argv is None else {"argv": argv, "display": render(argv, quoting)}
 
     # Merged kinds run once for the whole plan, at the start of their phase: every source_change becomes one
@@ -9227,6 +9653,9 @@ def _cycles(findings: list[dict]) -> list[str]:
     return found
 
 
+FINDING_LISTS = ("actions", "checks", "covers", "depends_on", "risks", "tests")
+
+
 def check_findings(doc: dict) -> dict[str, Any]:
     problems: list[str] = []
     warnings: list[str] = []
@@ -9239,6 +9668,10 @@ def check_findings(doc: dict) -> dict[str, Any]:
     known = set(ids)
     for f in fs:
         fid = f.get("id") or "<no id>"
+        wrong = [k for k in FINDING_LISTS if f.get(k) is not None and not isinstance(f[k], list)]
+        if wrong:                                  # a text would be read letter by letter further on
+            problems += [f"{fid}: {k} must be a list, not {type(f[k]).__name__}" for k in wrong]
+            f = {**f, **{k: [] for k in wrong}}
         if not f.get("id"):
             problems.append("findings: a finding has no id")
         if f.get("category") not in CATEGORY_PHASE:
@@ -9259,6 +9692,10 @@ def check_findings(doc: dict) -> dict[str, Any]:
                 problems.append(f"{fid}: depends_on unknown finding {dep}")
         for action in f.get("actions") or []:
             problems.extend(f"{fid}: {p}" for p in description_length_problems(action))
+            aargs = action.get("args") or {}
+            if action.get("kind") == "patch_model_object" and aargs.get("object_id") and not aargs.get("object_name"):
+                warnings.append(f"{fid}: patch_model_object carries an object_id with no object_name: the id fits this copy "
+                                f"of the model only, and nothing says which object it is")
             if action.get("kind") not in ACTION_KINDS:
                 problems.append(f"{fid}: unknown action kind '{action.get('kind')}'")
             elif action.get("kind") == "create_time_shift_metric":
@@ -9587,7 +10024,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--previous", help="an earlier graded.json: report changed verdicts and regressions")
     sp.add_argument("--carry", action="append", metavar="RESULTS", help="after `run --only`: an earlier results file for "
                     "the questions not run (repeatable, newest first); kept out of the round's cost and changes")
-    sp.add_argument("--scope", help="scope.json: also report which of the model's metrics the questions read")
+    sp.add_argument("--scope", help="scope.json (default: the one beside --bank): coverage counted from the model's own "
+                    "metrics, and which of them the questions read")
 
     sp = sub.add_parser("baseline", help="freeze reviewed answers of ungraded questions as baselines")
     sp.add_argument("--bank", required=True, help="question bank to update in place")
@@ -9686,6 +10124,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--scope", default=None,
                     help="scope.json: with several facts, a count of an attribute several fact tables hold needs "
                          "args.base_metric")
+    sp.add_argument("--model-export", default=None,
+                    help="export-model file of the model to change: object ids the findings carry are checked against it, "
+                         "and one from another copy of the model is replaced by its object_name's")
     sp.add_argument("--bundle-dir", default=None,
                     help=f"where the plan's specs and lookup CSVs go, relative to the repo root (default "
                          f"{BUNDLE_ROOT}/<model-slug>; git ignores ignore/)")
@@ -9870,9 +10311,10 @@ def _live(args: argparse.Namespace, runner: Callable[[], Runner], log: Callable[
         return _check_lookup_cmd(args, runner)
     if args.cmd == "join-paths":
         scope = _load_json(args.scope)
+        retest = filters_to_retest(_load_json(args.findings)) if args.findings else None
         if args.estimate:
             est = join_path_plan(scope, _load_json(args.model_export) if args.model_export else None,
-                                 max_attributes=args.max_attributes, filter_sample=args.filter_sample)
+                                 max_attributes=args.max_attributes, filter_sample=args.filter_sample, retest=retest)
             per_fact = {a: {"attributes": len(p), "filter_tests": sum(1 for x in p.values() if x["filter"])}
                         for a, p in est["plan"].items()}
             print(json.dumps({"queries": est["queries"], "per_fact": per_fact, "note": est["note"]}, indent=2))
@@ -9901,7 +10343,8 @@ def _live(args: argparse.Namespace, runner: Callable[[], Runner], log: Callable[
                 if args.findings:
                     out["earlier_findings"] = resolved_findings(
                         _load_json(args.findings), out.get("findings") or [],
-                        out.get("relationships") if args.model_export else None)
+                        out.get("relationships") if args.model_export else None,
+                        tested=join_paths_tested(out.get("attributes") or {}))
                 out["sources"] = source_info(scope=args.scope, export=args.model_export)
                 _write_json(args.out, out)
                 print(json.dumps({"out": args.out, "carried": out["carried"], "unjoined": out.get("unjoined"),
@@ -9911,13 +10354,13 @@ def _live(args: argparse.Namespace, runner: Callable[[], Runner], log: Callable[
                                export=_load_json(args.model_export) if args.model_export else None,
                                previous=_load_json(args.previous) if args.previous else None, where=args.where,
                                round_no=args.round, max_attributes=args.max_attributes,
-                               filter_sample=args.filter_sample, log=log)
+                               filter_sample=args.filter_sample, retest=retest, log=log)
         if _pending(runner):   # nothing can be called resolved, and a later round must not carry this forward
             out["incomplete"] = "replies are missing: run the same command again once they are saved"
         elif args.findings:
             out["earlier_findings"] = resolved_findings(
                 _load_json(args.findings), out["findings"],
-                out.get("relationships") if args.model_export else None)
+                out.get("relationships") if args.model_export else None, tested=join_paths_tested(out["attributes"]))
         out["sources"] = source_info(scope=args.scope, export=args.model_export)
         _write_json(args.out, out)
         print(json.dumps({"out": args.out, "facts": out["facts"], "unjoined": out["unjoined"],
@@ -9949,7 +10392,8 @@ def _live(args: argparse.Namespace, runner: Callable[[], Runner], log: Callable[
         doc = {"version": 1, "model": scope.get("model"), "lookups": built,
                "sources": source_info(scope=args.scope, export=args.model_export)}
         chosen = args.period or guess_period(scope)
-        if chosen and period_kind(scope, chosen) == "event":
+        if chosen and (period_kind(scope, chosen) == "event" or (
+                (scope.get("period") or {}).get("attribute") == chosen and "rows_per_entity_and_period" in scope["period"])):
             doc["notes"] = [f"no latest-period lookup for '{chosen}': {(scope.get('period') or {}).get('note')}"]
         _write_json(args.out, doc)
         if _pending(runner):
@@ -10124,14 +10568,26 @@ def _offline(args: argparse.Namespace) -> int:
         results = _load_json(args.results)
         if args.carry:
             results = carry_results(bank, results, [_load_json(p) for p in args.carry])
+        scope_path = args.scope or os.path.join(os.path.dirname(os.path.abspath(args.bank)), "scope.json")
+        grade_scope = _load_json(scope_path) if args.scope or os.path.isfile(scope_path) else None
+        scope_note = ""
+        if grade_scope and not args.scope and str(grade_scope.get("model") or "").casefold() != str(bank.get("model") or "").casefold():
+            scope_note = f"the scope.json beside the bank is of another model ('{grade_scope.get('model')}'): not used"
+            grade_scope = None
+        elif not grade_scope:
+            scope_note = "no scope.json beside the bank: coverage is counted from the metrics the questions list (pass --scope)"
         out = grade_bank(bank, results, bank_dir=os.path.dirname(os.path.abspath(args.bank)),
                          tolerance=args.tolerance, previous=_load_json(args.previous) if args.previous else None,
-                         scope=_load_json(args.scope) if args.scope else None)
+                         scope=grade_scope)
+        if scope_note:
+            out["summary"]["coverage"]["note"] = scope_note
         _write_json(args.out, out)
         report = {"ok": True, "out": args.out, "by_verdict": out["summary"]["by_verdict"]}
         if out["summary"]["run"]["kind"] != "full":
             report["run"] = out["summary"]["run"]
             report["not_run"] = [g["id"] for g in out["questions"] if g["verdict"] == "not_run"][:50]
+        if scope_note:
+            report["note"] = scope_note
         if "regressions" in out:
             report["regressions"] = out["regressions"]
         if out["baseline_changes"]:
@@ -10209,6 +10665,7 @@ def _offline(args: argparse.Namespace) -> int:
         out = build_plan(_load_json(args.findings), model_id=args.model_id, statuses=statuses,
                          python=args.python, quoting=args.quoting, project=args.project, bank=args.bank,
                          scope=_load_json(args.scope) if args.scope else None,
+                         export=_load_json(args.model_export) if args.model_export else None,
                          bundle_dir=bundle_dir)
         _write_json(args.out, out)
         base = os.path.dirname(os.path.abspath(args.out))   # stands for the repo root: paths are relative to it

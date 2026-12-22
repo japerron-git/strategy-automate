@@ -77,13 +77,14 @@ relationships, lookup tables and derived-metric definitions, add the REST view w
 It also picks the **anchor metric**: the raw fact metric filled on the most rows. An aggregate over
 attributes only reads the attributes' lookups (real or virtual), not the fact rows, so every query
 that counts or conditions on fact rows — data checks, best answers, question SQL — counts with
-`COUNT(<anchor>)` or `COUNT(CASE WHEN <condition> THEN <anchor> END)` and sums a fact metric, never
+`COUNT(<anchor>)` or `COUNT(CASE WHEN <condition> THEN <anchor> END)` and sums a fact metric (one that is itself a
+count of a column: always `COUNT("<metric>")`; a derived count: `SUM("<metric>")` with its condition in WHERE), never
 `COUNT(*)`, `SUM(CASE ... THEN 1)` or an aggregate of an attribute
 (`memory/reference_model_assessment.md`, "Which rows a query reads").
 
 With **several fact tables**, `scope` also writes `facts` (one per real fact: its anchor, rows, the dates
 that reach it, its period, its row id), `dimension_tables` (tables that carry a metric but describe an
-entity: not anchors), `reach` (per attribute and fact: reaches, not_reached, cross_join, many_to_many,
+entity: not anchors; the entity's own table is a fact when its metrics add up: `entity_table`), `reach` (per attribute and fact: reaches, not_reached, cross_join, many_to_many,
 no_path) and `entity` (an attribute that reaches the most facts, never a row id). Reach comes from the
 model export (`--model-export`, offline) or, without it, from one query per fact and attribute (`--no-reach`
 skips them; more than 60 wait for the export, or for `--ask-reach`: `notes.reach_not_asked`). `relationships`, `roles`, `probe` and `join-paths` read them: each attribute and metric is checked
@@ -301,7 +302,9 @@ python3 assess_model.py grade --bank question_bank.json --results results.json -
 `run` executes every question through the MCP `query` tool and records rows, timing and errors.
 `grade` compares rows with expected values (the comparison engine of
 `skills/build-mosaic-model/scripts/strategy_validate_models.py`) and summarizes by level, path and
-use case. To re-run some questions only: `run --only <ids>`, then `grade --carry <earlier results.json>`.
+use case, with coverage counted from the metrics of the scope.json beside the bank (or `--scope`). To re-run some
+questions only: `run --only <ids>`, then `grade --carry <earlier results.json>`; `summary.run.not_carried` says which
+earlier answers were left and why.
 Then review each question by hand for the parts a script cannot judge:
 
 - **Correct?** — pass / fail / error / ungraded (no expected value).
@@ -334,6 +337,9 @@ Present the findings to the user for **approve / modify / decline**. Record each
 ```bash
 python3 assess_model.py plan --findings findings.json --model-id <modelId> --out change_plan.json
 ```
+
+An action that carries an `object_id` names the object too (`object_name`): with `--model-export`, `plan` checks the ids
+against the model it changes and takes the id of the same-named object when the finding comes from another copy.
 
 Orders approved findings into the seven phases (source data → types and lookups → attributes and
 relationships → fixes to existing objects → new objects → names, descriptions, formats → publish,

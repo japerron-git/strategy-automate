@@ -28,6 +28,9 @@ DENIED = {
     "9393e38cfee7959e9f04", "4ae91d48d71fabab31c3", "547af0b480ea0917be7c", "8e321a4f4fcdcbe581ab",
     "820977ad9a2eb501083f", "44d68cf298a2189d937e", "b90da840272d24e359fe", "6e61d8d781da8566903a",
     "196372cf40a65d26b64f", "97897a111d485af1048b",
+    "0b6a26b704922ade479e", "cd3c9bda81a859daefa8", "631bbf33ceff7980a3b5", "db3bc48c66d7c5e6cec3",
+    "3285b27af15c606866e1", "9571c77344b5fa3853c9", "358715928a5a8b3a891f", "08cd71aa3006802eadb3",
+    "4aab9e199f5998b287a3", "04fe638dbb2a84038f91",
 }
 _WORD = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 

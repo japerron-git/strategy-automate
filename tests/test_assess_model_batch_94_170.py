@@ -382,10 +382,10 @@ class DiffGradeLintTests(unittest.TestCase):
     def test_a_derived_count_is_linted_and_gets_the_count_advice(self):
         metrics = [{"name": "open orders", "formula": "Count(Order (ID))"}, {"name": "ratio", "formula": "Count(A (ID)) / 2"},
                    {"name": "avg price", "formula": "avg(ORDERS.PRICE)"}]
-        self.assertEqual(am.non_sum_fact_metrics(metrics), {"open orders": "count", "avg price": "avg"})
-        (w,) = am.wrapped_aggregate_lint('SELECT SUM(CASE WHEN "region" = 1 THEN "open orders" END) FROM m',
-                                         {"open orders": "count"})
-        self.assertIn("filter with WHERE in place of the CASE", w)
+        self.assertEqual(am.non_sum_fact_metrics(metrics), {"open orders": am.DERIVED_COUNT, "avg price": "avg"})
+        (w,) = am.count_metric_lint('SELECT SUM(CASE WHEN "region" = 1 THEN "open orders" END) FROM m',
+                                    {"open orders": am.DERIVED_COUNT})
+        self.assertIn("put the condition in WHERE", w)
 
     def test_a_constant_measure_is_linted_on_the_model_only(self):
         bad = 'SELECT "region", SUM(CASE WHEN "year" = 1 THEN 1 ELSE 0 END) AS n FROM m GROUP BY 1'

@@ -167,7 +167,7 @@ class ScopeTests(unittest.TestCase):
         self.assertIn("skipped", by["month__start"]["profile"])
         self.assertFalse(any('"month__start"' in a["query"] for t, a in runner.calls if t == "query"))
         self.assertEqual(am.trim_probe_list(["month__start", "month__id"], out)[1],
-                         {"month__start": "a form of time attribute 'month': its __id is probed"})
+                         {"month__start": "a form of 'month': its id form is probed"})
 
     def test_reused_profiles_are_not_queried_again(self):
         runner = FakeRunner()
@@ -2728,7 +2728,7 @@ class ExistingTableTests(unittest.TestCase):
             if "IS NULL OR CAST" in sql:
                 return [["n"], ["136,699"]]
             if "GROUP BY 1, 2, 3" in sql:
-                self.assertIn("CASE WHEN \"status code\" IS NULL THEN '' ELSE CAST", sql)   # blanks stay blank
+                self.assertNotIn("ELSE", sql)   # a CASE with an ELSE lists one table's rows only (test_assess_model_batch_174_195)
                 return [["c0", "c1", "c2"], ["01", "N", "1"], ["00", "N", "0"], ["XX", "", "9"]]
             raise AssertionError(sql)
         (built,) = am.build_lookups(_SqlRunner(answer), "retail", self.SCOPE, sugg, d)
@@ -3369,7 +3369,8 @@ class JoinPathTests(unittest.TestCase):
         self.assertEqual(f["actions"], [{"kind": "wire_relationships", "args": {"relationships": [
             {"parent_attribute": "Status Bucket", "child_attribute": "Status Code", "type": "one_to_many",
              "relationship_table": "status_map.csv"}]}}])
-        self.assertEqual(f["checks"], [{"command": "join-paths", "attribute": "status bucket", "expect": "filter ok"}])
+        self.assertEqual(f["checks"], [{"command": "join-paths", "attribute": "status bucket", "expect": "filter ok",
+                                        "anchors": ["net sales"]}])
         self.assertEqual(am.check_findings({"findings": [f]})["warnings"], [])        # a check stands in for tests
         doc = {"findings": [{"id": f["id"], "status": "proposed", "actions": [], "source": "join-paths"}]}
         am.merge_findings(doc, [f])
@@ -3630,7 +3631,7 @@ class OpenItemTests(unittest.TestCase):
         (step,) = [s for p in plan["phases"] for s in p["steps"] if s["kind"] == "add_lookup_table"]
         self.assertIn("export-model", step["guard_before"][0]["argv"])
         self.assertIn("relationship-diff", step["guard_after"][1]["argv"])
-        self.assertTrue(all("ignore/exports/" in " ".join(g["argv"]) for g in step["guard_before"] + step["guard_after"]))
+        self.assertTrue(all("ignore/apply/m/exports/" in " ".join(g["argv"]) for g in step["guard_before"] + step["guard_after"]))
         self.assertTrue(any("manual step" in w for w in plan["warnings"]))
 
     def test_source_rebuild_is_guarded_too(self):
@@ -3638,7 +3639,7 @@ class OpenItemTests(unittest.TestCase):
                                            "actions": [{"kind": "source_change", "args": {"change": "Map blank codes"}}]}]}
         plan = am.build_plan(doc, model_id="MID")
         (step,) = [s for p in plan["phases"] for s in p["steps"] if s["kind"] == "source_change"]
-        self.assertIn("ignore/exports/before_phase1_source.json", step["guard_before"][0]["argv"])
+        self.assertIn("ignore/apply/m/exports/before_phase1_source.json", step["guard_before"][0]["argv"])
         self.assertIn("relationship-diff", step["guard_after"][1]["argv"])
 
     def test_questions_in_manual_steps_are_flagged(self):

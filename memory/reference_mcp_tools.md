@@ -19,6 +19,13 @@ type: reference
   - Filters inside a subquery can be dropped silently; select the filter columns inside the subquery and filter
     in the outer `WHERE`. A join of two filtered subqueries returned too few rows with no error.
   - A group with no rows for any metric on the query is absent from the result (add an entity-count metric).
+  - A count metric reads right with `COUNT("<metric>")` when it counts a table's column and with `SUM("<metric>")` when
+    it is derived; the other form can read 1 per group, the number of groups, or the summed ids (table in
+    reference_model_assessment.md, "Count metrics").
+  - Newer servers may add `list_ontologies` and `resolve_columns_using_ontology`: a project's committed map from business
+    concepts to columns. Optional: many tenants and projects have none, and a graph can cover other models than the one
+    in hand (each column names its model). Its rule lines are filters someone wrote: test them against a governed metric
+    before trusting either.
   - `COUNT(*)` gave wrong values with some groupings; use a governed count metric.
   - **`COUNT(DISTINCT <key>)` counts the key in one table Mosaic picks** when several tables hold it (verified
     2026-12-17 on two tenants: 972 of 1,495 and 6,840 of 110,289, no error). The key's lookup table doesn't decide
