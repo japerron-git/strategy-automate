@@ -962,19 +962,35 @@ label column is listed as an attribute that no metric filters on.
   kept their key form's older text). `rename-describe` writes an attribute's new description to every form
   that has other text too (the forms read as tokens and sent whole; verified live: SHOW COLUMNS then showed it,
   the forms otherwise unchanged).
-- **Caveats and their carriers (live 2026-12-01/02).** On some models get_semantics serves text the connector
-  generates, rewritten when the model is published, that drops or reverses caveats (0 of 20 verbatim); a copy
-  of the same model in the same project passed every description through word for word. So it is detected per
-  model, never assumed: `scope --model-export` compares the two (`notes.semantics_descriptions`, with the
-  `rewritten` names); without the export it isn't checked, and `plan` says so. Names reach readers word for word
-  either way. On such a model each planned description that states a caveat (how not to read it: only, not,
-  excludes, use ..., or a function to read it with) needs a `carrier` on its `rename_describe` item, or a list of
-  them: `{"kind": "name"}` (the item's name says it), `{"kind": "metric", "metric": "<name>"}` (a metric
+- **Generated descriptions (live 2026-12-01/02, cause and fix 2026-12-23).** A model enabled for AI gets a second set
+  of descriptions, generated from names and sample values, and `get_semantics` shows those in place of the model's
+  own; it shows no metric formulas either. SHOW COLUMNS keeps both. The generated text drops caveats, and can be
+  wrong (a count read as a yes/no flag, a word in a name read as a department); a copy of the same model not enabled
+  for AI passes every description through. So it is detected per model: `scope` compares the two, from
+  `--model-export` or, when no metric shows a formula, from one SHOW COLUMNS (`notes.semantics_descriptions`, with
+  the `rewritten` names and the counts `described_as_flag`; formulas filled from it have `formula_source:
+  show_columns`). What was tried on one model of 83 objects:
+  - Editing the model's description and certifying leaves the generated text as it was. Enabling for AI again
+    generates new text for the edited objects only.
+  - No wording survives the generator: caveat alone, caveat first, "IMPORTANT:", `key: value`, "keep this word for
+    word", the generator's own style and a plain sentence were all lost.
+  - A text written to the AI descriptions (`GET` / `PATCH /api/cubes/{id}/aiDescriptions`, what Studio's AI
+    Description dialog sends) shows word for word at once, and stays through later AI runs, even after the model's
+    description changed. So the two must be written together from then on. The endpoint is internal in the spec.
+  - The model's own description (`get_models`) and the names are never rewritten.
+  `rename-describe` therefore writes both and reports `ai_descriptions`; the action `write_ai_descriptions`
+  (`build_mosaic.py ai-descriptions --from-model`, phase 6; `args.objects` limits it) puts the model's own texts over
+  the generated ones, keeping a copy that `--restore` puts back. Before proposing it, check that the model's own
+  texts are right: the generated ones come from the data, and can be right where the model's are not. An object
+  created after AI was enabled is `not_listed` until it is enabled again.
+- **Carriers, for when that write is refused.** A caveat (how not to read the object: only, not, excludes, or a
+  function to read it with; "Use for ..." isn't one) can also have a `carrier` on its `rename_describe` item, or a
+  list of them: `{"kind": "name"}` (the item's name says it), `{"kind": "metric", "metric": "<name>"}` (a metric
   that is right however it is used) or `{"kind": "show_columns_only"}` (decided: only SHOW COLUMNS readers get
-  it). `"caveat": "<part of the sentence>"` limits one to a sentence. `plan --scope` lists every caveat under
-  `caveats`, warns on those `without_carrier` and refuses a carrier that names no metric; `check-descriptions` reads
-  the descriptions and the carriers back (`reached`, `missing`, `show_columns_only`) and lists a caveat the
-  rewrite dropped with no carrier under `needs_carrier`.
+  it). `"caveat": "<part of the sentence>"` limits one to a sentence. `plan` lists every caveat under `caveats` and
+  refuses a carrier that names no metric; `check-descriptions` reads the descriptions and the carriers back
+  (`reached`, `missing`, `show_columns_only`) and lists a caveat that get_semantics lost with no carrier under
+  `needs_carrier`.
 - **Planning a finding again.** A reworked finding (approved or modified, with `applied_phases`) can hold actions
   that ran and new ones for the same phase, so the phase alone can't tell them apart. Pass `plan` a `--scope`
   read after the last applied phase: a create whose object the model has is left out, as is a rename whose new
@@ -1059,7 +1075,7 @@ yet. The key's type is checked by the command, so no retype step follows.
 `join`, `format`, `description`, `replace`, `kind`, `object_id`, `json_file`, `spec`; for
 `add_lookup_table`: `csv`, `key_attribute`, `new_attributes`, `new_forms`; for `change_column_type`:
 `column`, `type`, `date_format`, `table`; for `source_change`: `table`, `column`, `change`; for
-`wire_relationships`: `relationships`; for `create_formula_attribute`: see above; for `rename_describe`: `items`; for `patch_fact_metrics`: `spec` or inline `metrics` / `presets`; for `create_level_metric`: `name`, `source_metric`, `entity_attribute`, `inner`, `outer`;
+`wire_relationships`: `relationships`; for `create_formula_attribute`: see above; for `rename_describe`: `items`; for `write_ai_descriptions`: `objects` (none: all); for `patch_fact_metrics`: `spec` or inline `metrics` / `presets`; for `create_level_metric`: `name`, `source_metric`, `entity_attribute`, `inner`, `outer`;
 for `create_weighted_average`: `name`, exactly one of `value_attribute` / `value_metric`, `weight_metric`,
 `entity_attribute`, `numerator_name`, `denominator_name`). `entity_attribute` takes a list when the value is stored
 per combination (customer and survey). `patch_model_object` takes its request as `body`: `plan` writes it into the

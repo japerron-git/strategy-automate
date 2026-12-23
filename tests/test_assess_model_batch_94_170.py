@@ -218,8 +218,8 @@ class CarrierTests(unittest.TestCase):
         plan = self._plan(self.ITEM, 0)
         self.assertEqual(plan["caveats"]["items"][0]["without_carrier"],
                          ["Read with SUM() only: in a window it adds ids."])
-        self.assertTrue(any("no carrier" in w for w in plan["warnings"]))
-        self.assertFalse(any("carrier" in w for w in self._plan(self.ITEM, 10)["warnings"]))
+        self.assertTrue(any("generated text" in w for w in plan["warnings"]))
+        self.assertFalse(any("generated text" in w for w in self._plan(self.ITEM, 10)["warnings"]))
         self.assertTrue(any("not checked" in w for w in self._plan(self.ITEM, None)["warnings"]))
         plain = dict(self.ITEM, description="Order revenue in dollars.")
         self.assertNotIn("caveats", self._plan(plain, 0))

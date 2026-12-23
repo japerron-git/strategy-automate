@@ -34,6 +34,7 @@ Subcommands:
   add-column-attribute       Attribute that reads one existing column (e.g. a fact metric's) as-is; republish after.
   add-time-attributes        Year / quarter / month (week, day) intervals on a date attribute; republish after.
   rename-describe            Rename / describe attributes and fact metrics by name; no republish.
+  ai-descriptions            A model enabled for AI: list its generated descriptions, or write the model's own over them.
 
 Authentication
 ~~~~~~~~~~~~~~
@@ -7955,8 +7956,11 @@ def _form_description_updates(o: dict, desc: str) -> tuple[list[dict] | None, li
             [str(f.get("name") or f.get("id")) for f in changed])
 
 
-def rename_describe_writes(model: dict, mid: str, items: list[dict]) -> tuple[list[tuple], list[str]]:
+def rename_describe_writes(model: dict, mid: str, items: list[dict],
+                           described: dict[str, dict] | None = None) -> tuple[list[tuple], list[str]]:
     """-> (writes [(label, path, body)], notes). Already-applied items are skipped, so a rerun is harmless.
+    `described`, when given, collects {objectId: {name, desc}} of every item with a description, the unchanged ones
+    included: a model enabled for AI keeps its own text of each (write_ai_descriptions).
 
     A connector form name ('<attribute>__<form>', '<attribute> (<form>)') describes its attribute: a form has
     no description of its own, and the connector shows the attribute's on every form. A form name can't be
@@ -8068,6 +8072,8 @@ def rename_describe_writes(model: dict, mid: str, items: list[dict]) -> tuple[li
                 and names[name.casefold()] is not o:
             problems.append(f"{info['name']}: another {kind} is already named '{name}'")
             continue
+        if described is not None and w["desc"] is not None:
+            described[str(info["objectId"])] = {"name": info["name"], "desc": desc}
         forms, forms_changed = _form_description_updates(o, desc) if kind == "attribute" and w["desc"] is not None \
             else (None, [])
         if forms is not None:   # SHOW COLUMNS shows a form's own text in place of the attribute's: write both
@@ -8118,14 +8124,174 @@ def cmd_rename_describe(m: MSTR, args):
     if not r.ok:
         die(f"export model: {format_mstr_error(r)}")
     model = (r.json().get("model") or [{}])[0]
-    writes, notes = rename_describe_writes(model, args.model_id, items)
+    described: dict[str, dict] = {}
+    writes, notes = rename_describe_writes(model, args.model_id, items, described)
     for n in notes:
         print(f"  = {n}", file=sys.stderr)
     for w in writes:
         print(f"  ~ {w[0]}", file=sys.stderr)
     if writes and not args.dry_run:
         _patch_in_changeset(m, writes, "rename-describe")
-    print(json.dumps(rename_describe_report(writes, notes, bool(args.dry_run)), indent=2))
+    report = rename_describe_report(writes, notes, bool(args.dry_run))
+    if described and not getattr(args, "from_export", None):
+        ai = write_ai_descriptions(m, args.model_id, described, dry_run=bool(args.dry_run))
+        report["ai_descriptions"] = ai
+        if ai.get("failed"):
+            print(f"  WARN the model's descriptions are written, but {len(ai['failed'])} AI description(s) are not: "
+                  f"get_semantics keeps its own text there ({ai.get('error') or 'read back different'}). Run "
+                  f"ai-descriptions --from-model after certifying", file=sys.stderr)
+    print(json.dumps(report, indent=2))
+
+
+# ── AI descriptions ──────────────────────────────────────────────────────────
+# A model enabled for AI has a second set of descriptions, generated from names and sample values, and the connector's
+# get_semantics shows those in place of the model's own (SHOW COLUMNS keeps the model's). Seen live 2026-12-23: 83 of 83
+# replaced, no wording of a caveat survived the generator, and an edit of the model's description changed nothing until
+# AI was enabled again. A description written here shows word for word at once, and later AI runs keep it.
+# The endpoint is internal in the spec (it may change): every write is read back.
+
+AI_DESCRIPTIONS_BATCH = 100
+
+
+def _ai_descriptions(m: MSTR, model_id: str) -> tuple[dict | None, str]:
+    """-> (the model's AI descriptions, "") or (None, why there are none): a model not enabled for AI has none."""
+    r = m.get(f"/api/cubes/{model_id}/aiDescriptions")
+    if not r.ok:
+        return None, format_mstr_error(r)
+    body = r.json() or {}
+    if not any(_ai_texts(o) for o in body.get("objects") or []):
+        return None, "no object has an AI description"
+    return body, ""
+
+
+def _ai_texts(obj: dict) -> list[str]:
+    """The texts of one AI description object: an attribute's are on its forms."""
+    return [t for t in [obj.get("desc")] + [f.get("desc") for f in obj.get("forms") or []] if t]
+
+
+def ai_description_updates(ai: dict, wanted: dict[str, dict]) -> tuple[list[dict], list[str], int]:
+    """-> (objects to PATCH, wanted names the AI descriptions don't list, how many already read as wanted).
+    wanted: {objectId: {name, desc, forms: {form id: text}}}; a form without its own text takes the object's."""
+    have = {str(o.get("id") or "").upper(): o for o in ai.get("objects") or []}
+    out, missing, same = [], [], 0
+    for oid, w in wanted.items():
+        o = have.get(str(oid).upper())
+        if o is None:
+            missing.append(str(w.get("name") or oid))
+            continue
+        entry = {k: o[k] for k in ("id", "name", "type") if o.get(k)}
+        own = {str(k).upper(): v for k, v in (w.get("forms") or {}).items()}
+        if o.get("forms"):
+            forms = [{"id": f.get("id"), "name": f.get("name"),
+                      "desc": own.get(str(f.get("id")).upper()) or w.get("desc") or f.get("desc") or ""}
+                     for f in o["forms"]]
+            changed = any(f["desc"] != (old.get("desc") or "") for f, old in zip(forms, o["forms"]))
+            entry["forms"] = forms
+        else:
+            changed = bool(w.get("desc")) and w["desc"] != (o.get("desc") or "")
+            entry["desc"] = w.get("desc") or ""
+        if changed:
+            out.append(entry)
+        else:
+            same += 1
+    return out, missing, same
+
+
+def write_ai_descriptions(m: MSTR, model_id: str, wanted: dict[str, dict], *, dry_run: bool = False,
+                          before_out: str | None = None) -> dict[str, Any]:
+    """Give the wanted objects these texts in the model's AI descriptions, then read them back. Nothing to do on a
+    model not enabled for AI: the connector shows its own descriptions."""
+    ai, why = _ai_descriptions(m, model_id)
+    if ai is None:
+        return {"enabled": False, "note": f"no AI descriptions to write (right for a model not enabled for AI: "
+                                          f"get_semantics shows its own): {why}"}
+    updates, missing, same = ai_description_updates(ai, wanted)
+    names = [str(u.get("name")) for u in updates]
+    out: dict[str, Any] = {"enabled": True, "would_write" if dry_run else "written": names, "unchanged": same}
+    if missing:   # an object made after AI was enabled
+        out["not_listed"] = missing
+        out["note"] = "not_listed objects are new to the AI descriptions: enable the model for AI again, then rerun"
+    if dry_run or not updates:
+        return out
+    if before_out:
+        stem, ext = os.path.splitext(before_out)
+        n = 1
+        while os.path.exists(before_out):   # a rerun must not replace the copy of the generated texts
+            n += 1
+            before_out = f"{stem}_{n}{ext}"
+        _write_private(before_out, ai)
+        out["before"] = before_out
+    for i in range(0, len(updates), AI_DESCRIPTIONS_BATCH):
+        r = m.patch(f"/api/cubes/{model_id}/aiDescriptions", json={"objects": updates[i:i + AI_DESCRIPTIONS_BATCH]})
+        if not r.ok:
+            out["error"] = format_mstr_error(r)
+            break
+    now, why = _ai_descriptions(m, model_id)
+    left = {str(u["id"]).upper() for u in ai_description_updates(now, wanted)[0]} if now else None
+    failed = [str(u.get("name")) for u in updates if left is None or str(u["id"]).upper() in left]
+    if failed:
+        out["failed"] = failed
+        out["written"] = [n for n in names if n not in failed]
+        out.setdefault("error", why)
+    return out
+
+
+def own_descriptions(model: dict) -> dict[str, dict]:
+    """{objectId: {name, desc, forms}} of every attribute, time attribute and metric the model itself describes."""
+    out: dict[str, dict] = {}
+    def add(o: dict) -> None:
+        info = o.get("information") or {}
+        oid, desc = info.get("objectId") or o.get("objectId"), str(info.get("description") or "").strip()
+        forms = {str(f.get("id")): f["description"] for f in o.get("forms") or [] if str(f.get("description") or "").strip()}
+        if oid and (desc or forms):
+            out[str(oid)] = {"name": info.get("name") or o.get("name"), "desc": desc, "forms": forms}
+    for kind in ("attributes", "factMetrics", "metrics"):
+        for o in model.get(kind) or []:
+            add(o)
+            for sa in o.get("smartAttributes") or []:
+                add(sa)
+    return out
+
+
+def cmd_ai_descriptions(m: MSTR, args):
+    """List a model's AI descriptions, or replace them with the model's own (--from-model) or with a saved copy
+    (--restore)."""
+    writing = args.from_model or args.restore
+    if args.from_model and not args.dry_run and not args.before_out:
+        die("ai-descriptions --from-model replaces the generated texts, and a later AI run doesn't bring them back: "
+            "give --before-out FILE to keep a copy (--restore FILE puts it back), or --dry-run")
+    if args.object and not args.from_model:
+        die("ai-descriptions: --object goes with --from-model")
+    m.login(identity=True)
+    if not writing:
+        ai, why = _ai_descriptions(m, args.model_id)
+        if ai is not None and args.out:
+            _write_private(args.out, ai)
+        print(json.dumps({"ok": True, "enabled": ai is not None, **({"note": why} if ai is None else {
+            "objects": len(ai.get("objects") or []), **({"out": args.out} if args.out else {
+                "descriptions": {str(o.get("name")): (_ai_texts(o) or [""])[0] for o in ai.get("objects") or []}})})},
+            indent=2))
+        return
+    if args.restore:
+        saved = _load_json_arg(None, args.restore) or {}
+        wanted = {str(o.get("id")): {"name": o.get("name"), "desc": o.get("desc") or "",
+                                     "forms": {str(f.get("id")): f.get("desc") for f in o.get("forms") or [] if f.get("desc")}}
+                  for o in saved.get("objects") or [] if _ai_texts(o)}
+    else:
+        r = m.post(f"/api/model/dataModels/{args.model_id}/export")
+        if not r.ok:
+            die(f"export model: {format_mstr_error(r)}")
+        wanted = own_descriptions((r.json().get("model") or [{}])[0])
+        if args.object:
+            asked = {str(n).casefold() for n in args.object}
+            unknown = asked - {str(w["name"]).casefold() for w in wanted.values()}
+            if unknown:
+                die(f"ai-descriptions: no object with a description of its own is named {', '.join(sorted(unknown))}")
+            wanted = {k: w for k, w in wanted.items() if str(w["name"]).casefold() in asked}
+    out = write_ai_descriptions(m, args.model_id, wanted, dry_run=bool(args.dry_run), before_out=args.before_out)
+    print(json.dumps({"ok": not out.get("failed"), "dry_run": bool(args.dry_run), **out}, indent=2))
+    if out.get("failed"):
+        die(f"ai-descriptions: {len(out['failed'])} text(s) not written: {out.get('error') or 'they read back different'}")
 
 
 TIME_INTERVALS = ("year", "quarter", "month", "week", "day")   # seen live on a date attribute (smartAttributeType "<x>_interval")
@@ -9464,6 +9630,18 @@ def build_parser():
     sp.add_argument("--dry-run", action="store_true", help="print the changes; open no changeset")
     sp.add_argument("--from-export", help="offline dry run against a model export file (export-model): no sign-in, nothing written")
 
+    sp = sub.add_parser("ai-descriptions",
+        help="A model enabled for AI: list the generated descriptions get_semantics shows in place of the model's own, "
+             "or replace them with the model's own (--from-model). They show at once; no publish or certify.")
+    sp.add_argument("--model-id", required=True)
+    way = sp.add_mutually_exclusive_group()
+    way.add_argument("--from-model", action="store_true", help="write the model's own descriptions over the generated ones")
+    way.add_argument("--restore", metavar="FILE", help="put back the texts saved by --before-out (or --out)")
+    sp.add_argument("--object", action="append", default=[], help="with --from-model: only this object; repeatable")
+    sp.add_argument("--before-out", help="save the AI descriptions as they were; required by --from-model")
+    sp.add_argument("--out", help="when listing: save them to this file instead of printing them")
+    sp.add_argument("--dry-run", action="store_true", help="show what would be written; write nothing")
+
     sp = sub.add_parser("add-time-attributes",
         help="Time attributes (year, quarter, month, week, day intervals) on date or timestamp attributes, in one "
              "changeset. Convert a yyyyMM number first with set-column-types. Republish afterwards.")
@@ -9756,6 +9934,7 @@ def main():
             "add-security-filter": cmd_add_security_filter,
             "translate":       cmd_translate,
             "certify":         cmd_certify,
+            "ai-descriptions": cmd_ai_descriptions,
             "create-transformation": cmd_create_transformation,
             "create-compound-metric": cmd_create_compound_metric,
             "create-conditional-metric": cmd_create_conditional_metric,

@@ -84,7 +84,8 @@ $API call certifyObject --project <P> -p id=<C> -p type=3 -p certify=true --yes
 $API call certifyObject --project <P> -p id=<A> -p type=55 -p certify=true --yes           # agent
 $API call doQuickSearch --project <P> -p type=3 -p aiConsumable=true -p certifiedStatus=CERTIFIED_ONLY
 ```
-- Enable-for-AI is `dumpCubes` — what mstrio-py's `enable_for_ai()` sends for cubes, reports and Mosaic models: `cubeType` `OLAP` for an Intelligent Cube (subtype 776), `MTDI` for subtype 779 (Super Cube, imported dataset, Mosaic model), `SUBSET_REPORT` for a report. Publish first. Status: `started`, `pending`, then `ready`, `failed` or `baseCubeDecertified` (terminal).
+- Enable-for-AI is `dumpCubes` — what mstrio-py's `enable_for_ai()` sends for cubes, reports and Mosaic models: `cubeType` `OLAP` for an Intelligent Cube (subtype 776), `MTDI` for subtype 779 (Super Cube, imported dataset, Mosaic model), `SUBSET_REPORT` for a report. Publish first. Status: `started`, `pending`, then `ready`, `failed` or `baseCubeDecertified` (terminal); pass `"useLatest":true`, or a second run reads `ready` from the start.
+- Enabling a Mosaic model for AI generates descriptions that the Mosaic MCP server then shows in place of the model's own. `build_mosaic.py ai-descriptions --model-id <M>` lists them; `--from-model --before-out FILE` writes the model's own over them.
 - The Mosaic MCP server lists a Mosaic model once it is published (`build-mosaic-model`) and certified; `build_mosaic.py certify --object-id <model>` wraps the certify call.
 - Decertifying (`certify=false`) removes content from every MCP and agent user: confirm first.
 

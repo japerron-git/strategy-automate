@@ -77,8 +77,11 @@ it as done.
 - A form has no description of its own: the connector shows the attribute's description on every form
   (`<attribute>__<form>`, `<attribute> (<form>)`). Describe the attribute once, covering its forms.
   `rename-describe` maps a form name to its attribute for a description and refuses to rename one.
-- Not yet confirmed: whether the connector's `get_semantics` shows a new description before the next
-  republish. Check it after applying; republish if the old text still shows, and record the result here.
+- `get_semantics` shows a new description after a re-certify, with no republish, unless the model is enabled for AI:
+  then it shows generated text until the AI descriptions are written too (`rename-describe` does both; live
+  2026-12-23, see "Generated descriptions" in `reference_model_assessment.md`).
+- Any PUT of a derived metric makes the server set its `pushDownBehavior` to `automatic` and add the VLDB property
+  `DerivedMetricDynamicAggAndSubtotal` = 1 (seen 2026-12-23 after a description change; the values stayed the same).
 
 ## Formula attributes (verified 2026-10-30/31)
 `POST /api/model/dataModels/{mid}/attributes` in a changeset, one ID form (system form id

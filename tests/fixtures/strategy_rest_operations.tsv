@@ -236,6 +236,7 @@ GET	/api/contentGroups/{id}	Content Groups	public	getContentGroup
 GET	/api/contentGroups/{id}/contents	Content Groups	public	getContentGroupContent
 GET	/api/cubes	Cubes	public	getCubes
 GET	/api/cubes/{cubeId}	Cubes	public	getDefinition
+GET	/api/cubes/{cubeId}/aiDescriptions	Cubes	internal	getCubeAiDescriptions
 GET	/api/cubes/{cubeId}/attributes/{attributeId}/elements	Cubes	public	getCubeAttributeElement
 GET	/api/cubes/{cubeId}/instance/{instanceId}/attributes/{attributeId}/elements	Cubes	internal	getAttributeElementDepreciated
 GET	/api/cubes/{cubeId}/instances/{instanceId}	Cubes	public	getReport
@@ -951,6 +952,7 @@ PATCH	/api/contentBundles/{id}	Content Bundles	public	updateContentBundle
 PATCH	/api/contentBundles/{id}/contents	Content Bundles	public	updateContentBundleContent
 PATCH	/api/contentGroups/{id}	Content Groups	public	updateContentGroup
 PATCH	/api/contentGroups/{id}/contents	Content Groups	public	updateContentGroupContent
+PATCH	/api/cubes/{cubeId}/aiDescriptions	Cubes	internal	updateCubeAiDescriptions
 PATCH	/api/dataModels/{dataModelId}/securityFilters/{securityFilterId}/members	Data Models	public	updatePartialSecurityFilter
 PATCH	/api/dataServer/workspaces/{workspaceId}	Workspaces	public	ms-patchWorkspace
 PATCH	/api/dataServer/workspaces/{workspaceId}/pipelines/{pipelineId}	Workspaces	public	ms-updatePipeline

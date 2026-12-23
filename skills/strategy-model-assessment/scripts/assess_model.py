@@ -77,7 +77,7 @@ ACTION_KINDS = ("create_conditional_metric", "create_compound_metric", "delete_d
                 "add_lookup_table", "change_column_type", "source_change", "wire_relationships",
                 "create_formula_attribute", "add_column_attribute", "add_time_attributes", "rename_describe",
                 "show_forms", "remove_relationships", "publish", "certify", "manual", "create_time_shift_metric",
-                "add_column_fact_metric", "merge_attributes")
+                "add_column_fact_metric", "merge_attributes", "write_ai_descriptions")
 # Mosaic time transformation functions (Strategy One, Dec 2025 - Mar 2026): a derived metric over a date attribute
 TIME_SHIFT_FUNCTIONS = ("PreviousDay", "PreviousWeek", "PreviousMonth", "PreviousQuarter", "PreviousYear",
                         "MonthToDate", "QuarterToDate", "YearToDate")
@@ -564,6 +564,15 @@ def scope_model(runner: Runner, project: str, model: str, *, profile: bool = Tru
     if not semantics["attributes"] and not semantics["metrics"]:
         raise SystemExit("get_semantics returned no attributes or metrics (is the model certified?)")
     from_export = formulas_from_export(semantics["metrics"], export)
+    columns: dict[str, dict[str, str]] = {}
+    if not export and semantics["metrics"] and not any(m.get("formula") for m in semantics["metrics"]):
+        # a model enabled for AI: get_semantics shows neither its formulas nor its descriptions, SHOW COLUMNS both
+        shown = _execute(runner, project, f'SHOW COLUMNS FROM "{model}"', 5000)
+        columns = column_comments(shown["rows"]) if shown["ok"] else {}
+        for m in semantics["metrics"]:
+            formula = (columns.get(m["name"].casefold()) or {}).get("formula")
+            if formula:
+                m["formula"], m["formula_source"] = formula, "show_columns"
     mark_multi_table_metrics(semantics["metrics"], export)
     out: dict[str, Any] = {"version": 1, "project": project, "model": model,
                            "generated": time.strftime("%Y-%m-%d"), "profile_where": where or None,
@@ -617,7 +626,7 @@ def scope_model(runner: Runner, project: str, model: str, *, profile: bool = Tru
     bad = unqueryable_attributes(semantics["attributes"])
     if bad:
         out["notes"]["unqueryable_attributes"] = bad
-    passed = semantics_descriptions(semantics, export)
+    passed = semantics_descriptions(semantics, export, columns)
     if passed:
         out["notes"]["semantics_descriptions"] = passed
     out["anchor"] = choose_anchor(runner, project, model, semantics["metrics"], where, profile_batch)
@@ -657,13 +666,47 @@ def connector_spelling(name: str) -> str | None:
     return f"{m.group('base')} ({m.group('form')})" if m else None
 
 
-def semantics_descriptions(semantics: dict, export: dict | None) -> dict[str, Any] | None:
-    """How many of the model's own descriptions (export) get_semantics shows verbatim. A connector can show
-    generated text instead (seen 2026-12-01: 0 of 20), so a description is then a weak fix for a caveat."""
+def column_comments(rows: list[dict] | None) -> dict[str, dict[str, str]]:
+    """SHOW COLUMNS rows -> {column (lowercase): {"description", "formula"}}. Its comments hold the model's own text; a
+    metric's is the description, a line break (sent as a backslash and an n) and the formula."""
+    out = {}
+    for r in rows or []:
+        raw = str(r.get("Comment") or r.get("comment") or "").strip()
+        try:
+            c = json.loads(raw) if raw.startswith("{") else {"description": raw}
+        except ValueError:
+            c = {"description": raw}
+        text, formula = str(c.get("description") or ""), ""
+        if "attributeName" not in c:
+            *head, last = re.split(r"\\n|\n", text)
+            if (head and re.search(r"[({]", last)) or re.match(r"\s*(\w+\s*)?\(.*\)", last):
+                text, formula = "\n".join(head), last.strip()
+        out[str(r.get("Column") or r.get("column") or "").casefold()] = {"description": text.strip(), "formula": formula}
+    return out
+
+
+_READ_AS_FLAG = re.compile(r"^\s*(indicates|represents|shows|captures|specifies|denotes|identifies)\s+(whether|if)\b", re.I)
+
+
+def described_as_flags(metrics: list[dict], own: dict[str, list[str]]) -> list[str]:
+    """Metrics that sum or count something and whose generated text says they tell whether something holds: the
+    text took the column behind the metric for the metric (seen live 2026-12-23). Not when the model says so too."""
+    return [m["name"] for m in metrics
+            if re.match(r"\s*(sum|count)\s*\(", str(m.get("formula") or ""), re.I)
+            and _READ_AS_FLAG.match(str(m.get("description") or ""))
+            and not any(re.search(r"\bwhether\b|\bflag\b", t) for t in own.get(m["name"].casefold()) or [])]
+
+
+def semantics_descriptions(semantics: dict, export: dict | None,
+                           columns: dict[str, dict[str, str]] | None = None) -> dict[str, Any] | None:
+    """How many of the model's own descriptions (from the export, else from SHOW COLUMNS) get_semantics shows
+    verbatim. On a model enabled for AI it shows generated text instead (seen 2026-12-01: 0 of 20; 2026-12-23: 0 of 83)."""
     model = _export_model(export)
-    if not model:
+    if not model and not columns:
         return None
-    own: dict[str, list[str]] = {}
+    own: dict[str, list[str]] = {n: [_norm_text(c["description"])] for n, c in (columns or {}).items()
+                                 if c["description"]} if not model else {}
+    model = model or {}
     for kind in ("attributes", "factMetrics", "metrics"):
         for o in model.get(kind) or []:
             info = o.get("information") or {}
@@ -682,10 +725,13 @@ def semantics_descriptions(semantics: dict, export: dict | None) -> dict[str, An
         return None
     rewritten = sorted(n for n in both if not any(t in listed[n] for t in own[n]))
     verbatim = len(both) - len(rewritten)
+    flags = described_as_flags(semantics.get("metrics") or [], own)
     return {"compared": len(both), "verbatim": verbatim, **({"rewritten": rewritten} if rewritten else {}),
+            **({"described_as_flag": flags} if flags else {}),
             "note": ("get_semantics shows the model's descriptions" if verbatim >= 0.8 * len(both) else
-                     "get_semantics shows its own text for most descriptions: a caveat written only in a description "
-                     "may not reach analysts there (SHOW COLUMNS shows the model's text)")}
+                     "get_semantics shows its own text for most descriptions (the model is enabled for AI): what the "
+                     "model's descriptions say doesn't reach analysts there. A write_ai_descriptions action puts the "
+                     "model's own texts in place of the generated ones; rename_describe writes both")}
 
 
 def rewrites_descriptions(scope: dict | None) -> bool | None:
@@ -699,15 +745,18 @@ def rewrites_descriptions(scope: dict | None) -> bool | None:
 
 
 CARRIER_KINDS = ("name", "metric", "show_columns_only")
+_USAGE_HINT = re.compile(r"^\s*use\s+(this\s+|it\s+)?(for|to)\b", re.I)   # "Use for hires by month.": where to look
 
 
 def caveat_sentences(description: str) -> list[str]:
     """The sentences of a description that tell the analyst how (not) to use the object: they hold a caveat marker
-    (only, not, excludes, use ...) or a function to read it with. The ones a rewrite must not lose."""
+    (only, not, excludes, use ...) or a function to read it with. The ones a rewrite must not lose. A sentence that
+    only says what the object is for ("Use for hires by month.") isn't one."""
     out = []
     for sent in _SENTENCE_SPLIT.split(str(description or "").strip()):
         t = _sentence_tokens(sent)
-        if sent.strip() and (t["markers"] or t["functions"]):
+        markers = t["markers"] - ({"use", "each", "all", "every", "do"} if _USAGE_HINT.match(sent) else set())
+        if sent.strip() and (markers or t["functions"]):
             out.append(sent.strip())
     return out
 
@@ -8002,7 +8051,8 @@ def _phase_of(f: dict) -> int | None:
 # verify round can reuse the previous round's attribute profiles and join paths (seen 2026-11-18: ~120 identical queries
 # re-run after a phase that rewrote one derived metric)
 METRIC_ONLY_KINDS = ("create_conditional_metric", "create_compound_metric", "delete_derived_metric",
-                     "create_level_metric", "create_weighted_average", "create_time_shift_metric", "publish", "certify")
+                     "create_level_metric", "create_weighted_average", "create_time_shift_metric", "publish", "certify",
+                     "write_ai_descriptions")
 
 
 def planned_structural_actions(plan: dict, phases: list[int]) -> list[str]:
@@ -8637,6 +8687,13 @@ def action_commands(action: dict, model_id: str, python: str = "python3") -> dic
     if kind == "certify":
         return {"dry_run": None, "apply": base + ["certify", "--object-id", model_id], "manual": None,
                 "problems": problems}
+    if kind == "write_ai_descriptions":   # the model's own descriptions over the ones generated for AI
+        argv = base + ["ai-descriptions", "--model-id", model_id, "--from-model"]
+        for name in _arg_list(a.get("objects")):
+            argv += ["--object", name]
+        return {"dry_run": argv + ["--dry-run"],
+                "apply": argv + ["--before-out", "ignore/exports/before_ai_descriptions.json"], "manual": None,
+                "problems": problems}
     steps = action.get("steps") or a.get("steps")
     if isinstance(steps, list):    # a list of steps reads as one numbered paragraph
         steps = " ".join(f"{i}. {str(x).strip().rstrip('.')}." for i, x in enumerate(steps, 1) if str(x).strip())
@@ -9237,15 +9294,15 @@ def build_plan(findings_doc: dict, *, model_id: str = "", statuses: tuple[str, .
     caveats, carrier_problems = caveat_report(described, scope, new_names)
     problems += carrier_problems
     rewrites = rewrites_descriptions(scope)
-    if rewrites:
+    if rewrites and described:
         passed = scope["notes"]["semantics_descriptions"] if scope else {}
-        bare = [c for c in caveats if c["without_carrier"]]
-        if bare:
-            warnings.append(f"get_semantics rewrites this model's descriptions ({passed['verbatim']} of "
-                            f"{passed['compared']} verbatim), and drops caveats: {len(bare)} object(s) state one with no "
-                            f"carrier ({', '.join(c['finding'] + ' ' + repr(c['object']) for c in bare[:8])}"
-                            f"{', ...' if len(bare) > 8 else ''}; see caveats). Give each item a `carrier`: a name that "
-                            f"says it, a metric that is right however it is used, or show_columns_only")
+        whole = any(a.get("kind") == "write_ai_descriptions" and not (a.get("args") or {}).get("objects")
+                    for f in ordered for a in f.get("actions") or [])
+        warnings.append(f"get_semantics shows generated text on this model ({passed['verbatim']} of {passed['compared']} "
+                        f"descriptions verbatim): rename-describe writes the {len(described)} planned description(s) there "
+                        f"too, and check-descriptions reads them back"
+                        + ("" if whole else ". The others keep their generated text: a write_ai_descriptions action "
+                                            "puts the model's own in its place"))
     elif rewrites is None and caveats:
         warnings.append(f"{len(caveats)} planned description(s) state a caveat, and whether get_semantics shows this "
                         f"model's descriptions is not checked (it can differ by model): run scope with --model-export "
