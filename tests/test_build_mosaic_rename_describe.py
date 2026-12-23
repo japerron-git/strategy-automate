@@ -148,6 +148,29 @@ class WriteTests(unittest.TestCase):
             self.assertEqual(json.loads(out.getvalue())["changed"], ["attribute 'Region': description"])
 
 
+class MetricSettingTests(unittest.TestCase):
+    """Writing a description must not turn an inherited setting into the metric's own (seen live 2026-12-23)."""
+    PUSH = "[AnalyticalEngineProperties].[DerivedMetricDynamicAggAndSubtotal]"
+    NULLS = "[Metrics].[Null Check]"
+
+    def _body(self, **inherited):
+        vldb = {self.PUSH: {"value": "1", "isInherited": inherited["push"]}, self.NULLS: {"value": "0", "isInherited": inherited["nulls"]}}
+        return bm._full_put_body({"information": {"name": "Rate"}, "expression": {"tokens": []}, "pushDownBehavior": "automatic",
+                                  "advancedProperties": {"vldbProperties": vldb}}, {"description": "d"})
+
+    def test_an_inherited_push_down_goes_back_as_default_and_an_own_one_stays(self):
+        self.assertEqual(self._body(push=True, nulls=False)["pushDownBehavior"], "default")
+        self.assertEqual(self._body(push=False, nulls=True)["pushDownBehavior"], "automatic")
+
+    def test_the_advanced_properties_stay_out_of_the_body(self):
+        body = self._body(push=True, nulls=False)
+        self.assertNotIn("advancedProperties", body)
+        self.assertEqual(body["information"], {"name": "Rate", "description": "d"})
+
+    def test_a_body_without_the_field_gets_none(self):
+        self.assertNotIn("pushDownBehavior", bm._full_put_body({"information": {"name": "Rate"}}, {}))
+
+
 class DerivedMetricTests(unittest.TestCase):
     """A derived metric's description: read with its expression as tokens, PUT back whole (verified live)."""
 
@@ -175,7 +198,7 @@ class DerivedMetricTests(unittest.TestCase):
         calls = [(m, p) for m, p, _, _ in fake.calls if p.endswith("/metrics/D1")]
         self.assertEqual(calls, [("GET", f"{MP}/metrics/D1"), ("PUT", f"{MP}/metrics/D1")])
         get = next(c for c in fake.calls if c[0] == "GET" and c[1].endswith("/metrics/D1"))
-        self.assertEqual(get[2]["params"], {"showExpressionAs": "tokens"})
+        self.assertEqual(get[2]["params"], {"showExpressionAs": "tokens", "showAdvancedProperties": "true"})
         put_call = next(c for c in fake.calls if c[0] == "PUT")
         self.assertEqual(put_call[3], "CS1")                              # inside the changeset
         put = put_call[2]["json"]
