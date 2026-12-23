@@ -80,12 +80,12 @@ it as done.
 - `get_semantics` shows a new description after a re-certify, with no republish, unless the model is enabled for AI:
   then it shows generated text until the AI descriptions are written too (`rename-describe` does both; live
   2026-12-23, see "Generated descriptions" in `reference_model_assessment.md`).
-- A derived metric read by GET says `pushDownBehavior: automatic` even when it inherits that; a PUT that sends it back
-  makes it the metric's own setting (VLDB property `DerivedMetricDynamicAggAndSubtotal` = 1, shown as "Metric Push
-  Down Behavior"). Send `default` when `showAdvancedProperties=true` shows the property as inherited. Leave
-  `advancedProperties` out of the body: the server keeps the metric's own settings, and stores inherited ones it is
-  sent as the metric's own; `{"value": null}` resets one, a bare `null` doesn't. Checked live 2026-12-23: no value
-  changed, through the connector or in a cube grid by one and two attributes.
+- **A derived metric's settings on a full PUT (live 2026-12-23).** GET says `pushDownBehavior: automatic` even when the
+  metric inherits it. A PUT with that field, `automatic` or `default`, makes it the metric's own setting (VLDB
+  property `DerivedMetricDynamicAggAndSubtotal` = 1, "Metric Push Down Behavior"); inherited `advancedProperties` that
+  are sent back become its own too. Leave both out: the server keeps the settings it isn't sent. To clear the setting,
+  send no `pushDownBehavior` and `{"value": null}` for the property (a bare `null` doesn't clear it). No value
+  changed either way, through the connector or in a cube grid by one and two attributes.
 
 ## Formula attributes (verified 2026-10-30/31)
 `POST /api/model/dataModels/{mid}/attributes` in a changeset, one ID form (system form id

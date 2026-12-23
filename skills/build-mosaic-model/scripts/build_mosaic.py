@@ -7247,22 +7247,14 @@ def column_type_object_writes(model: dict, mid: str, cols: dict[str, tuple[str, 
     return writes, notes
 
 
-PUSH_DOWN_SETTING = "DerivedMetricDynamicAggAndSubtotal"   # the server's name for "Metric Push Down Behavior"
-
-
 def _full_put_body(current: dict, info: dict) -> dict:
-    """A derived metric's whole body (read with showExpressionAs=tokens and showAdvancedProperties, so the PUT keeps its
-    expression) with only its name and description changed.
+    """A derived metric's whole body (read with showExpressionAs=tokens, so the PUT keeps its expression) with
+    only its name and description changed.
 
-    The read says `pushDownBehavior: automatic` for a metric that never had one set, and sent back that becomes a
-    setting of the metric's own: an inherited one goes back as "default" (seen live 2026-12-23; no value changed).
-    The advanced properties stay out of the body: the server keeps those it isn't sent, and stores the inherited
-    ones it is sent as the metric's own."""
-    out = {k: v for k, v in current.items() if k != "advancedProperties"}
-    own = [k for k, v in ((current.get("advancedProperties") or {}).get("vldbProperties") or {}).items()
-           if not (v or {}).get("isInherited")]
-    if "pushDownBehavior" in out and not any(PUSH_DOWN_SETTING in k for k in own):
-        out["pushDownBehavior"] = "default"
+    `pushDownBehavior` and `advancedProperties` stay out: the read shows inherited settings by their resolved value, and
+    the server stores what it is sent as the metric's own (seen live 2026-12-23; even "default" does it). It keeps the
+    settings it isn't sent."""
+    out = {k: v for k, v in current.items() if k not in ("pushDownBehavior", "advancedProperties")}
     out["information"] = {**(current.get("information") or {}), **info}
     return out
 
@@ -7283,7 +7275,7 @@ def _patch_in_changeset(m: MSTR, writes: list[tuple], label: str) -> None:
                 body["forms"] = [{**f, "description": texts[str(f.get("id"))]} if str(f.get("id")) in texts else f
                                  for f in (cur.json() or {}).get("forms") or []]
             if body.get("_full_put"):
-                cur = m.get(path, params={"showExpressionAs": "tokens", "showAdvancedProperties": "true"})
+                cur = m.get(path, params={"showExpressionAs": "tokens"})
                 if not cur.ok:
                     die(f"{label}: GET {what}: {format_mstr_error(cur)}")
                 r = m.put(path, json=_full_put_body(cur.json(), body["information"]))
