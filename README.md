@@ -88,6 +88,18 @@ cp .env.example .env
 set -a; source .env; set +a
 ```
 
+On Windows, in PowerShell (the scripts read the environment, not the `.env` file; use `python` where this page says `python3`):
+
+```powershell
+git clone <this-repo> strategy-automate
+cd strategy-automate
+$env:MSTR_BASE = "https://<host>/MicroStrategyLibrary"
+$env:MSTR_PROJECT_NAME = "<project>"
+python skills/strategy-platform/scripts/strategy_auth.py login
+```
+
+These last as long as the window: start your AI tool from the same one. `setx NAME "value"` keeps a setting for new windows.
+
 Required: `MSTR_BASE` and either `MSTR_PROJECT_ID` or `MSTR_PROJECT_NAME`. For building new Mosaic models, also set `MSTR_DEST_FOLDER_ID`. Full env-var list in [`memory/reference_strategy_env.md`](memory/reference_strategy_env.md).
 
 **Sign-in.** Every script takes `--auth-method` (env `MSTR_AUTH_METHOD`, default `auto`):
@@ -225,7 +237,7 @@ It works in any tool that can read files and run commands. The method is in [`sk
 
 4. **Verify.** Say "I applied phase 1". It asks the same questions again and marks each finding verified or failed.
 
-You need the model's name and project, the model **certified** (the connector shows no others), and a sign-in from step 3 of the setup. Without a script sign-in, a session that has the Mosaic connector can still assess (replay mode). Save a copy of the model before you apply anything. Everything it writes about your model stays under `ignore/`, which git never commits.
+You need the model's name and project, the model **certified** (the connector shows no others), and the sign-in from step 1 of the setup, made before you start the AI tool. The first thing it runs is `connect.py`, which checks this and may open your browser: click **Allow**. A session that has only the Mosaic connector can assess too, at one call per query (replay mode). Save a copy of the model before you apply anything. Everything it writes about your model stays under `ignore/`, which git never commits.
 
 ### Inspect every Mosaic model in a project
 

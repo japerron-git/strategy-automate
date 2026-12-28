@@ -6,7 +6,8 @@ the findings the user modified, writes the ordered change plan and hands the use
 ## Inputs
 
 - The decisions: the edited workbook, or the user's answers in the conversation.
-- The model's **object id** (the commands need it). Ask for it: it's in the model's URL in Strategy Studio.
+- The model's **object id** (`plan` needs it). `connect.py` finds it. Where it can't, ask the user: it's in the model's URL in
+  Strategy Studio. The ids the connector shows beside columns are not the model's. A plan made without it can only be read.
 - The model export, when REST can run (`build_mosaic.py export-model`): `plan` checks object ids and names against it.
 
 ## Steps
@@ -27,7 +28,8 @@ the findings the user modified, writes the ordered change plan and hands the use
    - A finding decided in both places since the workbook was made, or whose proposal changed after it, is a conflict:
      `read` writes nothing and shows both sides. Show them to the user, then read again with `--resolve <id>=workbook` or
      `--resolve <id>=saved`, as they say.
-   - Never set a decision for the user, and never take silence as an approval.
+   - Never set a decision for the user, and never take silence as an approval. "Plan changes for 1-3" or "fix the first two" is
+     an approval of those findings: record it with those words as the note, and say so. The others stay `proposed`.
 3. **Rework modified findings.** For each finding decided `modify` (`modified_needing_rework` in `read`'s output), rewrite
    the finding's recommendation and actions to match the user's note. Say how you reworked it in `rework_note`, never in
    `decision_note`: that is the user's text. The workbook shows `rework_note` under Result details. Keep the status
@@ -35,6 +37,12 @@ the findings the user modified, writes the ordered change plan and hands the use
    `actions: []`: `plan` writes a note, not a manual step. If a note is ambiguous, ask once and offer the two most likely
    readings. When a note depends on the data ("if it appears", "only where there are any"), query the data, follow the note
    on what you find, and record the result in the finding (for example "code 15: no rows in this data, left out").
+   A finding the user approved without an assessment behind it (a hand check, a remark) needs the same parts before it is
+   planned: evidence, a category, actions, and a question in `question_bank.json` with its SQL as its test. Without one nothing
+   can show that the change worked. `checks` is for the commands to fill in, not for you.
+   Its category decides the phase: a fix of a wrong metric is `metric_defect` (phase 4) even when the fix is a new metric.
+   `replace` finds the existing metric whatever the case of its name and then writes the name as you give it: take the exact
+   name from the model export, since the connector shows every name in lowercase.
 4. **Refresh every planned finding against the current rules.** Approved findings keep their intent, but
    their actions may have been written by an earlier version of these rules. For every approved or modified
    finding (rules in `refresh-rules.md`):
@@ -162,9 +170,11 @@ the findings the user modified, writes the ordered change plan and hands the use
    - **Covered findings.** A finding fixed by another finding's action (the same relationship, say) gets
      `covered_by: <that finding's id>` and no actions: `plan` writes no step for it, and verifying the phase
      checks it with its own tests or checks. `plan` writes a relationship two findings ask for once.
-   - **Dry runs.** Where this machine can sign in, `python3 $S/apply_plan.py preview --plan change_plan.json --phase <N>` runs
-     the phase's checks and dry runs and changes nothing. A step that builds on another one of the phase can only be tried
-     after that one is applied; the preview says which.
+   - **Dry runs.** Where this machine can sign in, `python3 $S/apply_plan.py preview --plan change_plan.json --phase <N>`
+     runs the phase's checks and dry runs and changes nothing. It needs a sign-in and a model id; "preview the first phase"
+     means this command. Where it can't run, show the user `apply_plan.py show` and say that nothing was tried against the
+     model. A step that builds on another one of the phase can only be tried after that one is applied; the preview says
+     which.
    Change the findings for what you find, plan again, and list the changes for the user.
 7. **Workbook** (if the user works with one). `python3 $S/workbook.py build --dir . --out
    <model-slug>_suggested_changes_round<N>.xlsx`, keeping the same round. The Change plan tab is now filled.

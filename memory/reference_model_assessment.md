@@ -102,7 +102,7 @@ re-certify.
 
 ## Replay mode
 
-Where the script cannot sign in (a cloud session with the Mosaic connector), pass `--replies <folder>`:
+Where the script cannot sign in (`connect.py` says so; a cloud session with the Mosaic connector), pass `--replies <folder>`:
 missing calls are listed in `<folder>/pending.json` (`tool`, `arguments`, `file`); the agent calls each
 tool, saves the reply text to the file (`ERROR:` prefix for a failed call), and re-runs the command until
 it exits 0 (3 = replies still needed). Query files are named by a hash of the SQL, so a reply can be

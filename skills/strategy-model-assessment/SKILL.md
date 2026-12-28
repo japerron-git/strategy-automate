@@ -29,15 +29,15 @@ Loaded when a job asks for them: `references/commands.md` (what each command mea
 schema). Every change it plans is made with `skills/build-mosaic-model/SKILL.md`'s commands, through `apply_plan.py`, by the
 user. Numbers that need an outside comparator go to `skills/strategy-validation/SKILL.md`.
 
-## Required memory (load on entry)
+## What to read, and when
 
-- `memory/reference_model_assessment.md`: level definitions, grading rubric, defect checklist, change phases, file formats.
-- `memory/reference_mcp_tools.md`: the Mosaic connector's tools and the SQL shapes that change answers.
-- `memory/reference_mosaic_derived_metrics.md`: §0d (periodic-snapshot metrics) when the model has a snapshot fact.
-- `memory/reference_data_modeling_foundations.md`: grain, additivity, conformed dimensions.
-- `memory/feedback_mosaic_ship_bar.md`: naming, descriptions, formats.
-- `memory/checklist_strategy_model_review.md`: post-build review (business fit, rollups, hierarchies), beside the defect
-  checklist.
+| When | Read, whole |
+|---|---|
+| Before anything else | this file, then your job's file. `assess.md` is long: many tools cut a long output off, so read it in parts (its first 300 lines, then the rest) |
+| Before the first query or question SQL | `memory/reference_mcp_tools.md` (the connector's tools, SQL shapes that change answers) and, in `memory/reference_model_assessment.md`, "Connector behaviors", "Question levels" and "Grading rubric" |
+| Before writing findings | the same note's "Defect checklist", "Change phases" and "File formats"; `memory/feedback_mosaic_ship_bar.md` (names, descriptions, formats) |
+| Before proposing or rewriting any metric | `memory/reference_mosaic_derived_metrics.md`: how joins, blanks, level and "last" rules behave. Not in there and not tested: call it an assumption in the finding's `risks`, never a fact |
+| When grain or relationships are in question | `memory/reference_data_modeling_foundations.md`, `memory/checklist_strategy_model_review.md` |
 
 ## Set up (every job)
 
@@ -56,18 +56,28 @@ user. Numbers that need an outside comparator go to `skills/strategy-validation/
    from its workbook. Workbooks made by the mosaic-model-review plugin open the same way.
 3. **Packages:** `requests`; `openpyxl` only for the workbook (`uv sync --extra workbook`, or `python3 -m pip install
    openpyxl`). Without it, take the decisions in the conversation.
-4. **The model** must be **certified**, or the connector doesn't show it. Confirm its name with `get_projects` and
-   `get_models`.
-5. **Reaching the connector.** `assess_model.py` signs in to it by itself (`skills/strategy-platform/scripts/strategy_mcp.py`,
-   the browser sign-in of `strategy_auth.py`). Where it can't, but this session has the connector's tools, use replay mode:
-   add `--replies <folder>` before each command and make the calls it lists (`references/replay-mode.md`). The texts show the
-   commands without it.
-6. **The model export**, where REST can sign in (`build_mosaic.py export-model --model-id <id> --out export.json`): read-only,
-   and worth having. Declared relationships, lookup tables and join paths come from it at no query cost.
+4. **Connect. Run this first, whatever you think of the sign-in:**
+
+   ```bash
+   python3 $S/connect.py --project "<project>" --model "<model>" --export export.json
+   ```
+
+   It tries both sign-ins, says whether the connector lists the model (it must be **certified**), finds the model's object id
+   and saves the model export. Then do what its `next` says. A browser window may open for each sign-in: tell the user to click
+   **Allow**. Never conclude from a missing file, setting or variable that there is no sign-in: only this command's answer
+   counts. If it fails, the user can sign in from a terminal of their own (`next` has the command); ask them to.
+5. **When the script can't sign in even so,** but this session has the connector's tools: replay mode
+   (`references/replay-mode.md`). It takes one connector call per query, so tell the user how many first and wait for their
+   answer. The texts show the commands without `--replies`.
+6. **More than one Mosaic connector** in the session: use the one whose `get_models` lists the model, and say which.
 7. Record the engine's commit in `meta.json` (`repo_commit`: `git rev-parse --short HEAD`).
 
 ## Rules (every job)
 
+- **Do the job, or say that you aren't.** Never put queries of your own in place of the job's commands because they take too
+  long or cost too much. Stop, say what is in the way and what it would take, and let the user choose: sign in, hand over a
+  model export, go on with N calls, or a **hand check**. A hand check is ten or so queries of your own, titled "Hand check, not an
+  assessment", with what it left out: no maturity level, no score, no change plan.
 - **Read-only until the user has approved a plan,** and then only the user applies it (`apply_plan.py run`, at a terminal).
   Never run it for them, and never answer its questions.
 - **The user decides every finding.** Propose; never set a decision, and never put your own words in `decision_note`.

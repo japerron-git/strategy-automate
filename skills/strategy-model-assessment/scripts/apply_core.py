@@ -458,6 +458,11 @@ def execute(argv: list[str], root: str, show: Callable[[str], None]) -> tuple[in
 _SIGN_IN = re.compile(r"^\s*\[auth\]|\bAllow\b|\bbrowser\b")
 
 
+def waits_for_user(line: str) -> bool:
+    """A sign-in line: it can wait for a click in the browser, so it goes on the screen even from a quiet command."""
+    return bool(_SIGN_IN.search(line))
+
+
 def clock() -> str:
     return time.strftime("%Y-%m-%d %H:%M:%S")
 
@@ -589,7 +594,7 @@ class PhaseRun:
         self.log.event("Run: " + " ".join(argv[1:]))
 
         def show(line: str) -> None:
-            if loud or _SIGN_IN.search(line):       # a sign-in can wait for a click in the browser
+            if loud or waits_for_user(line):
                 self.log.screen("   " + line)
             self.log.line("   " + line)
         code, out = self.run(argv, self.root, show)

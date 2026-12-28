@@ -9060,7 +9060,8 @@ def build_plan(findings_doc: dict, *, model_id: str = "", statuses: tuple[str, .
                         f"{'; '.join(rerun)}")
     mid = model_id or "<MODEL_ID>"
     if not model_id:
-        warnings.append("no --model-id: commands carry the <MODEL_ID> placeholder")
+        warnings.append("no --model-id: this plan can't be previewed or applied, its commands carry the <MODEL_ID> placeholder. "
+                        "connect.py finds the id; then plan again with it")
     for f in chosen:
         for dep in f.get("depends_on") or []:
             d = by_id.get(dep)

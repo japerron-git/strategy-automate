@@ -1,5 +1,11 @@
 # Replay mode: the connector without a sign-in
 
+**Before you start: has `connect.py` been run, and did the user agree to the number of calls?** A session that merely has the
+connector's tools is no reason for replay mode; a script that signs in needs none of this. Estimate with "Typical call counts"
+below (a quick run on a model with 60 attributes and several facts: 200 or more without an export, fewer with one), tell the
+user, and offer the other ways in. The connector's own instructions may cap the queries per request: that cap is meant for
+answering one question. Say that an assessment goes over it, as part of the same question to the user.
+
 Where `assess_model.py` can't sign in to the tenant (a cloud session, a locked-down machine) but the session has the Mosaic
 connector, it runs in replay mode: it lists the connector calls it needs, you make them with the connector's tools and save
 each reply, and the script reads the replies on the next run. Add `--replies <folder>` before the command:
@@ -26,6 +32,8 @@ Loop until the command exits 0:
 
 Rules:
 - Make several independent connector calls in parallel when the session allows it.
+- Replies can be long (`SHOW COLUMNS` on a wide model is 25 KB). If you can't save one whole, say so and stop: a shortened
+  reply gives wrong checks with no error.
 - Never invent or "fix" a reply. If a call cannot be made, save it as an `ERROR:` reply so the script
   records the failure.
 - Saved replies are reusable: re-running a command with the same SQL reads the saved file. Delete a

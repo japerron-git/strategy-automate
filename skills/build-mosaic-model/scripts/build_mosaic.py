@@ -323,8 +323,9 @@ class MSTR:
                 login_mode=self.mode))
         except strategy_auth.AuthError as e:
             die(f"{e}. Single sign-on tenants: --auth-method sso (see strategy_auth.py).")
-        self.s.headers["X-MSTR-ProjectID"] = self.project
         self.logged_in = True
+        self._project_by_name()
+        self.s.headers["X-MSTR-ProjectID"] = self.project
         if identity:
             # Identity token is required for Mosaic data-model Modeling Service changesets,
             # but can break classic/project Modeling reads on some tenants.
@@ -343,6 +344,20 @@ class MSTR:
             print(f"[auth] signed in via {self.signin.method}"
                   f"{' as ' + self.signin.user if self.signin.user else ''}; "
                   f"identity={'yes' if 'X-MSTR-IdentityToken' in self.s.headers else 'no'}", file=sys.stderr)
+
+    def _project_by_name(self) -> None:
+        """MSTR_PROJECT_NAME stands in when no project id is given (memory/reference_strategy_env.md); an id wins."""
+        name = os.environ.get("MSTR_PROJECT_NAME", "").strip()
+        if self.project or not name:
+            return
+        r = self.s.get(f"{self.base}/api/projects")
+        listed = _json_or(r, []) if r.ok else []
+        hits = [p for p in listed if isinstance(p, dict) and str(p.get("name") or "").casefold() == name.casefold()]
+        if len(hits) != 1:
+            die(f"MSTR_PROJECT_NAME: " + (f"no project called '{name}' that this account can see" if r.ok else
+                                         f"the projects can't be listed (HTTP {r.status_code})")
+                + ". Check the name, or set MSTR_PROJECT_ID.")
+        self.project = str(hits[0].get("id") or "")
 
     # raw helpers
     def get(self, path, **kw):  return self.s.get(f"{self.base}{path}", **kw)

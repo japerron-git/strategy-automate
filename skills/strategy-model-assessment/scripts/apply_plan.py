@@ -91,6 +91,8 @@ def show(plan: dict, number: int | None) -> None:
     files = plan.get("files") or {}
     phases = [core.phase_of(plan, number)] if number else plan.get("phases") or []
     say(f"Plan {plan.get('plan_id')} for '{plan.get('model')}', made {plan.get('made_at') or plan.get('generated')}")
+    if not plan.get("model_id"):
+        say("! This plan has no model id, so preview and run refuse it. Find the id (connect.py), then plan again with --model-id.")
     if not phases:
         say("Nothing is left to apply.")
     for ph in phases:
@@ -107,6 +109,9 @@ def show(plan: dict, number: int | None) -> None:
                 say(f"    {s.label}")
                 for x in core.spec_lines(s, files):
                     say(f"         {x}")
+        for i, st in enumerate(ph.get("steps") or [], 1):
+            if not (st.get("apply") or st.get("manual")) and st.get("note"):
+                say(f"  {i}. {st.get('finding')}: nothing to apply. {st['note']}")
         for a in ph.get("after") or [] if steps else []:
             argv = (a.get("command") or {}).get("argv") or ["", "", ""]
             say(f"  After: {a.get('what')}" + ("" if argv[2] in core.READ_ONLY else " (asked)"))

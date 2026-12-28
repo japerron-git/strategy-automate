@@ -16,7 +16,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 SKILL = ROOT / "skills" / "strategy-model-assessment"
 TEXTS = [SKILL / "SKILL.md", *sorted((SKILL / "references").glob("*.md"))]
 WRITTEN = {"ontology_notes.md"}          # files a job writes, not files of the skill
-SCRIPTS = ("assess_model.py", "workbook.py", "decisions.py", "apply_plan.py")
+SCRIPTS = ("connect.py", "assess_model.py", "workbook.py", "decisions.py", "apply_plan.py")
 CALL = re.compile(r"(?:python3? )?(?:\$S/|skills/strategy-model-assessment/scripts/)?\b(" + "|".join(map(re.escape, SCRIPTS))
                   + r")\s+([^`]*?)(?=`|\n```|\n\n|\n\s*python3 |#)")
 
@@ -34,7 +34,10 @@ def calls():
             words = m.group(2).replace("\\\n", " ").split()
             while words and words[0].startswith("--"):          # options before the command (--replies <folder>)
                 words = words[2:]
-            if words and re.fullmatch(r"[a-z][a-z-]*", words[0]):
+            if m.group(1) == "connect.py":                         # it has options only
+                if "--project" in m.group(2):
+                    yield path.name, m.group(1), "", re.findall(r"(?<![\w-])--[a-z][a-z-]*", m.group(2))
+            elif words and re.fullmatch(r"[a-z][a-z-]*", words[0]):
                 yield path.name, m.group(1), words[0], re.findall(r"(?<![\w-])--[a-z][a-z-]*", " ".join(words[1:]))
 
 
@@ -43,7 +46,7 @@ class InstructionTests(unittest.TestCase):
         seen, problems = 0, []
         for text, script, command, options in calls():
             seen += 1
-            known = help_of(script, command)
+            known = help_of(script, *([command] if command else []))
             if not known:
                 problems.append(f"{text}: {script} has no command '{command}'")
                 continue
@@ -64,6 +67,17 @@ class InstructionTests(unittest.TestCase):
     def test_every_reference_is_reached_from_the_skill(self):
         text = (SKILL / "SKILL.md").read_text(encoding="utf-8")
         self.assertEqual([p.name for p in TEXTS[1:] if p.name not in text], [])
+
+    def test_connecting_comes_first_and_a_hand_check_is_no_assessment(self):
+        # seen 2026-12-28: a new session looked for a settings folder, found none, took that for "no sign-in" and put
+        # nineteen queries of its own in place of the commands
+        text = " ".join((SKILL / "SKILL.md").read_text(encoding="utf-8").split())
+        setup = text[text.index("## Set up"):text.index("## Rules")]
+        self.assertLess(setup.index("$S/connect.py"), setup.index("replay mode"))
+        self.assertIn("Never conclude from a missing file, setting or variable that there is no sign-in", setup)
+        self.assertIn("Never put queries of your own in place of the job's commands", text)
+        replay = (SKILL / "references" / "replay-mode.md").read_text(encoding="utf-8")
+        self.assertLess(replay.index("connect.py"), replay.index("--replies"))
 
     def test_nothing_needs_the_plugin(self):
         command = re.compile(r"(?<![\w./])/(?:assess-model|review-decisions|verify-changes|blind-test)\b|CLAUDE_PLUGIN_ROOT|"

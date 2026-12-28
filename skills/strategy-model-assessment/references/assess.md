@@ -46,11 +46,12 @@ run; the saving is in the question bank and in every later verify round, which r
   replies, which matters most in replay mode. Each probe reply is one row; an attribute's values are asked
   for only when some listed value has no fact rows.
 
-Scope, relationships, join paths, column roles, lookup tables, findings, the workbook and the review,
-plan and verify steps run as in a full assessment. On an M3 or M4 model, say in the reply that a quick
-run finds most structural defects but few edge-semantics ones (period edge cases, "latest" rules,
-dropped rows): a first look, not a readiness verdict. To go full later, extend the bank to the full count
-in questions-only mode below, then set `"depth": "full"` in `meta.json`.
+**"Quick" makes the bank smaller; it doesn't replace the commands with queries of your own** (`../SKILL.md`,
+Rules). Scope, relationships, join paths, column roles, lookup tables, findings, the workbook and the review,
+plan and verify steps run as in a full assessment. On an M3 or M4 model, say in the reply that a quick run finds
+most structural defects but few edge-semantics ones (period edge cases, "latest" rules, dropped rows): a first
+look, not a readiness verdict. To go full later, extend the bank to the full count in questions-only mode below,
+then set `"depth": "full"` in `meta.json`.
 
 ## Questions-only mode (an existing assessment)
 
