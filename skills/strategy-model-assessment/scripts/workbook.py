@@ -403,6 +403,8 @@ def _summary_rows(data: dict) -> list[list[Any]]:
                          "; ".join(x for x in (", ".join(f"{k} {v}" for k, v in sorted((s.get("by_verdict") or {}).items())),
                                                ", ".join(f"{k} {v}" for k, v in sorted((s.get("by_discoverability") or {}).items())))
                                    if x)])
+            if isinstance(r.get("isolation"), dict):
+                rows.append(["    kept blind", _isolation_text(r["isolation"])])
         for r in blind_doc.get("variants") or []:
             s = r.get("summary") or _blind_summary(r.get("answers") or [])
             rows.append([f"  round {r.get('round', '?')}, with {r.get('variant')} ({r.get('date', '')})",
@@ -797,6 +799,48 @@ def _blind_summary(answers: list[dict]) -> dict[str, Any]:
     return out
 
 
+# How the analyst was kept to the connector, strongest first (references/blind-test.md)
+BLIND_ISOLATION = {"separate_chat": "in a chat of its own that had only the connector",
+                   "connector_only": "as an agent that was given only the connector's tools",
+                   "asked_only": "as an agent that had other tools and was asked not to use them"}
+_CONNECTOR_TOOLS = {"get_projects", "get_models", "get_mosaic_models", "get_semantics", "query"}
+_ONTOLOGY_TOOLS = {"list_ontologies", "resolve_columns_using_ontology"}
+_TOOL_LOADERS = {"toolsearch", "tool_search"}      # loads a tool's definition; reads nothing about the model
+
+
+def blind_isolation(run: dict, variant: str = "") -> dict[str, Any]:
+    """What shows that the analyst stayed blind: how it was started, and the tools it says it called. Calls outside the
+    connector are named, never dropped; a run that lists none of its calls is 'not shown', not 'clean'."""
+    how = str(run.get("isolation") or "")
+    calls = run.get("tool_calls")
+    names = [str((c.get("tool") or c.get("name") or "?") if isinstance(c, dict) else c) for c in calls] \
+        if isinstance(calls, list) else []
+    allowed = _CONNECTOR_TOOLS | _TOOL_LOADERS | (_ONTOLOGY_TOOLS if variant == "ontology" else set())
+    outside: dict[str, int] = {}
+    for n in names:
+        if re.split(r"__|[./:]", n.strip())[-1].casefold() not in allowed:
+            outside[n] = outside.get(n, 0) + 1
+    warnings = []
+    if how not in BLIND_ISOLATION:
+        warnings.append(f"isolation is {how or 'not given'!r}: say how the analyst was started "
+                        f"({', '.join(BLIND_ISOLATION)})")
+    if not names:
+        warnings.append("no tool_calls: nothing shows which tools the analyst used. Ask it for the list")
+    if outside:
+        warnings.append("the analyst used tools outside the connector: "
+                        + ", ".join(f"{n} ({c}x)" for n, c in outside.items())
+                        + ". Look at what they returned; if it told the analyst about the model, run the test again")
+    return {"how": how if how in BLIND_ISOLATION else None, "calls": len(names), "outside": outside, "warnings": warnings}
+
+
+def _isolation_text(iso: dict | None) -> str:
+    if not iso:
+        return ""
+    calls = (f"used other tools: {', '.join(iso['outside'])}" if iso.get("outside") else
+             f"{iso['calls']} tool calls, all on the connector" if iso.get("calls") else "tool calls not listed")
+    return "; ".join(x for x in (BLIND_ISOLATION.get(str(iso.get("how"))) or "how it was started isn't recorded", calls) if x)
+
+
 def _keep_blind_replies(folder: str, answers: list[dict], label: str) -> str | None:
     """Move each answer's `runs` (the SQL it sent and the replies it got, as the analyst returned them) into
     replies_blind_<label>/<question>.md, and count queries and characters from them instead of the analyst's estimate."""
@@ -835,6 +879,7 @@ def blind_save(folder: str, run_path: str, round_no: int | None = None, variant:
     old = _load(folder, "blind_test.json") or {}
     date = str(run.get("date") or time.strftime("%Y-%m-%d"))
     number = round_no if round_no is not None else run.get("round", meta.get("round", 1))
+    isolation = blind_isolation(run, variant)
     label = "_".join([f"round{number}", re.sub(r"[^\w-]+", "-", date), *([re.sub(r"[^\w-]+", "-", variant)] if variant else [])])
     replies = _keep_blind_replies(folder, answers, label)
     if variant:
@@ -842,13 +887,14 @@ def blind_save(folder: str, run_path: str, round_no: int | None = None, variant:
             raise SystemExit("save the default run first: a variant is compared with it")
         base = {a.get("id"): a for a in old["answers"]}
         doc = {**{k: v for k, v in run.items() if k != "answers"}, "variant": variant, "round": number, "date": date,
-               "answers": answers, "summary": _blind_summary(answers), **({"replies": replies} if replies else {}),
+               "answers": answers, "summary": _blind_summary(answers), "isolation": isolation,
+               **({"replies": replies} if replies else {}),
                "against_default": [{"id": a["id"], "default": base[a["id"]].get("verdict"), variant: a.get("verdict")}
                                    for a in answers if a["id"] in base]}
         old.setdefault("variants", []).append(doc)
         _save(folder, "blind_test.json", old)
         return {"saved": "blind_test.json", "variant": variant, "round": number, "summary": doc["summary"],
-                "against_default": doc["against_default"], "problems": problems}
+                "against_default": doc["against_default"], "isolation": isolation, "problems": problems}
     history = list(old.get("previous_runs") or [])
     if old.get("answers"):
         history.append({k: v for k, v in old.items() if k not in ("previous_runs", "changes", "variants")})
@@ -860,14 +906,14 @@ def blind_save(folder: str, run_path: str, round_no: int | None = None, variant:
                 "discoverability_after": a.get("discoverability")} for a in answers if a["id"] in before]
     doc = {**{k: v for k, v in run.items() if k not in ("previous_runs", "changes")},
            "version": 1, "round": number, "date": date, "sample": ids, "answers": answers,
-           "summary": _blind_summary(answers), "previous_runs": history, **({"replies": replies} if replies else {}),
+           "summary": _blind_summary(answers), "isolation": isolation, "previous_runs": history, **({"replies": replies} if replies else {}),
            **({"variants": old["variants"]} if old.get("variants") else {}),
            "changes": {"against_round": last.get("round"), "questions": changes,
                        "new": [i for i in ids if before and i not in before],
                        "dropped": [i for i in before if i not in ids]} if history else None}
     _save(folder, "blind_test.json", doc)
     return {"saved": "blind_test.json", "round": doc["round"], "summary": doc["summary"],
-            "previous_runs": len(history), "changes": doc["changes"], "problems": problems,
+            "previous_runs": len(history), "changes": doc["changes"], "isolation": isolation, "problems": problems,
             "reuse_next_time": ids}
 
 

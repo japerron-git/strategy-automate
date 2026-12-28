@@ -218,6 +218,35 @@ class BlindRunTests(unittest.TestCase):
             json.dump({"answers": answers}, f)
         return path
 
+    def test_a_run_says_how_it_was_kept_blind(self):
+        d = tempfile.mkdtemp(prefix="wb-blind-")
+        self.addCleanup(shutil.rmtree, d, True)
+        with open(os.path.join(d, "meta.json"), "w", encoding="utf-8") as f:
+            json.dump({"project": "p", "model": "m", "round": 1}, f)
+
+        def save(variant="", **extra):
+            with open(os.path.join(d, "r.json"), "w", encoding="utf-8") as f:
+                json.dump({"answers": [{"id": "Q1", "verdict": "correct"}], **extra}, f)
+            return wbk.blind_save(d, os.path.join(d, "r.json"), 1, variant)["isolation"]
+
+        def summary():
+            wbk.build(d, os.path.join(d, "w.xlsx"))
+            ws = openpyxl.load_workbook(os.path.join(d, "w.xlsx"))["Summary"]
+            return [r[1].value for r in ws.iter_rows() if r[0].value and "kept blind" in str(r[0].value)][-1]
+
+        silent = save()                                    # item 196: a run that shows nothing is never called clean
+        self.assertEqual((silent["how"], silent["calls"], len(silent["warnings"])), (None, 0, 2))
+        self.assertIn("tool calls not listed", summary())
+        clean = save(isolation="separate_chat", tool_calls=["mcp__x__get_semantics", "mcp__x__query", "ToolSearch"])
+        self.assertEqual((clean["calls"], clean["outside"], clean["warnings"]), (3, {}, []))
+        self.assertIn("in a chat of its own", summary())
+        leaky = save(isolation="asked_only", tool_calls=[{"tool": "Read"}, {"tool": "Read"}, "mcp__x__query"])
+        self.assertEqual(leaky["outside"], {"Read": 2})
+        self.assertIn("Read (2x)", leaky["warnings"][0])
+        self.assertIn("used other tools: Read", summary())
+        self.assertEqual(save(isolation="connector_only", tool_calls=["list_ontologies"])["outside"], {"list_ontologies": 1})
+        self.assertEqual(save("ontology", isolation="connector_only", tool_calls=["list_ontologies"])["outside"], {})
+
     def test_a_rerun_keeps_the_first_run_and_compares(self):
         d = tempfile.mkdtemp(prefix="wb-blind-")
         self.addCleanup(shutil.rmtree, d, True)

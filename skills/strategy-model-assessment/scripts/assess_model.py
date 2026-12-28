@@ -6486,8 +6486,8 @@ def lookups_checklist(items: list[tuple[dict, bool]]) -> str:
 
 
 def split_test_steps(steps) -> tuple[list[str], list[str]]:
-    """Manual steps -> (work, tests). Tests ("Test after republish: ...", "Check that ...") are checked by
-    /verify-changes after the phase; they don't stop the apply script."""
+    """Manual steps -> (work, tests). Tests ("Test after republish: ...", "Check that ...") are checked when the
+    phase is verified (references/verify.md); they don't stop the apply script."""
     if isinstance(steps, (list, tuple)):
         items = [str(x).strip() for x in steps if str(x).strip()]
     else:
@@ -7535,7 +7535,7 @@ _READ_PLAIN = re.compile(r"\b(?:sum|avg|min|max)\s*\(\s*$", re.I)
 
 
 def sql_path(sql: str, metrics: Any) -> str:
-    """The answer path the SQL itself takes (the plugin's rubric uses the same three): governed_metric when it only
+    """The answer path the SQL itself takes (references/blind-rubric.md uses the same three): governed_metric when it only
     reads the model's metrics as they are, grouped or not; simple_sql with a filter, a CASE, arithmetic, a row count or an
     aggregate of anything else; expert_sql with a subquery, a CTE, a join or window logic. '' when the model's metrics
     aren't known or there is no SQL. A label typed by hand drifts: on one bank of 285 questions 120 didn't match (2026-12-17)."""
@@ -9419,7 +9419,7 @@ def build_plan(findings_doc: dict, *, model_id: str = "", statuses: tuple[str, .
                     if tests:
                         steps.append({"finding": f["id"], "title": f.get("title"), "kind": "verify",
                                       "dry_run": None, "apply": None, "manual": None, "risks": [],
-                                      "note": "Checked by /verify-changes after this phase: " + " ".join(tests)})
+                                      "note": "Checked when this phase is verified: " + " ".join(tests)})
                         if not work:
                             continue
                         c = {**c, "manual": " ".join(f"{i}. {w.rstrip('.')}." for i, w in enumerate(work, 1))}
@@ -9455,7 +9455,7 @@ def build_plan(findings_doc: dict, *, model_id: str = "", statuses: tuple[str, .
                     old = str((action.get("args") or {}).get("remove") or "")
                     steps[-1]["risks"] = list(steps[-1]["risks"]) + [
                         f"SQL, dashboards and reports that use '{old}' break: it is gone after this step. The question "
-                        f"bank's SQL is rewritten by references in /verify-changes."]
+                        f"bank's SQL is rewritten by the references command when the phase is verified."]
                 if kind == "patch_model_object":
                     steps[-1]["object_kind"] = str((action.get("args") or {}).get("kind") or "")
                 if kind == "create_time_shift_metric":
@@ -9547,7 +9547,7 @@ def build_plan(findings_doc: dict, *, model_id: str = "", statuses: tuple[str, .
             warnings.append(f"phase {ph['phase']}: no script until these findings are answered: "
                             f"{', '.join(unanswered[ph['phase']])}")
     # spec files that only blocked phases read are held back (not written) until those phases are answered, as the
-    # plugin's script writer does: a file in the bundle should mean a script that runs reads it
+    # apply command does: a file in the bundle should mean a script that runs reads it
     blocked = {ph["phase"] for ph in phases if ph.get("blocked_by")}
     readers: dict[str, set[int]] = {}
     for ph in phases:
@@ -10627,7 +10627,8 @@ def _offline(args: argparse.Namespace) -> int:
         if res["lost"]:
             print(f"STOP: {len(res['lost'])} relationship(s) lost: "
                   + "; ".join(f"{r['parent']} -> {r['child']}" for r in res["lost"])
-                  + ". Run /verify-changes: it proposes restoring them. Don't continue this phase.", file=sys.stderr)
+                  + ". Don't continue this phase. Verify it instead (references/verify.md, step 3a): "
+                    "join-paths then proposes the actions that restore them.", file=sys.stderr)
             stop = True
         if res["attributes_lost"]:
             print(f"{'STOP' if args.expected else 'NOTE'}: {len(res['attributes_lost'])} attribute(s) gone that nothing "
@@ -10650,7 +10651,7 @@ def _offline(args: argparse.Namespace) -> int:
         if res["lookup_changed"] and args.stop_on_lookup_change:
             print(f"STOP: Strategy changed the lookup table of {len(res['lookup_changed'])} attribute(s): "
                   + "; ".join(f"{x['attribute']}: {x['before']} -> {x['after']}" for x in res["lookup_changed"][:10])
-                  + ". Don't republish; run /verify-changes with both exports.", file=sys.stderr)
+                  + ". Don't republish: compare both exports first (references/verify.md, step 3a).", file=sys.stderr)
             stop = True
         return 1 if stop else 0
     if args.cmd == "add-findings":

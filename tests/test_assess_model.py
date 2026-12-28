@@ -1620,7 +1620,7 @@ class SourceChangeAndLookupStepTests(unittest.TestCase):
         steps = plan["phases"][0]["steps"]
         self.assertEqual([st["kind"] for st in steps], ["verify", "manual", "verify"])
         self.assertEqual(steps[1]["manual"], "1. Remove the latitude form from the region attribute.")
-        self.assertTrue(steps[0]["note"].startswith("Checked by /verify-changes after this phase: Test after republish"))
+        self.assertTrue(steps[0]["note"].startswith("Checked when this phase is verified: Test after republish"))
         self.assertIsNone(steps[2]["manual"])
 
     def test_names_and_descriptions_merge_into_one_command(self):

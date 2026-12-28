@@ -4,7 +4,7 @@ description: Reference for skills/strategy-model-assessment — maturity levels,
 type: reference
 ---
 
-Companion to `skills/strategy-model-assessment/SKILL.md` and its script
+Companion to `skills/strategy-model-assessment/SKILL.md`, its `references/` (the four jobs) and its script
 `skills/strategy-model-assessment/scripts/assess_model.py`. Domain-neutral: industry knowledge comes
 from sourced research per assessment, never from this file.
 
@@ -401,7 +401,7 @@ out is graded `timeout`, not `error`: it says the query is slow (or wrongly shap
 answered wrong. The maturity check for summed rates leaves out weighted-average parts (a numerator
 `Sum(rate * weight)` or its denominator).
 
-## Open items (engine and plugin)
+## Open items
 
 None open.
 
@@ -434,9 +434,8 @@ Resolved:
 - *Questions out of approved findings:* `check --findings` warns about a manual step that is a question
   for someone; `plan` counts manual steps per phase.
 - *Where apply files go:* `plan --bundle-dir` (default `ignore/apply/<model-slug>/`) writes every spec
-  there and copies the lookup CSVs to its `lookups/`; the exports its scripts take go to its `exports/`; `powershell_plan.py` writes the scripts and
-  `plan_id.txt` there, each script changes to the repo root from `$PSScriptRoot`, stale phase scripts are
-  removed, and an out-dir outside `ignore/` needs `--allow-outside-ignore`. `.gitignore` backstops the old
+  there and copies the lookup CSVs to its `lookups/`; `apply_plan.py run` puts `plan_id.txt`, its logs, results and
+  `exports/` there and works from the repo root wherever it is started. `.gitignore` backstops the old
   root paths.
 - *The same action from two findings:* `plan` writes a relationship once (the step names both findings);
   the same pair with another type, or in reverse, is a plan problem. A finding fixed by another's action
@@ -462,8 +461,8 @@ Resolved:
   (`skills/strategy-platform/scripts/plain_output.py`).
 - *A `"` inside an argument on Windows PowerShell 5.1 (seen live 2026-11-17):* PowerShell passed it to the
   native command line unescaped, so python split a description at the quote (`unrecognized arguments`). Its
-  quoting also drops an empty argument and lets a trailing backslash escape the quote it adds. The plugin's
-  script writer now passes such a step's arguments in a JSON file (`build_mosaic.py --argv-file <file>`, the
+  quoting also drops an empty argument and lets a trailing backslash escape the quote it adds. A phase script
+  now passes such a step's arguments in a JSON file (`build_mosaic.py --argv-file <file>`, the
   whole argument list, nothing else on the line), so no text crosses PowerShell's quoting. Verified live on
   Windows PowerShell 5.1 (2026-11-17): a description holding `"`, an apostrophe, `%`, an em dash, a non-ASCII
   letter and backslashes arrived intact through the file, and the same quote passed inline failed as before.
@@ -514,8 +513,8 @@ Resolved:
   other tenant's test model: 10 listed / 6 with rows / all rows kept, filtered and partner shapes too). Not yet
   seen on a model that loses rows: `probe --cross-check [N]` also asks the full lists of a sample (default 8:
   the attributes the one-row checks flag, lost rows or lookup-only values, first; then clean ones in probe
-  order) and records agreement and the sample under `cross_check`. The plugin runs it at full depth until a run
-  agrees, ideally on an attribute with lost rows; then drop it there.
+  order) and records agreement and the sample under `cross_check`. Run it at full depth until a run
+  agrees, ideally on an attribute with lost rows.
 - *An attribute computed on, with no metric beside it, is read from one table* (live 2026-12-17). `SELECT
   CAST(a AS VARCHAR) ... GROUP BY 1` (also DISTINCT, UPPER, `||`, and inside a subquery with ORDER BY ... LIMIT) listed
   347 of a date's 365 values and 972 of 1,495 keys on the GA tenant, with no error: the values of one table, as
@@ -941,8 +940,7 @@ label column is listed as an attribute that no metric filters on.
   in phase 4 or later, so it's created after phase 3's republish: `check --findings` and `plan` refuse a
   finding in phases 1-3 that does this and say to set its `"phase": 4` (seen 2026-11-18).
 - **Spec files held back:** a spec file (`specs/*.json`) that only blocked phases read is listed under
-  `files_held` in the plan and isn't written into the bundle until those phases are answered (the plugin's
-  script writer already skipped them; `plan` now does too).
+  `files_held` in the plan and isn't written into the bundle until those phases are answered.
 - **`references` and approved renames:** with `--findings`, the `rename_describe` renames of findings that
   are approved, modified or applied count as replacements (no export needed), so the bank SQL is rewritten
   and no N- finding is raised for them. A rename meant to steer a question to another metric still needs the
@@ -1037,7 +1035,7 @@ label column is listed as an attribute that no metric filters on.
   descriptions for one attribute; the command checks every item before writing and reports all problems
   at once. A description that quotes codes quotes them as stored after any type change ('01', not 1).
 - **Tests are not manual steps.** A manual step that only checks a result ("Test after republish:
-  ...") becomes a `verify` note that `/verify-changes` handles; it doesn't stop the apply script. Write
+  ...") becomes a `verify` note, checked when the phase is verified; it doesn't stop the phase. Write
   such checks as questions in the bank, linked through the finding's `tests`.
 - **One lookup checklist per phase.** `plan` gathers a phase's `add_lookup_table` actions into one
   manual step (shared instructions once, one line per table). Adding a table from a file has no verified
