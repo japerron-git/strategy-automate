@@ -9007,8 +9007,12 @@ def build_plan(findings_doc: dict, *, model_id: str = "", statuses: tuple[str, .
                 dest = bundle_path(bundle, "lookups/" + os.path.basename(str(ar["csv"])))
                 copies[dest] = str(ar["csv"])
                 ar["csv_source"], ar["csv"] = str(ar["csv"]), dest
-    problems: list[str] = list(check_findings(findings_doc)["problems"]) + moved[0]
-    warnings: list[str] = list(moved[1])
+    # what is wrong in a declined finding's actions is no reason to hold back the approved ones: nothing runs them
+    declined = tuple(f"{f['id']}:" for f in findings_doc.get("findings") or []
+                     if f.get("id") and f.get("status") == "declined" and "declined" not in statuses)
+    found = list(check_findings(findings_doc)["problems"])
+    problems: list[str] = [p for p in found if not (declined and p.startswith(declined))] + moved[0]
+    warnings: list[str] = list(moved[1]) + [f"{p} (declined, so not planned)" for p in found if declined and p.startswith(declined)]
     every = findings_doc.get("findings") or []
     by_id = {f.get("id"): f for f in every}
     chosen = []
@@ -10784,8 +10788,8 @@ def _offline(args: argparse.Namespace) -> int:
                    "plan_id unchanged: scripts already delivered for this plan still run" if before_id == out["plan_id"]
                    else f"plan_id changed ({before_id} -> {out['plan_id']}): nothing is left to run, so the scripts "
                         f"made before now refuse, as they should (their phases are applied)" if not out["phases"]
-                   else f"plan_id changed ({before_id} -> {out['plan_id']}): the steps changed, so scripts made before "
-                        f"refuse to run; deliver the new ones (plan_id.txt included)")
+                   else f"plan_id changed ({before_id} -> {out['plan_id']}): the steps changed, so the earlier plan "
+                        f"and scripts made from it are refused; use this one")
         print(json.dumps({"ok": not out["problems"], "out": args.out, "plan_id": out["plan_id"], "plan_id_note": id_note,
                           "bundle_dir": out["bundle_dir"], "bundle_dir_from": bundle_from,
                           "phases": [p["phase"] for p in out["phases"]],

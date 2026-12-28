@@ -1612,6 +1612,19 @@ class SourceChangeAndLookupStepTests(unittest.TestCase):
         self.assertEqual(merged["risks"], ["map to the existing attribute"])
         self.assertEqual(steps[2]["apply"]["argv"][-5:], ["--table", "status_lookup", "--set", "status", "text"])
 
+    def test_a_declined_finding_does_not_hold_back_the_approved_ones(self):
+        # seen 2026-12-28: a declined finding with a malformed formula made the whole plan refuse to run
+        bad = _finding("F2", "missing_metric", actions=[{"kind": "create_compound_metric", "args": {
+            "name": "net", "formula": "{A} - {B}", "join": "outer"}}])
+        good = _finding("F1", "missing_metric", actions=[{"kind": "create_compound_metric", "args": {
+            "name": "gross", "formula": "[A] + [B]", "join": "outer"}}])
+        blocked = am.build_plan({"findings": [good, bad]}, model_id="MID")
+        self.assertTrue(any(p.startswith("F2:") for p in blocked["problems"]))
+        plan = am.build_plan({"findings": [good, {**bad, "status": "declined"}]}, model_id="MID")
+        self.assertEqual(plan["problems"], [])
+        self.assertTrue(any(w.startswith("F2:") and "not planned" in w for w in plan["warnings"]))
+        self.assertEqual([s["finding"] for ph in plan["phases"] for s in ph["steps"]], ["F1"])
+
     def test_test_steps_do_not_stop_the_script(self):
         doc = {"findings": [_finding("F4", "data_type", actions=[{"kind": "manual", "steps": [
             "Remove the latitude form from the region attribute", "Test after republish: region values '041' appear"]},

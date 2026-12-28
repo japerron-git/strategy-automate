@@ -106,4 +106,3 @@ SELECT CAST(COUNT(*) AS VARCHAR) AS entities_with_several_values FROM (
 More than zero means a count across all periods picks up replaced values: filter the count to the latest
 period. (`COUNT(<anchor>) > 0` keeps the test on fact rows; the outer `COUNT(*)` counts entities, which
 is what it should.)
-

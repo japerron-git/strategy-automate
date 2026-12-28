@@ -121,7 +121,9 @@ the findings the user modified, writes the ordered change plan and hands the use
    says so. Phases that write attributes or relationships do the same around their steps and again after the publish from
    Studio, against what the plan expects to change: a STOP there means changes nobody planned, to bring back before going on.
    A re-plan stays in the folder of the assessment's last plan unless `--bundle-dir` says otherwise (`bundle_dir`,
-   `bundle_dir_from` in its output).
+   `bundle_dir_from` in its output). `plan` also leaves a copy of the specs in
+   an `ignore/apply/` inside the assessment folder: ignore it. The apply command takes what it needs from the plan itself and
+   works in the clone's own `ignore/apply/<model-slug>/`.
    If `plan` reports a problem, fix the findings and plan again. Typical problems: a dependency on a
    later phase, a `source_change` that is really a type change, or a column with both a type change and a
    source change (step 4). Resolve each warning too, or say why it stands. Explain each fix to the user in
