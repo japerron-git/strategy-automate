@@ -74,6 +74,12 @@ class ConnectTests(unittest.TestCase):
         self.assertIn("strategy_mcp.py login", doc["next"][0])
         self.assertIn("after the user agrees", doc["next"][0])
 
+    def test_a_server_that_refuses_the_address_is_not_asked_again(self):
+        _, doc = self.run_it(reply=sm.McpError(f"{sm.REFUSED} (http://127.0.0.1:8753/)"))
+        self.assertIn("administrator", doc["next"][0])
+        self.assertIn("hearing yes", doc["next"][0])
+        self.assertFalse(any("strategy_mcp.py login" in n for n in doc["next"]))
+
     def test_a_model_the_connector_does_not_list(self):
         code, doc = self.run_it(reply=LISTED.replace("Store Sales", "Other"))
         self.assertEqual((code, doc["connector"]["model_listed"], doc["connector"]["models"]), (1, False, ["Other"]))

@@ -25,6 +25,7 @@ from typing import Any
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import apply_core  # noqa: E402
 import assess_model  # noqa: E402
+from strategy_mcp import REFUSED  # noqa: E402  (assess_model puts its folder on the path)
 
 DATA_MODEL = "779"          # object subtype of a Mosaic data model
 WAIT = "100"                # seconds for the browser: an AI tool's shell often ends a command after two minutes
@@ -93,7 +94,11 @@ def check_connector(project: str, model: str) -> dict[str, Any]:
 
 def advice(rest: dict, connector: dict, project: str, model: str, export: str) -> list[str]:
     todo = []
-    if not connector["ok"]:
+    if REFUSED in str(connector.get("why")):
+        todo.append("This server refuses the script's connector sign-in, and no user can change that by signing in again. An "
+                    "administrator can allow the address. Until then: replay mode (references/replay-mode.md), after telling the user "
+                    "the number of calls and hearing yes. Use the model export: it saves most of them.")
+    elif not connector["ok"]:
         todo.append("The connector sign-in failed. Ask the user to run `python3 skills/strategy-platform/scripts/strategy_mcp.py "
                     "login` in a terminal of their own and to click Allow, then run connect.py again. Use replay mode only when that "
                     "can't work, and only after the user agrees to the number of calls (references/replay-mode.md).")
@@ -136,7 +141,7 @@ def main(argv: list[str] | None = None) -> int:
         named = False
     else:
         named = True
-    print("Checking both sign-ins. A browser window may open for each: the user clicks Allow.", file=sys.stderr, flush=True)
+    print("Checking both sign-ins. A browser window may open for each: the user signs in there and clicks Allow.", file=sys.stderr, flush=True)
     connector = check_connector(args.project, args.model)
     rest = check_rest(args.model, args.export)
     if not named:

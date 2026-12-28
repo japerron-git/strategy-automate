@@ -1,6 +1,6 @@
 """strategy_mcp.py's command line end to end against a loopback MCP server + OAuth authorization
-server: discovery, cached and refreshed tokens, tools/call/query, logout with revocation, and
-clean failures. (The browser login itself is covered by the loopback tests in test_strategy_auth.)"""
+server: discovery, cached and refreshed tokens, tools/call/query, logout with revocation, clean failures, and the
+browser sign-in with servers that accept only some redirect addresses."""
 import os as _os
 import sys as _sys
 _sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
@@ -11,11 +11,14 @@ import http.server
 import io
 import json
 import os
+import socket
 import sys
 import tempfile
 import threading
 import time
 import unittest
+import urllib.parse
+import urllib.request
 from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -32,6 +35,8 @@ class FakeMcpTenant:
         self.valid = {"A1"}
         self.refreshes = 0
         self.revoked = []
+        self.accepts = lambda redirect: True        # which redirect addresses the authorize page lets through
+        self.registered = []
         outer = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -58,6 +63,15 @@ class FakeMcpTenant:
                                             "token_endpoint": outer.issuer + "/token",
                                             "registration_endpoint": outer.issuer + "/register",
                                             "revocation_endpoint": outer.issuer + "/revoke"})
+                path, _, query = self.path.partition("?")
+                if path == "/collaboration/authorize":              # hands over to the Library, as the real one does
+                    return self._send(302, headers={"Location": "/MicroStrategyLibrary/oauth2/authorize?" + query})
+                if path == "/MicroStrategyLibrary/oauth2/authorize":
+                    asked = {k: v[0] for k, v in urllib.parse.parse_qs(query).items()}
+                    if not outer.accepts(asked["redirect_uri"]):
+                        return self._send(400, {"error": "invalid_request",
+                                                "error_description": "OAuth 2.0 Parameter: redirect_uri"})
+                    return self._send(200, {"login": "page"})
                 return self._send(404, {})
 
             def do_POST(self):
@@ -65,11 +79,17 @@ class FakeMcpTenant:
                 outer.calls.append(("POST", self.path))
                 if self.path == "/collaboration/token":
                     form = dict(p.split("=", 1) for p in raw.decode().split("&"))
+                    if form.get("grant_type") == "authorization_code" and form.get("code") == "C1":
+                        outer.token_redirect = urllib.parse.unquote(form["redirect_uri"])
+                        return self._send(200, {"access_token": "A1", "refresh_token": "R1", "expires_in": 600})
                     if form.get("grant_type") == "refresh_token" and form.get("refresh_token") == "R1":
                         outer.refreshes += 1
                         outer.valid.add("A2")
                         return self._send(200, {"access_token": "A2", "expires_in": 600})
                     return self._send(400, {"error": "invalid_grant"})
+                if self.path == "/collaboration/register":
+                    outer.registered.append(json.loads(raw)["redirect_uris"][0])
+                    return self._send(201, {"client_id": "NEW", "client_secret": "NS"})
                 if self.path == "/collaboration/revoke":
                     outer.revoked.append(raw.decode())
                     return self._send(200, {})
@@ -172,6 +192,61 @@ class McpCliTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertFalse(json.loads(out)["revoked"])
         self.assertIsNone(self.store.tokens())
+
+    def sign_in(self, *argv):
+        """The command with a user who signs in at once: the 'browser' goes to the authorize page, then comes back."""
+        with contextlib.closing(socket.socket()) as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        opened = []
+
+        def browser(url):
+            opened.append(url)
+            asked = {k: v[0] for k, v in urllib.parse.parse_qs(urllib.parse.urlsplit(url).query).items()}
+            urllib.request.urlopen(url, timeout=10).close()
+            back = asked["redirect_uri"] + "?" + urllib.parse.urlencode({"code": "C1", "state": asked["state"]})
+            threading.Thread(target=lambda: urllib.request.urlopen(back, timeout=10).close(), daemon=True).start()
+            return True
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, {"MSTR_SSO_PORT": str(port), "MSTR_SSO_TIMEOUT": "10"}), \
+                mock.patch.object(sm.sa.webbrowser, "open", browser), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = sm.main(list(argv))
+            again = sm.main(["tools"]) if code == 0 else None
+        return code, again, opened, f"http://127.0.0.1:{port}", err.getvalue()
+
+    def test_sign_in_with_a_server_that_takes_only_the_bare_address(self):
+        # seen 2026-12-28 on a cloud tenant: it registers any address, then refuses all but http://127.0.0.1:<port>/
+        self.tenant.accepts = lambda uri: urllib.parse.urlsplit(uri).path == "/"
+        code, again, opened, origin, err = self.sign_in("login")
+        self.assertEqual((code, again, len(opened)), (0, 0, 1), err)        # the second command needs no browser
+        self.assertEqual(self.tenant.token_redirect, origin + "/")
+
+    def test_sign_in_with_a_server_that_takes_only_the_callback_path(self):
+        self.tenant.accepts = lambda uri: uri.endswith("/oauth/callback")
+        code, again, opened, origin, err = self.sign_in("login")
+        self.assertEqual((code, again, len(opened)), (0, 0, 1), err)
+        self.assertEqual(self.tenant.token_redirect, origin + "/oauth/callback")
+
+    def test_a_server_that_takes_neither_is_said_at_once_and_opens_no_browser(self):
+        self.tenant.accepts = lambda uri: False
+        code, _, opened, _, err = self.sign_in("login")
+        self.assertEqual((code, opened), (2, []))
+        self.assertIn(sm.REFUSED, err)
+        self.assertIn("administrator", err)
+
+    def test_tokens_know_the_client_they_were_issued_to(self):
+        root = sm.Tokens(self.tenant.mcp_url, "http://127.0.0.1:8753/", self.tenant.issuer)
+        root.save_client({"client_id": "ROOT", "client_secret": "RS"})
+        root.save_tokens({"access_token": "OLD", "refresh_token": "R1", "expires_at": 0, "redirect_uri": root.redirect_uri})
+        with mock.patch.object(sm, "_token_request", return_value={"access_token": "A2", "expires_in": 600}) as ask:
+            self.tenant.valid.add("A2")
+            self.assertEqual(self.run_cli("tools")[0], 0)
+        self.assertEqual(ask.call_args.args[2]["client_id"], "ROOT")
+        self.assertEqual(root.tokens()["redirect_uri"], root.redirect_uri)
+        self.run_cli("logout")
+        self.assertIsNone(root.client())
+        self.assertIsNone(self.store.client())
 
 
 if __name__ == "__main__":

@@ -16,7 +16,8 @@ the Strategy REST API does not accept it, so REST scripts sign in with strategy_
 (`--auth-method sso` uses the same single sign-on through the browser).
 
 Tokens and the registered client live in the OS secret store (see strategy_auth.py); nothing
-secret is printed. The redirect is http://127.0.0.1:<MSTR_SSO_PORT, default 8753>/oauth/callback.
+secret is printed. The redirect is http://127.0.0.1:<MSTR_SSO_PORT, default 8753>/, or
+.../oauth/callback where a server accepts only that.
 """
 from __future__ import annotations
 
@@ -120,6 +121,9 @@ def discover(http: Any, mcp_url: str = "", base: str = "", server: str = "mosaic
     raise McpError(f"no authorization-server metadata for {issuer}")
 
 
+REFUSED = "this server doesn't accept the address the sign-in comes back to"
+
+
 class Tokens:
     """Registered client + tokens for one MCP endpoint, kept in the OS secret store. Both are
     bound to the authorization server that issued them and are never offered to another one."""
@@ -168,6 +172,41 @@ class Tokens:
         sa.secret_delete(self.client_account)
 
 
+# Where the browser comes back to, the first one the server accepts. Seen 2026-12-28 on a cloud tenant: it registers any
+# address, then refuses every one but http://127.0.0.1:<any port>/ (and the hosted assistants' own).
+REDIRECT_PATHS = ("/", "/oauth/callback")
+
+
+def _redirects(cfg: sa.AuthConfig) -> list[str]:
+    return [f"http://{cfg.sso_host}:{cfg.sso_port}{path}" for path in REDIRECT_PATHS]
+
+
+def _stored(meta: dict, cfg: sa.AuthConfig) -> tuple[Tokens, dict | None, dict | None]:
+    """(store, tokens, the client they were issued to). Tokens saved before 2026-12-28 don't name their redirect: those
+    belong to the client of the only address used then."""
+    tokens = Tokens.for_meta(meta, "").tokens()
+    redirect = (tokens or {}).get("redirect_uri") or _redirects(cfg)[-1]
+    store = Tokens.for_meta(meta, redirect)
+    return store, tokens, store.client()
+
+
+def redirect_refused(http: Any, url: str) -> bool:
+    """Whether the authorize page turns the redirect address down, asked before the browser opens: there the user would see an
+    error page while the script waits for minutes. Anything else (a sign-in page, another site, no answer) is not a refusal."""
+    try:
+        for _ in range(6):
+            r = http.get(url, allow_redirects=False, timeout=30)
+            if r.status_code not in (301, 302, 303, 307, 308):
+                return r.status_code == 400 and "redirect_uri" in r.text
+            target = urllib.parse.urljoin(url, r.headers.get("Location", ""))
+            if not sa.same_origin(target, url):
+                return False
+            url = target
+    except NETWORK_ERRORS:
+        pass
+    return False
+
+
 def register_client(http: Any, meta: dict, redirect_uri: str) -> dict:
     endpoint = meta.get("registration_endpoint")
     if not endpoint:
@@ -209,14 +248,19 @@ def _token_request(http: Any, meta: dict, client: dict, form: dict) -> dict:
 
 def login(http: Any, meta: dict, cfg: sa.AuthConfig) -> dict:
     """Browser sign-in; returns the token response (also stored when the store allows)."""
-    redirect_uri = f"http://{cfg.sso_host}:{cfg.sso_port}/oauth/callback"
-    store = Tokens.for_meta(meta, redirect_uri)
-    client = store.client()
-    if client is None:
-        client = register_client(http, meta, redirect_uri)
-        store.save_client(client)
     verifier, challenge = sa.pkce_pair()
     state = secrets.token_urlsafe(24)
+    for redirect_uri in _redirects(cfg):
+        store = Tokens.for_meta(meta, redirect_uri)
+        client = store.client()
+        if client is None:
+            client = register_client(http, meta, redirect_uri)
+        if not redirect_refused(http, authorize_url(meta, client["client_id"], redirect_uri, "check", sa.pkce_pair()[1])):
+            store.save_client(client)
+            break
+    else:
+        raise McpError(f"{REFUSED} ({', '.join(_redirects(cfg))}). A Strategy administrator can allow it in the Library's OAuth "
+                       f"settings; signing in again won't help")
     try:
         server = sa._Loopback(cfg.sso_port, state, None, "")
     except OSError:
@@ -228,15 +272,13 @@ def login(http: Any, meta: dict, cfg: sa.AuthConfig) -> dict:
     tokens = _token_request(http, meta, client, {
         "grant_type": "authorization_code", "code": result["code"], "redirect_uri": redirect_uri,
         "code_verifier": verifier})
-    store.save_tokens(tokens)
+    store.save_tokens(dict(tokens, redirect_uri=redirect_uri))
     return tokens
 
 
 def access_token(http: Any, meta: dict, cfg: sa.AuthConfig, force_refresh: bool = False) -> str:
     """A live access token: cached, refreshed, or (last resort) a new browser sign-in."""
-    redirect_uri = f"http://{cfg.sso_host}:{cfg.sso_port}/oauth/callback"
-    store = Tokens.for_meta(meta, redirect_uri)
-    tokens, client = store.tokens(), store.client()
+    store, tokens, client = _stored(meta, cfg)
     if tokens and not force_refresh and tokens.get("expires_at", 0) > time.time() + 60:
         return tokens["access_token"]
     if tokens and client and tokens.get("refresh_token"):
@@ -244,6 +286,7 @@ def access_token(http: Any, meta: dict, cfg: sa.AuthConfig, force_refresh: bool 
             fresh = _token_request(http, meta, client, {"grant_type": "refresh_token",
                                                         "refresh_token": tokens["refresh_token"]})
             fresh.setdefault("refresh_token", tokens["refresh_token"])
+            fresh["redirect_uri"] = store.redirect_uri
             store.save_tokens(fresh)
             return fresh["access_token"]
         except McpError:
@@ -380,8 +423,7 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({"ok": True, "mcp": meta["resource"]}, indent=2))
             return 0
         if args.cmd == "logout":
-            store = Tokens.for_meta(meta, f"http://{cfg.sso_host}:{cfg.sso_port}/oauth/callback")
-            tokens, registered = store.tokens(), store.client()
+            _, tokens, registered = _stored(meta, cfg)
             revoked = None
             try:
                 if tokens and registered and meta.get("revocation_endpoint") and tokens.get("refresh_token"):
@@ -392,7 +434,8 @@ def main(argv: list[str] | None = None) -> int:
             except requests.RequestException:
                 revoked = False   # the local copy is forgotten anyway; the refresh token expires on its own
             finally:
-                store.forget()
+                for uri in _redirects(cfg):
+                    Tokens.for_meta(meta, uri).forget()
             print(json.dumps({"ok": True, "forgotten": meta["resource"], "revoked": revoked}, indent=2))
             return 0
         client = McpClient(http, meta, cfg)
