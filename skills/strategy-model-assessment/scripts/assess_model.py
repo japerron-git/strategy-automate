@@ -46,6 +46,7 @@ sys.path.insert(0, _HERE)
 sys.path.insert(0, os.path.join(_SKILLS, "build-mosaic-model", "scripts"))
 sys.path.insert(0, os.path.join(_SKILLS, "strategy-platform", "scripts"))
 import strategy_validate_models as svm  # noqa: E402  (comparison engine, model-name injection)
+import object_ids  # noqa: E402
 from engine_version import engine_commit  # noqa: E402
 
 BUILD_SCRIPT = "skills/build-mosaic-model/scripts/build_mosaic.py"
@@ -5383,6 +5384,13 @@ def relationship_diff(before: dict, after: dict, expected: dict | None = None) -
            "attributes_lost": sorted(n for n in attrs[0] if n not in attrs[1] and n not in into)}
     if moved_table:
         out["table_changed"] = moved_table
+    # Mosaic marks a relationship invalid at a Studio publish, and nothing else says so
+    invalid = [{**{k: r[k] for k in ("parent", "child")}, "planned_change": (r["parent"], r["child"]) in {*to_retype, *to_add}}
+               for r in status if str(r["after"] or "").lower() == "invalid"]
+    invalid += [{"parent": r["parent"], "child": r["child"], "planned_change": (r["parent"], r["child"]) in to_add}
+                for r in (*added, *planned["added"]) if str(r.get("status") or "").lower() == "invalid"]
+    if invalid:
+        out["turned_invalid"] = invalid
     was, now_set = model_settings(before), model_settings(after)
     if was != now_set:
         out["settings_changed"] = [{"setting": k, "before": was.get(k), "after": now_set.get(k)}
@@ -8905,11 +8913,24 @@ def step_title(f: dict, action: dict) -> str | None:
 
 
 def bundle_patch_specs(ordered: list[dict], bundle: str, files: dict[str, Any], copies: dict[str, str],
-                       warnings: list[str]) -> list[str]:
+                       warnings: list[str], export: dict | None = None) -> list[str]:
     """Put every patch_model_object body into the plan's bundle and point its action there, so the scripts read
     nothing another run left behind. `args.body` is written as a spec; a `json_file` outside the bundle is
-    copied in; one that doesn't exist is a problem now, not at apply. Returns the problems."""
+    copied in; one that doesn't exist is a problem now, not at apply. With an export, the ids inside each body are
+    checked too: one of another copy of the model is replaced by the same-named object's. Returns the problems."""
     problems: list[str] = []
+    ids = object_ids.ModelIds(export) if export else None
+
+    def check_ids(fid: str, label: str, body: Any, fix: bool = True) -> None:
+        if ids is None:
+            return
+        bad, replaced, notes = object_ids.check_body(body, ids, fix)
+        problems.extend(f"{fid}: the body for '{label}': {p}" for p in bad)
+        if replaced:
+            warnings.append(f"{fid}: the body for '{label}' was written for another copy of the model; ids taken from the "
+                            f"export by name: {'; '.join(replaced)}")
+        warnings.extend(f"{fid}: the body for '{label}': {n}" for n in notes)
+
     for f in ordered:
         n = 0
         for a in f.get("actions") or []:
@@ -8932,6 +8953,7 @@ def bundle_patch_specs(ordered: list[dict], bundle: str, files: dict[str, Any], 
                                     f"(read the object with get-model-object --show-expression-as tokens)")
                 label = args.get("object_name") or (body.get("information") or {}).get("name") or args.get("kind") or ""
                 path = bundle_path(bundle, f"specs/{f['id']}_{n}_{_slug(str(label)) or 'patch'}.json")
+                check_ids(str(f["id"]), str(label), body)
                 files[path] = body
                 a["args"] = {**{k: v for k, v in args.items() if k != "body"}, "json_file": path}
             elif src and not (bundle and src.startswith(bundle + "/")):
@@ -8940,14 +8962,27 @@ def bundle_patch_specs(ordered: list[dict], bundle: str, files: dict[str, Any], 
                                     f"in args.body")
                     continue
                 path = bundle_path(bundle, f"specs/{f['id']}_{n}_{os.path.basename(src)}")
-                copies[path] = src
-                warnings.append(f"{f['id']}: patch_model_object's body comes from '{src}', outside this plan's bundle: "
-                                f"copied in. Check that its object ids belong to this model")
+                if ids is not None:      # checked, so its content goes in the plan (and in the plan's id)
+                    files[path] = _load_json(src)
+                    check_ids(str(f["id"]), str(args.get("object_name") or os.path.basename(src)), files[path])
+                else:
+                    copies[path] = src
+                    warnings.append(f"{f['id']}: patch_model_object's body comes from '{src}', outside this plan's bundle: "
+                                    f"copied in. Check that its object ids belong to this model (--model-export does it)")
                 a["args"] = {**args, "json_file": path}
             elif src and not os.path.isfile(src):
                 problems.append(f"{f['id']}: patch_model_object reads '{src}', which doesn't exist; give the body in "
                                 f"args.body")
+            elif src:      # a file already in the bundle: checked, never edited here
+                check_ids(str(f["id"]), str(args.get("object_name") or os.path.basename(src)), _load_json(src), fix=False)
     return problems
+
+
+def plan_digest(plan: dict) -> str:
+    """The plan's id, from what its scripts and the apply command run. A plan file whose id doesn't match was edited."""
+    return hashlib.sha256(json.dumps({"phases": plan.get("phases"), "files": plan.get("files"), "copies": plan.get("copies"),
+                                      "model_id": plan.get("model_id") or "", "statuses": plan.get("statuses_planned")},
+                                     sort_keys=True, default=str).encode()).hexdigest()[:12]
 
 
 def untokenized_expressions(kind: str, body: dict) -> list[str]:
@@ -9281,7 +9316,7 @@ def build_plan(findings_doc: dict, *, model_id: str = "", statuses: tuple[str, .
                 files[path] = {k: args[k] for k in ("presets", "metrics") if k in args}
                 a["args"] = {**args, "spec": path}
 
-    problems += bundle_patch_specs(ordered, bundle, files, copies, warnings)
+    problems += bundle_patch_specs(ordered, bundle, files, copies, warnings, export)
 
     described = [dict(it, finding=f["id"]) for f in ordered for a in f.get("actions") or []
                  if a.get("kind") == "rename_describe" for it in (a.get("args") or {}).get("items") or []
@@ -9525,12 +9560,16 @@ def build_plan(findings_doc: dict, *, model_id: str = "", statuses: tuple[str, .
     # A finding change that alters no step (verify-changes marking findings verified, a decision note) keeps the id,
     # so delivered scripts still run (seen 2026-11-18); one that alters a step, or an engine change that does, retires
     # the scripts made before it
-    digest = hashlib.sha256(json.dumps({"phases": phases, "files": files, "copies": copies, "model_id": model_id,
-                                        "statuses": list(statuses)},
-                                       sort_keys=True, default=str).encode()).hexdigest()[:12]
+    digest = plan_digest({"phases": phases, "files": files, "copies": copies, "model_id": model_id,
+                          "statuses_planned": list(statuses)})
     engine = engine_commit()
     return {"version": 1, "model": findings_doc.get("model"), "model_id": model_id or None,
             "generated": time.strftime("%Y-%m-%d"), "statuses_planned": list(statuses), "plan_id": digest,
+            # when, and on which decisions: the apply command refuses a plan older than the bundle's, or one whose
+            # findings were decided again since. Neither is part of the id
+            "made_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "planned_decisions": {str(f.get("id")): {"status": f.get("status"), "note": f.get("decision_note") or ""}
+                                  for f in chosen},
             **({"engine_commit": engine} if engine else {}),
             "bundle_dir": bundle, "copies": copies,
             "phases": phases, "files": files, **({"files_held": held} if held else {}),
@@ -10597,6 +10636,10 @@ def _offline(args: argparse.Namespace) -> int:
         if res.get("settings_changed"):
             print("NOTE: model setting(s) changed, which can change answers: " + "; ".join(
                 f"{x['setting']}: {x['before']} -> {x['after']}" for x in res["settings_changed"]), file=sys.stderr)
+        for r in res.get("turned_invalid") or []:
+            print(f"WARNING: the relationship {r['parent']} -> {r['child']} is now marked invalid"
+                  + (" (this plan changed it)" if r["planned_change"] else ", and this plan didn't touch it")
+                  + ": check a filter through it before relying on the model.", file=sys.stderr)
         if res.get("not_applied"):
             print("NOTE: planned but not in the model (a step skipped?): " + "; ".join(res["not_applied"]), file=sys.stderr)
         if res["type_changed"]:
