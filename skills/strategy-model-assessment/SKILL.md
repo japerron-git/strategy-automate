@@ -329,8 +329,24 @@ only show up at certain groupings.
 Impact: **high** = wrong numbers or a core question unanswerable; **medium** = right numbers only
 with expert SQL, or easy to misuse; **low** = naming, formatting, convenience.
 
-Present the findings to the user for **approve / modify / decline**. Record each decision in
-`status` and `decision_note`. Nothing is applied without approval.
+Present the findings to the user for **approve / modify / decline**. `findings.json` is the record of decisions; there
+are two ways to fill it in, and nothing is applied without one:
+
+```bash
+# in the conversation: what the user said, in their words (a role only if they gave one, never a name)
+python3 decisions.py decide --dir <assessment folder> --id F003 --decision modify --note "latest period only"
+python3 decisions.py show   --dir <assessment folder>
+# or in Excel: write the workbook, let the user set Decision and Your notes, read it back (needs openpyxl)
+python3 workbook.py build --dir <assessment folder> --out <file>.xlsx --record-round
+python3 workbook.py read  --workbook <file>.xlsx --dir <assessment folder>
+```
+
+- `decision_note` is the user's text: never write your own words there. Notes of yours go in `rework_note`.
+- A finding decided in both places since the workbook was made, or whose proposal changed after it, is a conflict:
+  `read` writes nothing and shows both sides. Show them to the user, then read again with `--resolve <id>=workbook` or
+  `--resolve <id>=saved`, as they say.
+- The workbook holds the whole assessment in a hidden sheet: `workbook.py extract` restores the folder from it. It
+  names the model and carries its data, so keep it under `ignore/`.
 
 ### 6. Change plan and test plans → `change_plan.json`
 

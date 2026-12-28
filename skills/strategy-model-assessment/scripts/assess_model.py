@@ -35,7 +35,6 @@ import math
 import os
 import re
 import shutil
-import subprocess
 import shlex
 import sys
 import time
@@ -43,9 +42,11 @@ from typing import Any, Callable, Iterable
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _SKILLS = os.path.normpath(os.path.join(_HERE, os.pardir, os.pardir))
+sys.path.insert(0, _HERE)
 sys.path.insert(0, os.path.join(_SKILLS, "build-mosaic-model", "scripts"))
 sys.path.insert(0, os.path.join(_SKILLS, "strategy-platform", "scripts"))
 import strategy_validate_models as svm  # noqa: E402  (comparison engine, model-name injection)
+from engine_version import engine_commit  # noqa: E402
 
 BUILD_SCRIPT = "skills/build-mosaic-model/scripts/build_mosaic.py"
 ASSESS_SCRIPT = "skills/strategy-model-assessment/scripts/assess_model.py"
@@ -8015,18 +8016,6 @@ def new_fact_metric_order_problems(findings: list[dict]) -> list[str]:
                        f"the finding is in phase {phase}, so they would be created before phase 3's republish. Set the "
                        f"finding's \"phase\": 4 (its add_column_fact_metric still runs in phase 3)")
     return out
-
-
-def engine_commit() -> str | None:
-    """The engine clone's commit (the one this script runs from), so the phase scripts can refuse an older clone.
-    None outside a git clone or without git."""
-    try:
-        out = subprocess.run(["git", "-C", os.path.dirname(os.path.abspath(__file__)), "rev-parse", "HEAD"],
-                             capture_output=True, text=True, timeout=10)
-    except (OSError, subprocess.SubprocessError):
-        return None
-    sha = out.stdout.strip()
-    return sha if out.returncode == 0 and re.fullmatch(r"[0-9a-f]{40}", sha) else None
 
 
 def no_change(f: dict) -> bool:

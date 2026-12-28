@@ -71,7 +71,7 @@ def commands(stage: str, install: bool, tmp: str) -> list[list[str]]:
         os.environ["COVERAGE_FILE"] = os.path.join(tmp, ".coverage")   # keep data files out of the repo
         # branch coverage and the source tree come from [tool.coverage] in pyproject.toml
         run = _tool("coverage", "run", "-m", "unittest", "discover", "-s", "tests", "-q",
-                    install=install, with_=("requests", "PyYAML"))
+                    install=install, with_=("requests", "PyYAML", "openpyxl"))
         report = _tool("coverage", "report", "--skip-covered", "--sort=cover", f"--fail-under={TOTAL_FLOOR}",
                        install=install)
         gate = _tool("coverage", "report", f"--include={CORE}/*", f"--fail-under={COVERAGE_FLOOR}",
