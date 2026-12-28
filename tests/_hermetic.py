@@ -4,6 +4,8 @@
   tests behave the same on every machine and can never reach a real tenant by accident.
 - Proxy variables are removed and NO_PROXY covers everything: the loopback servers the tests
   start must not be routed through a corporate proxy.
+- MOSAIC_PLAIN_OUTPUT is removed: a generated PowerShell script leaves it set in its window, and it
+  sends stderr to stdout, which tests that read the two apart then miss.
 - Secrets go to a throw-away file store, never the macOS Keychain, libsecret or
   ~/.config/strategy-automate. Tests that need other values set them with mock.patch.dict.
 """
@@ -12,7 +14,7 @@ import os
 import shutil
 import tempfile
 
-for _key in [k for k in os.environ if k.startswith("MSTR_")
+for _key in [k for k in os.environ if k.startswith("MSTR_") or k == "MOSAIC_PLAIN_OUTPUT"
              or k.lower() in ("http_proxy", "https_proxy", "all_proxy", "no_proxy")]:
     del os.environ[_key]
 
