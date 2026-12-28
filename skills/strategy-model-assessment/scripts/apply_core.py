@@ -421,8 +421,9 @@ class Log:
         self.screen = screen
         if os.path.exists(self.path):
             with open(self.path, "rb") as f:
-                if f.read(2) in (b"\xff\xfe", b"\xfe\xff"):     # a PowerShell script's transcript (UTF-16): keep it apart
-                    os.replace(self.path, os.path.join(bundle, f"{word}_{phase}.powershell.log"))
+                head = f.read(2)
+            if head in (b"\xff\xfe", b"\xfe\xff"):     # a PowerShell script's transcript (UTF-16): keep it apart
+                os.replace(self.path, os.path.join(bundle, f"{word}_{phase}.powershell.log"))
         self._f = open(self.path, "a", encoding="utf-8")        # noqa: SIM115 (closed in close())
 
     def line(self, text: str = "") -> None:

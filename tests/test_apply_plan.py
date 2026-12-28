@@ -529,7 +529,7 @@ class LogTests(ApplyCase):
         env = {"USERNAME": "jdoe77", "USERDOMAIN": "CORP", "COMPUTERNAME": "PC-1234", "MSTR_BASE": "https://bi.example.com/Library"}
         plan = self.plan(finding("F1", [conditional("a")]))
         real = self.model.build
-        self.model.build = lambda a: (real(a)[0], real(a)[1] + "\nC:\\Users\\jdoe77\\x at https://bi.example.com/Library, jdoe@example.com")
+        self.model.build = lambda a: (real(a)[0], real(a)[1] + "\nC:\\home\\jdoe77\\x at https://bi.example.com/Library, jdoe@example.com")
         with mock.patch.dict(os.environ, env):
             self.run_phase(plan, 5)
         with open(self.bundle("phase_5.log"), encoding="utf-8") as f:
@@ -558,9 +558,9 @@ class LogTests(ApplyCase):
             self.assertEqual(f.read(), "old run")
 
     def test_windows_names_are_masked_in_every_spelling(self):
-        names = core.private_names({"USERNAME": "jdoe", "USERPROFILE": "C:\\Users\\jdoe"})
-        got = core.masked('C:\\Users\\jdoe\\a C:/Users/jdoe/b "C:\\\\Users\\\\jdoe" jdoes', names)
-        self.assertNotRegex(got, r"jdoe\b")
+        names = core.private_names({"USERNAME": "jdoe", "USERPROFILE": "D:\\people\\jdoe"})
+        got = core.masked('D:\\people\\jdoe\\a D:/people/jdoe/b "D:\\\\people\\\\jdoe" jdoes', names)
+        self.assertNotRegex(got, r"jdoe\b|people")
         self.assertIn("jdoes", got)
 
 
