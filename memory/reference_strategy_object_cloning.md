@@ -32,7 +32,7 @@ Do NOT clone when you only need a rename or description tweak — `PATCH /api/mo
 
 ### Mosaic data model (subType 779 + extType 448)
 
-**Native copy first (documented May 2026):** `POST /api/model/dataModels/{id}/saveAs` with the `X-MSTR-MS-Changeset` header and body `{"name": …, "destinationFolderId": …}` → `{objectId}`; commit the changeset. It copies tables, attributes, metrics, facts, hierarchy, security filters and folders with fresh IDs (needs Read on the source, Control if it has security filters, Write on the destination folder). Use the clone-and-remap walk below only when the copy must change the definition (e.g. scrub dataTypes) or `saveAs` is unavailable on the tenant.
+**Native copy first (documented May 2026):** `POST /api/model/dataModels/{id}/saveAs` with the `X-MSTR-MS-Changeset` header and body `{"name": …, "destinationFolderId": …}` → `{objectId}`; commit the changeset. It copies tables, attributes, metrics, facts, hierarchy, security filters and folders with fresh IDs (needs Read on the source, Control if it has security filters, Write on the destination folder). Use the clone-and-remap walk below only when the copy must change the definition (e.g. scrub dataTypes) or `saveAs` is unavailable on the tenant. Run live 2026-12-23, three times: into the source model's own folder, with a new name; the copy was not published (publish it before use), and on a model enabled for AI it had no generated descriptions.
 
 See the **Mosaic deep dive** below for the full working script pattern. Highlights:
 - Physical-table dataTypes must match the UI-built reference shape, not the warehouse-catalog shape. See `reference_mosaic_publish_path.md` ("DataType preconditions").

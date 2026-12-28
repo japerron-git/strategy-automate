@@ -5,7 +5,7 @@ description: Promote Strategy (formerly MicroStrategy) content between projects 
 
 # Strategy migration and promotion
 
-Every import here changes production metadata. Read first, hold a way back before the write (undo package, YAML export or Git commit), read back after. Sign-in and the `ops` / `describe` / `call` mechanics (dry runs, `--yes`, auto-filled headers): `skills/strategy-platform/SKILL.md`. Commands run from the repo root with `API="python3 skills/strategy-platform/scripts/strategy_api.py"`.
+Every import here changes production metadata. Read first, hold a way back before the write (undo package; for a Mosaic model a `saveAs` copy, because a restored YAML could not be published, workflow 8), read back after. Sign-in and the `ops` / `describe` / `call` mechanics (dry runs, `--yes`, auto-filled headers): `skills/strategy-platform/SKILL.md`. Commands run from the repo root with `API="python3 skills/strategy-platform/scripts/strategy_api.py"`.
 
 ## Scope
 
@@ -173,6 +173,12 @@ with open(f"{MID}.yaml", "rb") as f:
     r = s.post(f"{base}/api/model/dataModels/{MID}/restore", headers={"X-MSTR-MS-Changeset": cs}, files={"dataModelFile": f})
 op("ms-commitChangeset" if r.ok else "ms-deleteChangeset", f"changesetId={cs}")
 ```
+**A YAML restore is not a proven way back.** Seen live 2026-12-23: a copy that published from Studio was changed, then restored from its own YAML (204, committed). The definition came back, but neither REST nor Studio could publish it any more (`-2147212544`, "Parallel mode report execution has stalled"); a second model restored earlier has the same fault. What to do instead:
+- Before a risky change, copy the model (`ms-saveAsDataModel`) and check that the copy publishes. To undo small edits (names, descriptions, new metrics), reverse each one from a record of the old values.
+- Restore a YAML on a copy first, publish that copy, and only then touch the original.
+- Git restore has the same documented semantics and hasn't been tested here: treat it the same way.
+- Evidence and the suspected cause: `memory/reference_mosaic_yaml_osi_dbt_interop.md`, "Restore and publishing".
+
 YAML restores an existing model only; it cannot create one. An unchanged fingerprint makes the restore a no-op. Git needs the environment's Git integration (Library → Account Settings → Git Integrations; GitHub only, one per environment) and the Use Git Integration privilege (Read to save, Write to restore). The spec has no operation that lists integrations: take `gitIntegrationId` from that setup or from the request the Library sends on "Save to Git".
 ```bash
 $API call backupObjects -p gitIntegrationId=<gitId> --body '{"objects":[{"projectId":"<pid>","objectId":"<modelId>","objectType":3,"comment":"before promotion"}]}' --yes
@@ -195,8 +201,8 @@ $API call deleteDuplication -p id=<dupId> --yes
 
 ## Safety rules
 
-- Imports, undos, project-duplication imports and model restores change production metadata. Before sending: list the objects with their actions and dependents, name the target environment and project, show the dry run, get an explicit yes for that environment, and hold the way back: the undo package downloaded, or a YAML export or Git backup of every Mosaic model the import replaces.
-- Undo is unavailable when any rule is `keep_both`, and a package containing Mosaic schema (`packageInfo.containsExtensionObject: true`) refuses reversal and rollback download. Back those models up with YAML or Git first.
+- Imports, undos, project-duplication imports and model restores change production metadata. Before sending: list the objects with their actions and dependents, name the target environment and project, show the dry run, get an explicit yes for that environment, and hold the way back: the undo package downloaded, or a `saveAs` copy of every Mosaic model the import replaces, checked to publish. A YAML export or Git backup is worth keeping as a record of the definition, not as the only way back (workflow 8).
+- Undo is unavailable when any rule is `keep_both`, and a package containing Mosaic schema (`packageInfo.containsExtensionObject: true`) refuses reversal and rollback download. Copy those models with `saveAs` first; YAML or Git alone is not a proven way back (workflow 8).
 - Name `force_replace` and `delete` actions explicitly before sending; they overwrite or remove target objects whatever their version.
 - Validate (workflow 4) before any production import.
 - Configuration and project-security packages move server-level objects, users and groups; confirm that scope with the environment administrator.
@@ -209,7 +215,7 @@ $API call deleteDuplication -p id=<dupId> --yes
 
 - `memory/reference_strategy_package_migration.md` — stub with routing (never skip validate; duplicate Mosaic models across projects with packages, not `/api/objects/{id}/copy`). Corrected against the spec on 2026-10-05: `POST /api/migrations/{id}/validate|import|undo` and `POST /api/packages/{id}/import?projectId=` do not exist. The spec has `PUT …/validation`, `PUT /api/migrations/{id}` (import), `PATCH /api/migrations/{id}` (approve, undo) and `POST /api/packages/imports?packageId=`, and `POST /api/packages` only creates an empty holder.
 - `memory/reference_strategy_admin_platform.md` — package types and the project header (configuration packages omit it); `keep_both` blocks undo.
-- `memory/reference_mosaic_yaml_osi_dbt_interop.md` — YAML export (changeset plus `Accept: application/yaml`, JSON otherwise), restore-only semantics, Git, OSI (internal).
+- `memory/reference_mosaic_yaml_osi_dbt_interop.md` — YAML export (changeset plus `Accept: application/yaml`, JSON otherwise), restore-only semantics, why a restored model may not publish, Git, OSI (internal).
 - `memory/reference_strategy_object_cloning.md` — saveAs is the native Mosaic copy; clone-and-remap only when the copy must change the definition.
 - `memory/reference_strategy_project_loading.md`, `memory/reference_strategy_environment_probe.md` — probe the target project and the session cap before importing. Both were corrected on 2026-10-05: their old load calls (`POST /api/projects/{id}?action=load`, `POST /api/admin/projects/{id}`, `POST /api/monitors/projects/{id}/nodes/{node}/activate`) and `DELETE /api/auth/login` are not in the spec. Load and unload live in `strategy-ops`; logout is `POST /api/auth/logout`.
 - `memory/feedback_build_mosaic_session_leak.md` — per-project session cap; each `$API call` is one sign-in unless you pass `--reuse-session`.
@@ -218,5 +224,5 @@ $API call deleteDuplication -p id=<dupId> --yes
 ## Status (2026-10-05)
 
 - **Spec-verified** offline: every operationId and parameter above passed `strategy_api.py`'s own request validation against the tenant spec.
-- **Live-exercised:** Mosaic YAML export (`ms-exportDataModel`, recorded 2026-08 in the YAML note). `ms-saveAsDataModel` has also been run once (into a folder the user owned) but has no repo note yet. Nothing else here has a recorded live run, so treat the first run on a tenant as a probe and write the result into `reference_strategy_package_migration.md`.
+- **Live-exercised:** Mosaic YAML export (`ms-exportDataModel`, recorded 2026-08 in the YAML note). `ms-saveAsDataModel` ran three times on 2026-12-23, into the source model's own folder (`memory/reference_strategy_object_cloning.md`). `ms-restoreDataModel` was accepted and brought the definition back, but the model no longer published (workflow 8). Nothing else here has a recorded live run, so treat the first run on a tenant as a probe and write the result into `reference_strategy_package_migration.md`.
 - **Unverified mechanics:** holder and import session scoping come from the docs (use `--reuse-session`). Migration ids look like `<packageId>:<importId>` and `call` percent-encodes the colon. There is no list operation for Git integrations.
