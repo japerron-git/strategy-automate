@@ -550,6 +550,34 @@ class PublishTests(unittest.TestCase):
             bm._mosaic_publish_verified(m, "M", poll_seconds=600, poll_interval=0.01)
         self.assertEqual(state["probes"], 2)
 
+    ROW_LIMIT = Resp(500, {"code": "ERR001", "iServerCode": -2147205488, "message": "(Maximum number of results rows per "
+                           "report exceeded the current limit"})
+
+    def test_the_result_row_limit_means_published(self):
+        # observed live (2026-12-23, a 13-table copy): not published before, then this answer for minutes, with
+        # {"status": 1} and no tables, while Studio showed the model published
+        answers = iter([Resp(500, {"iServerCode": -2147072488, "message": "Intelligent Cube is not published"})])
+        routes = publish_routes(Resp(200, {"status": 1}))
+        routes[("POST", r"/api/v2/cubes/M/instances")] = lambda call: next(answers, self.ROW_LIMIT)
+        m, err = make_m(routes), io.StringIO()
+        with mock.patch.object(bm.time, "time", side_effect=[i * 5.0 for i in range(1000)]), \
+             mock.patch.object(bm.time, "sleep"), contextlib.redirect_stderr(err):
+            bm._mosaic_publish_verified(m, "M", poll_seconds=600, poll_interval=0.01, unconfirmed_after=300)
+        self.assertIn("publish COMPLETE", err.getvalue())
+        self.assertNotIn("NOT CONFIRMED", err.getvalue())
+
+    def test_a_republish_behind_the_row_limit_stays_unconfirmed(self):
+        # the model answered this way before the publish too, from its old data: it proves nothing about the new load
+        routes = publish_routes(Resp(200, {"status": 1}))
+        routes[("POST", r"/api/v2/cubes/M/instances")] = self.ROW_LIMIT
+        m, err = make_m(routes), io.StringIO()
+        with mock.patch.object(bm.time, "time", side_effect=[i * 5.0 for i in range(1000)]), \
+             mock.patch.object(bm.time, "sleep"), contextlib.redirect_stderr(err):
+            bm._mosaic_publish_verified(m, "M", poll_seconds=1800, poll_interval=0.01, unconfirmed_after=300)
+        self.assertIn("publish NOT CONFIRMED", err.getvalue())
+        self.assertNotIn("COMPLETE", err.getvalue())
+        self.assertEqual(calls(m, "DELETE"), [])
+
     def test_tables_said_completed_do_not_finish_a_first_publish_until_the_model_answers(self):
         # observed live (a cross-store model): every table said completed within seconds; the model loaded for minutes
         state = {"probes": 0}
@@ -853,6 +881,42 @@ class ApiCallTests(unittest.TestCase):
             with open(out_path, encoding="utf-8") as f:
                 self.assertIn("SECRET-VALUE", f.read())
             self.assertEqual(stat.S_IMODE(os.stat(out_path).st_mode), 0o600)
+
+
+class SavedReplyTests(unittest.TestCase):
+    """--out gets the whole reply; --text-limit only shortens what is printed."""
+    TEXT = "---\n" + "name: Größe\n" * 2000
+
+    def text_reply(self):
+        class TextResp(Resp):
+            def json(self):
+                raise ValueError("not JSON")
+        r = TextResp(200, None)
+        r.text, r.content = self.TEXT, self.TEXT.encode("utf-8")
+        return r
+
+    def saved(self, m, command, **kw):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "reply.yaml")
+            args = types.SimpleNamespace(out=path, text_limit=8000, **kw)
+            with quiet() as out:
+                command(m, args)
+            with open(path, "rb") as f:
+                return json.loads(out.getvalue()), f.read().decode("utf-8")
+
+    def test_api_call_saves_a_long_text_reply_whole(self):
+        m = make_m({("POST", r"/api/model/dataModels/M/export"): self.text_reply()}, login=False)
+        printed, saved = self.saved(m, bm.cmd_api_call, no_auth=True, with_identity_token=False, method="POST",
+                                    path="/api/model/dataModels/M/export", param=[], header=[], json=None, json_file=None,
+                                    file=[], form=[], yes=False, show_secrets=False)
+        self.assertEqual((saved, len(printed["body"]), printed["body_truncated"]), (self.TEXT, 8000, True))
+
+    def test_get_model_object_saves_a_long_text_reply_whole(self):
+        path, _ = bm._model_object_path("attribute", "M", "O")
+        m = make_m({("GET", path): self.text_reply()})
+        printed, saved = self.saved(m, bm.cmd_get_model_object, kind="attribute", model_id="M", object_id="O",
+                                    show_expression_as=None, fields=None, show_advanced_properties=False)
+        self.assertEqual((saved, len(printed["body"])), (self.TEXT, 8000))
 
 
 class BaseUrlAndFlagTests(unittest.TestCase):

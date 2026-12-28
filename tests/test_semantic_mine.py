@@ -105,6 +105,45 @@ class MemoTests(unittest.TestCase):
                 mine.main(["--mode", "top-down"])
 
 
+class SearchProblemTests(unittest.TestCase):
+    """A dependents search that fails or stops early says so: its answer is not "nothing uses it"."""
+    SEED = {"id": REPORT_A, "type": 3}
+
+    def mined(self, answers, quick=None):
+        m = StubMSTR()
+        pages = iter(answers)
+        m.try_request = lambda method, path, **kw: quick if path == "/api/searches/results" else next(pages, None)
+        return m, mine.search_dependents(m, self.SEED, [55])
+
+    def test_failed_searches_are_named(self):
+        m, rows = self.mined([None])
+        self.assertEqual((rows, len(m.search_problems)), ([], 2))
+        self.assertIn("type=document failed", m.search_problems[0])
+
+    def test_the_quick_search_does_not_make_up_for_a_failed_one(self):
+        m, rows = self.mined([None], quick=Resp([row(REPORT_B, "Sales", 55)]))
+        self.assertEqual(([r["id"] for r in rows], len(m.search_problems)), ([REPORT_B], 1))
+
+    def test_a_page_that_fails_leaves_the_list_short(self):
+        m, rows = self.mined([Resp({"id": "S1", "totalItems": 3}), Resp([row(REPORT_B, "Sales", 55)]), None])
+        self.assertEqual(len(rows), 1)
+        self.assertIn("returned 1 of 3", m.search_problems[0])
+
+    def test_an_answer_with_neither_rows_nor_a_search_id(self):
+        m, _ = self.mined([Resp({"message": "x"})], quick=Resp([]))
+        self.assertIn("no usable answer", m.search_problems[0])
+
+    def test_a_clean_empty_answer_is_no_problem(self):
+        m, rows = self.mined([Resp({"id": "S1", "totalItems": 0})], quick=Resp([]))
+        self.assertEqual((rows, m.search_problems), ([], []))
+
+    def test_the_output_says_whether_it_is_complete(self):
+        args = argparse.Namespace(project_id="P", mode="reverse", max_tables=5, max_objects=5)
+        self.assertTrue(mine.summarize(mine.MineState(), args)["complete"])
+        got = mine.summarize(mine.MineState(), args, ["quick search failed"])
+        self.assertEqual((got["complete"], got["searchProblems"]), (False, ["quick search failed"]))
+
+
 class OutputTests(unittest.TestCase):
     @unittest.skipUnless(os.name == "posix", "file modes")
     def test_out_file_is_private_even_when_it_existed(self):

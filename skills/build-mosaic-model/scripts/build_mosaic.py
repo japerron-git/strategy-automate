@@ -870,8 +870,9 @@ def cmd_api_call(m: MSTR, args):
         out["body"] = r.text[: args.text_limit]
         out["body_truncated"] = len(r.text) > args.text_limit
     if args.out:
-        # The file keeps the full body (tokens included) and is readable by this user only.
-        _write_private(args.out, out.get("body", ""))
+        # The file keeps the full body (tokens included) and is readable by this user only. A reply that isn't JSON goes in
+        # byte for byte: --text-limit is for the screen, and a YAML export has to come back as it was.
+        _write_private(args.out, r.content if "body_truncated" in out else out["body"])
         out["saved_to"] = args.out
     if not getattr(args, "show_secrets", False):
         # Some responses carry credentials in the body (POST /api/v2/auth/identityToken,
@@ -895,7 +896,7 @@ def _redact_body_secrets(value):
 
 
 def _write_private(path: str, data) -> None:
-    """Write JSON (dict/list) or text to `path`, readable by this user only (0600): responses
+    """Write JSON (dict/list), text or bytes (as they are) to `path`, readable by this user only (0600): responses
     and reports can carry tokens or user data."""
     if os.path.dirname(path):   # an --out folder that doesn't exist yet (ignore/exports/)
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -904,6 +905,10 @@ def _write_private(path: str, data) -> None:
         os.fchmod(fd, 0o600)          # an existing file keeps its old mode otherwise
     except (AttributeError, OSError):
         pass
+    if isinstance(data, bytes):
+        with os.fdopen(fd, "wb") as raw:
+            raw.write(data)
+        return
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         if isinstance(data, (dict, list)):
             json.dump(data, f, indent=2, default=str)
@@ -3748,7 +3753,8 @@ def _execute_probe(m: MSTR, model_id: str) -> tuple[bool | None, str]:
     # the whole-model query of a model with several fact tables can exceed the engine's row limits: the engine ran it
     # against loaded data, so the model is published
     # (or be refused as a cartesian join of two facts): either way the engine planned it against loaded data
-    if "intermediate rows" in text or "exceeds the maximum" in text or "result set" in text and "limit" in text or "cartesian join" in text:
+    # -2147205488 is the project's limit on result rows; seen live 2026-12-23, twice, while Studio showed the model fine
+    if "-2147205488" in r.text or "maximum number of results rows" in text or "intermediate rows" in text or "exceeds the maximum" in text or "result set" in text and "limit" in text or "cartesian join" in text:
         return True, detail
     return None, detail
 
@@ -5246,8 +5252,8 @@ def cmd_get_model_object(m: MSTR, args):
     except ValueError:
         out["body"] = r.text[:args.text_limit]
         out["body_truncated"] = len(r.text) > args.text_limit
-    if args.out and out.get("body") is not None:
-        _write_private(args.out, out["body"])
+    if args.out and out.get("body") is not None:   # the file gets all of it; --text-limit is for the screen
+        _write_private(args.out, r.content if "body_truncated" in out else out["body"])
         out["saved_to"] = args.out
     print(json.dumps(out, indent=2))
 
