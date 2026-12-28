@@ -706,20 +706,28 @@ def semantics_descriptions(semantics: dict, export: dict | None,
         return None
     own: dict[str, list[str]] = {n: [_norm_text(c["description"])] for n, c in (columns or {}).items()
                                  if c["description"]} if not model else {}
+    names = set(columns or {}) if not model else set()   # every object, described or not
     model = model or {}
     for kind in ("attributes", "factMetrics", "metrics"):
         for o in model.get(kind) or []:
             info = o.get("information") or {}
+            names.add(str(info.get("name") or "").casefold())
             # an attribute's form can carry its own text, and the connector then shows that one
             texts = [_norm_text(t) for t in [info.get("description")] + [f.get("description") for f in o.get("forms") or []]
                      if str(t or "").strip()]
-            if texts:
-                own[str(info.get("name") or "").casefold()] = texts
-    listed = {}
-    for sec in ("attributes", "metrics"):
-        for e in semantics.get(sec) or []:
-            listed.setdefault(_base_name(e["name"]), _norm_text(e.get("description") or ""))
-            listed.setdefault(_DEDUP_SUFFIX.sub("", e["name"].casefold()), _norm_text(e.get("description") or ""))
+            if texts:   # a metric can share its name with an attribute: get_semantics then lists it as '<name>_1'
+                own.setdefault(str(info.get("name") or "").casefold(), []).extend(texts)
+    entries = [(e["name"], _norm_text(e.get("description") or "")) for sec in ("attributes", "metrics")
+               for e in semantics.get(sec) or []]
+    listed: dict[str, str] = {}
+    for name, text in entries:
+        listed.setdefault(name.casefold(), text)
+    # 'region (code)' stands for region, and 'sales_1' for sales, only when no object has that exact name: a metric
+    # 'orders (all)' is an object of its own and says nothing about 'orders'
+    for name, text in entries:
+        if name.casefold() not in names:
+            listed.setdefault(_base_name(name), text)
+            listed.setdefault(_DEDUP_SUFFIX.sub("", name.casefold()), text)
     both = [n for n in own if n in listed]
     if not both:
         return None

@@ -245,6 +245,26 @@ class CarrierTests(unittest.TestCase):
         self.assertTrue(am.rewrites_descriptions({"notes": {"semantics_descriptions": got}}))
         self.assertIsNone(am.rewrites_descriptions({"notes": {}}))
 
+    def test_an_object_with_a_bracketed_name_does_not_stand_in_for_another(self):
+        # the longer name is listed first; both descriptions arrive word for word
+        export = {"model": [{"attributes": [{"information": {"name": "Region", "description": "Sales region."}}],
+                             "factMetrics": [{"information": {"name": "Orders (all)", "description": "Every order."}},
+                                             {"information": {"name": "Orders", "description": "Open orders."}},
+                                             {"information": {"name": "Region", "description": "Regions counted."}}],
+                             "metrics": [{"information": {"name": "Returns", "description": "Hidden from the connector."}},
+                                         {"information": {"name": "Returns (all)", "description": ""}}]}]}
+        sem = {"attributes": [{"name": "region (code)", "description": "Sales region."}],
+               "metrics": [{"name": "orders (all)", "description": "Every order."},
+                           {"name": "orders", "description": "Open orders."},
+                           {"name": "region_1", "description": "Regions counted."},
+                           {"name": "returns (all)", "description": "Some other text."}]}
+        got = am.semantics_descriptions(sem, export)
+        self.assertEqual((got["compared"], got["verbatim"]), (3, 3))   # 'returns' isn't listed: not compared
+        self.assertNotIn("rewritten", got)
+        columns = {"orders (all)": {"description": "Every order.", "formula": ""},
+                   "orders": {"description": "Open orders.", "formula": ""}}
+        self.assertNotIn("rewritten", am.semantics_descriptions(sem, None, columns))
+
     def test_the_read_back_checks_the_carrier(self):
         sem = {"attributes": [], "metrics": [{"name": "revenue", "description": "Contains revenue amounts."},
                                               {"name": "revenue by order", "description": ""}]}
