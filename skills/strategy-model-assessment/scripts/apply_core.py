@@ -35,7 +35,13 @@ SCRIPTS = (assess_model.BUILD_SCRIPT, assess_model.ASSESS_SCRIPT)   # the only p
 GROUPED = ("create_conditional_metric", "create_compound_metric", "create_level_metric", "create_weighted_average",
            "create_time_shift_metric", "add_column_fact_metric", "add_column_attribute", "patch_fact_metrics",
            "rename_describe")
-READ_ONLY = ("export-model", "relationship-diff")
+READ_ONLY = ("export-model", "relationship-diff")      # run around the steps without a question
+# What the planner writes for its actions. A plan file can come from someone else: it runs nothing beyond this list.
+CHANGES = ("add-column-attribute", "add-column-fact-metric", "add-source-table", "add-time-attributes", "ai-descriptions", "certify",
+           "create-compound-metric", "create-conditional-metric", "create-formula-attribute", "create-level-metric",
+           "create-time-shift-metric", "create-weighted-average", "delete-derived-metric", "merge-attributes",
+           "patch-fact-metrics", "patch-model-object", "publish", "remove-relationships", "rename-describe", "set-column-types",
+           "show-forms", "wire-relationships")
 DONE = ("applied", "by_hand")          # in the model: not run again
 EXIT_DONE, EXIT_FAILED, EXIT_REFUSED, EXIT_STOPPED = 0, 1, 2, 3
 
@@ -248,14 +254,74 @@ def _read(path: str) -> Any:
         return None
 
 
-def _commands(ph: dict) -> Iterable[list[str]]:
-    for st in ph.get("steps") or []:
-        for c in (st.get("dry_run"), st.get("apply"), *(st.get("guard_before") or []), *(st.get("guard_after") or [])):
-            if c:
-                yield list(c.get("argv") or [])
+def _command_problem(argv: list[str], allowed: Iterable[str], model_id: str) -> str:
+    """Why this command may not run here, or ''. argparse takes a flag's beginning and --flag=value too: neither is let through."""
+    if len(argv) < 3 or argv[1].replace("\\", "/") not in SCRIPTS:
+        return "runs something other than this engine's scripts"
+    if argv[2] not in allowed:
+        return f"runs {argv[2]}, which has no place there"
+    if argv[2] != "relationship-diff":
+        flag = "--object-id" if argv[2] == "certify" else "--model-id"
+        named = [a for a in argv[3:] if a.startswith("--") and len(a) > 2 and flag.startswith(a.split("=", 1)[0])]
+        if named != [flag] or _flag(argv, flag) != model_id:
+            return "names another model than the plan's, or none"
+    for a, value in zip(argv[3:], [*argv[4:], ""]):
+        path = os.path.normpath(value.replace("\\", "/")).replace("\\", "/")
+        writes = len(a) > 2 and any(f.startswith(a.split("=", 1)[0]) for f in ("--out", "--before-out"))
+        if writes and ("=" in a or not path.startswith("ignore/")):
+            return "writes outside ignore/"
+    return ""
+
+
+def check_commands(ph: dict, model_id: str) -> list[str]:
+    """The promise that nothing changes without an answer, held against the plan file itself: a dry run is one, what runs without
+    a question only reads, a step applies what its dry run showed, and all of it is about the plan's model."""
+    bad = []
+
+    def check(where: str, argv: list[str], allowed: Iterable[str]) -> bool:
+        problem = _command_problem(argv, allowed, model_id)
+        if problem:
+            bad.append(f"{where} {problem}: {' '.join(argv[1:3])}")
+        return not problem
+
+    for n, st in enumerate(ph.get("steps") or [], 1):
+        dry, change = _argv(st, "dry_run"), _argv(st)
+        for g in (*(st.get("guard_before") or []), *(st.get("guard_after") or [])):
+            check(f"step {n}: a comparison that runs without a question", list(g.get("argv") or []), READ_ONLY)
+        fine = not change or check(f"step {n}", change, CHANGES)
+        kind = str(st.get("kind") or "")
+        if fine and change and kind in GROUPED and change[2] != kind.replace("_", "-"):
+            bad.append(f"step {n} is called {kind} and runs {change[2]}")
+        if not dry or not check(f"step {n}: its dry run", dry, (*CHANGES, "get-model-object")) or not fine or not change:
+            continue
+        if dry[2] == "get-model-object":      # the object as it is, saved before a patch
+            shown = dry[3:dry.index("--out")] if "--out" in dry else dry[3:]
+            same = change[2] == "patch-model-object" and change[3:3 + len(shown)] == shown
+        else:
+            shown = [a for a in dry[2:] if a != "--dry-run"]
+            if len(shown) == len(dry) - 2:
+                bad.append(f"step {n}: its dry run would change the model: it has no --dry-run")
+                continue
+            same = change[2:2 + len(shown)] == shown and "--dry-run" not in change
+        if not same:
+            bad.append(f"step {n}: its dry run shows something other than what it applies")
     for a in ph.get("after") or []:
         if a.get("command"):
-            yield list(a["command"].get("argv") or [])
+            check("the end of the phase", list(a["command"].get("argv") or []), (*READ_ONLY, "publish", "certify"))
+    return bad
+
+
+def unfinished_before(plan: dict, ph: dict, root: str) -> list[str]:
+    """The plan's earlier phases that this clone hasn't seen to the end, in words."""
+    out = []
+    for p in plan.get("phases") or []:
+        if p["phase"] >= ph["phase"] or not any(st.get("apply") or st.get("manual") for st in p.get("steps") or []):
+            continue
+        res = _read(os.path.join(bundle_of(plan, root), f"phase_{p['phase']}_results.json")) or {}
+        ran = res if res.get("plan_id") == plan.get("plan_id") else {}
+        if not ran.get("finished"):
+            out.append(f"{p['phase']} ({'waits for answers' if p.get('blocked_by') else 'stopped part-way' if ran.get('steps') else 'not run'})")
+    return out
 
 
 def check_plan(plan: dict, ph: dict, root: str, findings: dict | None) -> tuple[list[str], list[str]]:
@@ -269,9 +335,10 @@ def check_plan(plan: dict, ph: dict, root: str, findings: dict | None) -> tuple[
     blocked = ph.get("blocked_by") or (plan.get("unanswered") or {}).get(str(ph.get("phase"))) or []
     if blocked:
         bad.append(f"these findings need an answer first: {', '.join(blocked)}. Decide them (decisions.py decide), then plan again")
-    for argv in _commands(ph):
-        if len(argv) < 3 or argv[1].replace("\\", "/") not in SCRIPTS:
-            bad.append(f"a step runs something other than this engine's scripts: {' '.join(argv[:2])}")
+    bad += check_commands(ph, str(plan.get("model_id") or ""))
+    waiting = unfinished_before(plan, ph, root)
+    if waiting:
+        notes.append(f"earlier phases of this plan aren't finished here: {', '.join(waiting)}. Later phases build on earlier ones")
     commit = plan.get("engine_commit")
     have = engine_version.has_commit(commit) if commit else None
     if commit and have is False:

@@ -432,6 +432,83 @@ class RefusalTests(ApplyCase):
         plan["phases"][0]["steps"][0]["apply"]["argv"][1] = "/tmp/other.py"
         self.assertTrue(any("something other than this engine's scripts" in b for b in self.check(plan)[0]))
 
+    def altered(self, change, *actions, phase=5, category="missing_metric"):
+        """What a plan says when its file was changed and its id recomputed, as someone who sends one could."""
+        plan = self.plan(finding("F1", list(actions) or [conditional("a")], category))
+        change(core.phase_of(plan, phase))
+        plan["plan_id"] = am.plan_digest(plan)
+        return " | ".join(self.check(plan, phase=phase)[0])
+
+    def test_a_plan_file_cannot_change_the_model_without_an_answer(self):
+        delete = ["python3", am.BUILD_SCRIPT, "delete-model", "--model-id", MID, "--yes"]
+
+        def step(**kw):
+            return lambda ph: ph["steps"][0].update(kw)
+        self.assertIn("its dry run runs delete-model", self.altered(step(dry_run={"argv": delete})))
+        self.assertIn("without a question runs delete-model", self.altered(step(guard_before=[{"argv": delete}])))
+        self.assertIn("runs delete-model", self.altered(step(apply={"argv": delete})))
+        self.assertIn("end of the phase runs delete-model", self.altered(lambda ph: ph["after"].append({"command": {"argv": delete}})))
+        self.assertIn("runs --argv-file", self.altered(step(dry_run={"argv": ["python3", am.BUILD_SCRIPT, "--argv-file", "x"]})))
+        self.assertIn("it has no --dry-run", self.altered(lambda ph: ph["steps"][0]["dry_run"]["argv"].remove("--dry-run")))
+
+    def test_a_step_applies_what_its_dry_run_showed(self):
+        def other_name(ph):
+            argv = ph["steps"][0]["apply"]["argv"]
+            argv[argv.index("--name") + 1] = "b"
+        self.assertIn("shows something other than what it applies", self.altered(other_name))
+
+        def deletes(ph):       # called a new metric, so it would share a question with others
+            for k in ("dry_run", "apply"):
+                ph["steps"][0][k]["argv"][2:] = ["delete-derived-metric", "--model-id", MID, "--name", "sales",
+                                                 *(["--dry-run"] if k == "dry_run" else [])]
+        self.assertIn("is called create_conditional_metric and runs delete-derived-metric", self.altered(deletes))
+
+    def test_every_command_is_about_the_plans_model_and_writes_under_ignore(self):
+        def model(*flags):
+            def change(ph):
+                for k in ("dry_run", "apply"):
+                    argv = ph["steps"][0][k]["argv"]
+                    i = argv.index("--model-id")
+                    argv[i:i + 2] = flags
+            return change
+        for flags in (["--model-id", TABLE], [f"--model-id={TABLE}"], ["--model", TABLE], ["--model-id", MID, "--mod", TABLE], []):
+            with self.subTest(flags=flags):
+                self.assertIn("names another model", self.altered(model(*flags)))
+
+        def certify(ph):
+            ph["after"][-1]["command"]["argv"][-1] = TABLE
+        self.assertIn("certify", self.altered(certify))
+        body = {"kind": "patch_model_object", "object_id": OTHER_TABLE, "object_name": "x", "args": {
+            "kind": "metric", "object_id": OTHER_TABLE, "body": {"information": {"name": "x"}}}}
+
+        def outside(ph):
+            argv = ph["steps"][0]["dry_run"]["argv"]
+            argv[argv.index("--out") + 1] = "ignore/../AGENTS.md"
+        plan = self.plan(finding("F1", [body], "metric_defect"))
+        number = plan["phases"][0]["phase"]
+        self.assertEqual(core.check_commands(plan["phases"][0], MID), [])
+        self.assertIn("writes outside ignore/", self.altered(outside, body, phase=number, category="metric_defect"))
+
+    def test_the_planners_own_commands_all_pass(self):
+        """Every command the planner can write is known here: a new kind must be added to CHANGES, or its plans are refused."""
+        with open(am.__file__, encoding="utf-8") as f:
+            source = f.read()
+        written = set(re.findall(r'(?:base \+ \[|BUILD_SCRIPT, )"([a-z-]+)"', source)) - {"export-model", "get-model-object"}
+        self.assertGreater(len(written), 15)
+        self.assertEqual(sorted(written), sorted(core.CHANGES))
+
+    def test_earlier_phases_that_are_not_finished_are_named(self):
+        rename = {"kind": "rename_describe", "args": {"items": [{"object_type": "metric", "current_name": "returns", "new_name": "sent back"}]}}
+        plan = self.plan(finding("F1", [conditional("a"), conditional("b")]), finding("F2", [rename], "description"))
+        notes = " ".join(self.check(plan, phase=6)[1])
+        self.assertIn("5 (not run)", notes)
+        self.assertEqual(self.check(plan, phase=6)[0], [])             # said, not refused
+        self.run_phase(plan, 5, "yoyn")
+        self.assertIn("5 (stopped part-way)", " ".join(self.check(plan, phase=6)[1]))
+        self.run_phase(plan, 5)
+        self.assertNotIn("earlier phases", " ".join(self.check(plan, phase=6)[1]))
+        self.assertNotIn("earlier phases", " ".join(self.check(plan, phase=5)[1]))
+
     def test_a_folder_outside_ignore(self):
         plan = self.plan(finding("F1", [conditional("a")]))
         for where in ("apply/x", "ignore/../x", ""):

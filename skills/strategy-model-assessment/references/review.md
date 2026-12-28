@@ -168,7 +168,7 @@ the findings the user modified, writes the ordered change plan and hands the use
    Change the findings for what you find, plan again, and list the changes for the user.
 7. **Workbook** (if the user works with one). `python3 $S/workbook.py build --dir . --out
    <model-slug>_suggested_changes_round<N>.xlsx`, keeping the same round. The Change plan tab is now filled.
-8. **Hand over.** Applying is the user's: one phase at a time, in order, in a terminal, from the root of the clone:
+8. **Hand over.** Applying is the user's: one phase at a time, in order (it names earlier phases that aren't finished), in a terminal, from the root of the clone:
    ```bash
    python3 skills/strategy-model-assessment/scripts/apply_plan.py run --plan ignore/assessments/<model-slug>/change_plan.json --phase 1
    ```
@@ -216,5 +216,6 @@ When the model is copied or restored and the work goes on there, no command move
 - Never run `apply_plan.py run` for the user, and never answer its questions: it refuses without a person at a terminal, and
   that is on purpose. `show` and `preview` are yours to run.
 - Never edit `change_plan.json`, a spec or a lookup file of the bundle by hand: change the finding and plan again. An edited
-  plan is refused.
+  plan is refused, and so is one whose commands go beyond what the planner writes: a dry run that isn't one, a step on another
+  model, a comparison that would change something.
 - Keep sign-in out of every file. The commands rely on the user's environment (MSTR_* variables or single sign-on).
