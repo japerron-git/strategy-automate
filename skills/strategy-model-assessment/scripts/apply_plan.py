@@ -124,7 +124,7 @@ def open_phase(args: argparse.Namespace, word: str) -> tuple[core.PhaseRun, str]
     plan_dir = os.path.dirname(os.path.abspath(args.plan))
     beside = os.path.join(plan_dir, "findings.json")
     findings = _load(args.findings, "findings") if args.findings else _load(beside, "findings") if os.path.isfile(beside) else None
-    bad, notes = core.check_plan(plan, ph, core.ROOT, findings)
+    bad, notes = core.check_plan(plan, ph, core.ROOT, findings, preview=word == "preview")
     bad = bad or core.install(plan, ph, core.ROOT, plan_dir)
     if bad:
         raise core.Stop(core.EXIT_REFUSED, "Refused, nothing was run:\n" + "\n".join(f"- {b}" for b in dict.fromkeys(bad)))

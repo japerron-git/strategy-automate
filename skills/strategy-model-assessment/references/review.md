@@ -30,6 +30,8 @@ the findings the user modified, writes the ordered change plan and hands the use
      `--resolve <id>=saved`, as they say.
    - Never set a decision for the user, and never take silence as an approval. "Plan changes for 1-3" or "fix the first two" is
      an approval of those findings: record it with those words as the note, and say so. The others stay `proposed`.
+   - A phase is applied only when every finding that bears on it has an answer; a decline is one. After planning, tell the
+     user which undecided findings hold back an approved one (`unanswered`), and ask about those first.
 3. **Rework modified findings.** For each finding decided `modify` (`modified_needing_rework` in `read`'s output), rewrite
    the finding's recommendation and actions to match the user's note. Say how you reworked it in `rework_note`, never in
    `decision_note`: that is the user's text. The workbook shows `rework_note` under Result details. Keep the status
@@ -170,15 +172,16 @@ the findings the user modified, writes the ordered change plan and hands the use
    - **Covered findings.** A finding fixed by another finding's action (the same relationship, say) gets
      `covered_by: <that finding's id>` and no actions: `plan` writes no step for it, and verifying the phase
      checks it with its own tests or checks. `plan` writes a relationship two findings ask for once.
-   - **Dry runs.** Where this machine can sign in, `python3 $S/apply_plan.py preview --plan change_plan.json --phase <N>`
-     runs the phase's checks and dry runs and changes nothing. It needs a sign-in and a model id; "preview the first phase"
-     means this command. Where it can't run, show the user `apply_plan.py show` and say that nothing was tried against the
-     model. A step that builds on another one of the phase can only be tried after that one is applied; the preview says
-     which.
+   - **Dry runs.** Where this machine can sign in, `python3 $S/apply_plan.py preview --plan change_plan.json --phase
+     <N>` runs the phase's checks and dry runs and changes nothing. It needs a sign-in and a model id; "preview the
+     first phase" means this command. Where it can't run, show the user `apply_plan.py show` and say that nothing was
+     tried against the model. It also works for a phase whose findings aren't all decided. A step that builds on another
+     one of the phase can only be tried after that one is applied; the preview says which.
    Change the findings for what you find, plan again, and list the changes for the user.
 7. **Workbook** (if the user works with one). `python3 $S/workbook.py build --dir . --out
    <model-slug>_suggested_changes_round<N>.xlsx`, keeping the same round. The Change plan tab is now filled.
-8. **Hand over.** Applying is the user's: one phase at a time, in order (it names earlier phases that aren't finished), in a terminal, from the root of the clone:
+8. **Hand over.** Applying is the user's: one phase at a time, in order (it names earlier phases that aren't finished), in a
+   terminal, from the root of the clone:
    ```bash
    python3 skills/strategy-model-assessment/scripts/apply_plan.py run --plan ignore/assessments/<model-slug>/change_plan.json --phase 1
    ```

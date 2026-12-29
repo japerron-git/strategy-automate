@@ -497,6 +497,16 @@ class RefusalTests(ApplyCase):
         self.assertGreater(len(written), 15)
         self.assertEqual(sorted(written), sorted(core.CHANGES))
 
+    def test_a_preview_runs_with_questions_open_and_a_run_does_not(self):
+        waiting = {**finding("F2", [conditional("b")]), "status": "proposed"}
+        plan = self.plan(finding("F1", [conditional("a")]), waiting)
+        ph = core.phase_of(plan, 5)
+        self.assertEqual(ph["blocked_by"], ["F2"])
+        self.assertIn("need an answer first: F2", " ".join(core.check_plan(plan, ph, self.root, None)[0]))
+        bad, notes = core.check_plan(plan, ph, self.root, None, preview=True)
+        self.assertEqual(bad, [])
+        self.assertIn("to apply this phase, these findings need an answer first: F2", " ".join(notes))
+
     def test_earlier_phases_that_are_not_finished_are_named(self):
         rename = {"kind": "rename_describe", "args": {"items": [{"object_type": "metric", "current_name": "returns", "new_name": "sent back"}]}}
         plan = self.plan(finding("F1", [conditional("a"), conditional("b")]), finding("F2", [rename], "description"))

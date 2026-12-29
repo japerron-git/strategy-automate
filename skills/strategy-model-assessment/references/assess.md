@@ -298,6 +298,10 @@ domain claims it relies on. Cover every use case and include questions the model
 metrics in the SQL, and use `{{MODEL}}` for the model name. Give at least a third of the questions expected values
 (strongest available source).
 
+Where the model has several fact tables, always ask one ratio or gap that combines two of them (actual against plan, say) by
+an attribute that only one of the two tables holds. Its groups can repeat the other table's total with no error, which no
+check rates by its impact: if the groups add up to more than the total, that is a finding of its own.
+
 In every SQL you write (questions, best answers, checks), count fact rows with the anchor metric from
 `scope.json` (`COUNT(<anchor>)`, `COUNT(CASE WHEN <condition> THEN <anchor> END)`) and sum fact metrics.
 Never measure facts with `COUNT(*)`, `SUM(CASE ... THEN 1)` or an aggregate of an attribute: those read
@@ -417,6 +421,9 @@ one agreed count, not coverage), and that its name and description are read by e
 metric on one model; compare with `summary.coverage`). Propose one metric per pattern, not one per question, and none that
 only repeats an existing metric grouped or filtered another way. Below three questions, mention the pattern in the reply and
 propose nothing. The user decides.
+
+**Stop before any finding that proposes or rewrites a metric: read `memory/reference_mosaic_derived_metrics.md` first,** and
+`memory/feedback_mosaic_ship_bar.md` before any name, description or format. A metric proposed without them is a guess.
 
 Give each finding:
 - impact (high: wrong numbers, or a core question can't be answered; medium: right only with expert SQL, or easy to

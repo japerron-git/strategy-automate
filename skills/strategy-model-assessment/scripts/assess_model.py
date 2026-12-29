@@ -9816,7 +9816,9 @@ def check_findings(doc: dict) -> dict[str, Any]:
         if f.get("status") in ("modified", "declined") and not (f.get("decision_note") or "").strip():
             warnings.append(f"{fid}: {f.get('status')} without a decision_note")
         if not f.get("tests"):
-            if not f.get("checks"):
+            texts_only = bool(f.get("actions")) and all(a.get("kind") in ("rename_describe", "write_ai_descriptions")
+                                                        for a in f["actions"])      # tested by the read-back, not a question
+            if not f.get("checks") and not texts_only:
                 warnings.append(f"{fid}: no tests named")
         cov = f.get("covered_by")
         if cov:

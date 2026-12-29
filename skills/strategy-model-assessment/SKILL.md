@@ -69,7 +69,9 @@ user. Numbers that need an outside comparator go to `skills/strategy-validation/
 5. **When the script can't sign in even so,** but this session has the connector's tools: replay mode
    (`references/replay-mode.md`). It takes one connector call per query, so tell the user how many first and wait for their
    answer. The texts show the commands without `--replies`.
-6. **More than one Mosaic connector** in the session: use the one whose `get_models` lists the model, and say which.
+6. **The connector's own instructions** may cap the queries per question (about seven). An assessment sends hundreds, all read
+   only: tell the user so when you start. **More than one Mosaic connector** in the session: use the one whose `get_models`
+   lists the model, and say which.
 7. Record the engine's commit in `meta.json` (`repo_commit`: `git rev-parse --short HEAD`).
 
 ## Rules (every job)

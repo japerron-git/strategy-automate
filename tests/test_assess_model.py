@@ -1612,6 +1612,15 @@ class SourceChangeAndLookupStepTests(unittest.TestCase):
         self.assertEqual(merged["risks"], ["map to the existing attribute"])
         self.assertEqual(steps[2]["apply"]["argv"][-5:], ["--table", "status_lookup", "--set", "status", "text"])
 
+    def test_a_finding_that_only_changes_texts_needs_no_question(self):
+        # assess.md says its test is the read-back; check asked for one all the same (2026-12-28)
+        texts = _finding("F1", "description", actions=[{"kind": "rename_describe", "args": {"items": [
+            {"object_type": "metric", "current_name": "sales", "new_name": "sales", "description": "All sales."}]}}])
+        metric = _finding("F2", "missing_metric", actions=[{"kind": "create_compound_metric", "args": {
+            "name": "gross", "formula": "[A] + [B]", "join": "outer"}}])
+        warned = [w for w in am.check_findings({"findings": [{**f, "tests": []} for f in (texts, metric)]})["warnings"] if "no tests" in w]
+        self.assertEqual(warned, ["F2: no tests named"])
+
     def test_a_declined_finding_does_not_hold_back_the_approved_ones(self):
         # seen 2026-12-28: a declined finding with a malformed formula made the whole plan refuse to run
         bad = _finding("F2", "missing_metric", actions=[{"kind": "create_compound_metric", "args": {

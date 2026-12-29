@@ -324,8 +324,9 @@ def unfinished_before(plan: dict, ph: dict, root: str) -> list[str]:
     return out
 
 
-def check_plan(plan: dict, ph: dict, root: str, findings: dict | None) -> tuple[list[str], list[str]]:
-    """(why this phase can't run, what the user should know), without signing in."""
+def check_plan(plan: dict, ph: dict, root: str, findings: dict | None, preview: bool = False) -> tuple[list[str], list[str]]:
+    """(why this phase can't run, what the user should know), without signing in. A preview changes nothing, so undecided
+    findings don't stop it: the answer may depend on what it shows."""
     bad, notes = [], []
     bad += [f"the plan has a problem: {p}" for p in plan.get("problems") or []]
     if plan.get("plan_id") != assess_model.plan_digest(plan):
@@ -334,7 +335,8 @@ def check_plan(plan: dict, ph: dict, root: str, findings: dict | None) -> tuple[
         bad.append("the plan has no model id: plan again with --model-id")
     blocked = ph.get("blocked_by") or (plan.get("unanswered") or {}).get(str(ph.get("phase"))) or []
     if blocked:
-        bad.append(f"these findings need an answer first: {', '.join(blocked)}. Decide them (decisions.py decide), then plan again")
+        why = f"these findings need an answer first: {', '.join(blocked)}. Decide them (decisions.py decide), then plan again"
+        (notes if preview else bad).append(f"to apply this phase, {why}" if preview else why)
     bad += check_commands(ph, str(plan.get("model_id") or ""))
     waiting = unfinished_before(plan, ph, root)
     if waiting:
