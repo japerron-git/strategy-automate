@@ -35,7 +35,6 @@ import math
 import os
 import re
 import shutil
-import subprocess
 import shlex
 import sys
 import time
@@ -43,9 +42,12 @@ from typing import Any, Callable, Iterable
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _SKILLS = os.path.normpath(os.path.join(_HERE, os.pardir, os.pardir))
+sys.path.insert(0, _HERE)
 sys.path.insert(0, os.path.join(_SKILLS, "build-mosaic-model", "scripts"))
 sys.path.insert(0, os.path.join(_SKILLS, "strategy-platform", "scripts"))
 import strategy_validate_models as svm  # noqa: E402  (comparison engine, model-name injection)
+import object_ids  # noqa: E402
+from engine_version import engine_commit  # noqa: E402
 
 BUILD_SCRIPT = "skills/build-mosaic-model/scripts/build_mosaic.py"
 ASSESS_SCRIPT = "skills/strategy-model-assessment/scripts/assess_model.py"
@@ -706,20 +708,28 @@ def semantics_descriptions(semantics: dict, export: dict | None,
         return None
     own: dict[str, list[str]] = {n: [_norm_text(c["description"])] for n, c in (columns or {}).items()
                                  if c["description"]} if not model else {}
+    names = set(columns or {}) if not model else set()   # every object, described or not
     model = model or {}
     for kind in ("attributes", "factMetrics", "metrics"):
         for o in model.get(kind) or []:
             info = o.get("information") or {}
+            names.add(str(info.get("name") or "").casefold())
             # an attribute's form can carry its own text, and the connector then shows that one
             texts = [_norm_text(t) for t in [info.get("description")] + [f.get("description") for f in o.get("forms") or []]
                      if str(t or "").strip()]
-            if texts:
-                own[str(info.get("name") or "").casefold()] = texts
-    listed = {}
-    for sec in ("attributes", "metrics"):
-        for e in semantics.get(sec) or []:
-            listed.setdefault(_base_name(e["name"]), _norm_text(e.get("description") or ""))
-            listed.setdefault(_DEDUP_SUFFIX.sub("", e["name"].casefold()), _norm_text(e.get("description") or ""))
+            if texts:   # a metric can share its name with an attribute: get_semantics then lists it as '<name>_1'
+                own.setdefault(str(info.get("name") or "").casefold(), []).extend(texts)
+    entries = [(e["name"], _norm_text(e.get("description") or "")) for sec in ("attributes", "metrics")
+               for e in semantics.get(sec) or []]
+    listed: dict[str, str] = {}
+    for name, text in entries:
+        listed.setdefault(name.casefold(), text)
+    # 'region (code)' stands for region, and 'sales_1' for sales, only when no object has that exact name: a metric
+    # 'orders (all)' is an object of its own and says nothing about 'orders'
+    for name, text in entries:
+        if name.casefold() not in names:
+            listed.setdefault(_base_name(name), text)
+            listed.setdefault(_DEDUP_SUFFIX.sub("", name.casefold()), text)
     both = [n for n in own if n in listed]
     if not both:
         return None
@@ -5374,6 +5384,13 @@ def relationship_diff(before: dict, after: dict, expected: dict | None = None) -
            "attributes_lost": sorted(n for n in attrs[0] if n not in attrs[1] and n not in into)}
     if moved_table:
         out["table_changed"] = moved_table
+    # Mosaic marks a relationship invalid at a Studio publish, and nothing else says so
+    invalid = [{**{k: r[k] for k in ("parent", "child")}, "planned_change": (r["parent"], r["child"]) in {*to_retype, *to_add}}
+               for r in status if str(r["after"] or "").lower() == "invalid"]
+    invalid += [{"parent": r["parent"], "child": r["child"], "planned_change": (r["parent"], r["child"]) in to_add}
+                for r in (*added, *planned["added"]) if str(r.get("status") or "").lower() == "invalid"]
+    if invalid:
+        out["turned_invalid"] = invalid
     was, now_set = model_settings(before), model_settings(after)
     if was != now_set:
         out["settings_changed"] = [{"setting": k, "before": was.get(k), "after": now_set.get(k)}
@@ -6469,8 +6486,8 @@ def lookups_checklist(items: list[tuple[dict, bool]]) -> str:
 
 
 def split_test_steps(steps) -> tuple[list[str], list[str]]:
-    """Manual steps -> (work, tests). Tests ("Test after republish: ...", "Check that ...") are checked by
-    /verify-changes after the phase; they don't stop the apply script."""
+    """Manual steps -> (work, tests). Tests ("Test after republish: ...", "Check that ...") are checked when the
+    phase is verified (references/verify.md); they don't stop the apply script."""
     if isinstance(steps, (list, tuple)):
         items = [str(x).strip() for x in steps if str(x).strip()]
     else:
@@ -7518,7 +7535,7 @@ _READ_PLAIN = re.compile(r"\b(?:sum|avg|min|max)\s*\(\s*$", re.I)
 
 
 def sql_path(sql: str, metrics: Any) -> str:
-    """The answer path the SQL itself takes (the plugin's rubric uses the same three): governed_metric when it only
+    """The answer path the SQL itself takes (references/blind-rubric.md uses the same three): governed_metric when it only
     reads the model's metrics as they are, grouped or not; simple_sql with a filter, a CASE, arithmetic, a row count or an
     aggregate of anything else; expert_sql with a subquery, a CTE, a join or window logic. '' when the model's metrics
     aren't known or there is no SQL. A label typed by hand drifts: on one bank of 285 questions 120 didn't match (2026-12-17)."""
@@ -8007,18 +8024,6 @@ def new_fact_metric_order_problems(findings: list[dict]) -> list[str]:
                        f"the finding is in phase {phase}, so they would be created before phase 3's republish. Set the "
                        f"finding's \"phase\": 4 (its add_column_fact_metric still runs in phase 3)")
     return out
-
-
-def engine_commit() -> str | None:
-    """The engine clone's commit (the one this script runs from), so the phase scripts can refuse an older clone.
-    None outside a git clone or without git."""
-    try:
-        out = subprocess.run(["git", "-C", os.path.dirname(os.path.abspath(__file__)), "rev-parse", "HEAD"],
-                             capture_output=True, text=True, timeout=10)
-    except (OSError, subprocess.SubprocessError):
-        return None
-    sha = out.stdout.strip()
-    return sha if out.returncode == 0 and re.fullmatch(r"[0-9a-f]{40}", sha) else None
 
 
 def no_change(f: dict) -> bool:
@@ -8908,11 +8913,24 @@ def step_title(f: dict, action: dict) -> str | None:
 
 
 def bundle_patch_specs(ordered: list[dict], bundle: str, files: dict[str, Any], copies: dict[str, str],
-                       warnings: list[str]) -> list[str]:
+                       warnings: list[str], export: dict | None = None) -> list[str]:
     """Put every patch_model_object body into the plan's bundle and point its action there, so the scripts read
     nothing another run left behind. `args.body` is written as a spec; a `json_file` outside the bundle is
-    copied in; one that doesn't exist is a problem now, not at apply. Returns the problems."""
+    copied in; one that doesn't exist is a problem now, not at apply. With an export, the ids inside each body are
+    checked too: one of another copy of the model is replaced by the same-named object's. Returns the problems."""
     problems: list[str] = []
+    ids = object_ids.ModelIds(export) if export else None
+
+    def check_ids(fid: str, label: str, body: Any, fix: bool = True) -> None:
+        if ids is None:
+            return
+        bad, replaced, notes = object_ids.check_body(body, ids, fix)
+        problems.extend(f"{fid}: the body for '{label}': {p}" for p in bad)
+        if replaced:
+            warnings.append(f"{fid}: the body for '{label}' was written for another copy of the model; ids taken from the "
+                            f"export by name: {'; '.join(replaced)}")
+        warnings.extend(f"{fid}: the body for '{label}': {n}" for n in notes)
+
     for f in ordered:
         n = 0
         for a in f.get("actions") or []:
@@ -8935,6 +8953,7 @@ def bundle_patch_specs(ordered: list[dict], bundle: str, files: dict[str, Any], 
                                     f"(read the object with get-model-object --show-expression-as tokens)")
                 label = args.get("object_name") or (body.get("information") or {}).get("name") or args.get("kind") or ""
                 path = bundle_path(bundle, f"specs/{f['id']}_{n}_{_slug(str(label)) or 'patch'}.json")
+                check_ids(str(f["id"]), str(label), body)
                 files[path] = body
                 a["args"] = {**{k: v for k, v in args.items() if k != "body"}, "json_file": path}
             elif src and not (bundle and src.startswith(bundle + "/")):
@@ -8943,14 +8962,27 @@ def bundle_patch_specs(ordered: list[dict], bundle: str, files: dict[str, Any], 
                                     f"in args.body")
                     continue
                 path = bundle_path(bundle, f"specs/{f['id']}_{n}_{os.path.basename(src)}")
-                copies[path] = src
-                warnings.append(f"{f['id']}: patch_model_object's body comes from '{src}', outside this plan's bundle: "
-                                f"copied in. Check that its object ids belong to this model")
+                if ids is not None:      # checked, so its content goes in the plan (and in the plan's id)
+                    files[path] = _load_json(src)
+                    check_ids(str(f["id"]), str(args.get("object_name") or os.path.basename(src)), files[path])
+                else:
+                    copies[path] = src
+                    warnings.append(f"{f['id']}: patch_model_object's body comes from '{src}', outside this plan's bundle: "
+                                    f"copied in. Check that its object ids belong to this model (--model-export does it)")
                 a["args"] = {**args, "json_file": path}
             elif src and not os.path.isfile(src):
                 problems.append(f"{f['id']}: patch_model_object reads '{src}', which doesn't exist; give the body in "
                                 f"args.body")
+            elif src:      # a file already in the bundle: checked, never edited here
+                check_ids(str(f["id"]), str(args.get("object_name") or os.path.basename(src)), _load_json(src), fix=False)
     return problems
+
+
+def plan_digest(plan: dict) -> str:
+    """The plan's id, from what its scripts and the apply command run. A plan file whose id doesn't match was edited."""
+    return hashlib.sha256(json.dumps({"phases": plan.get("phases"), "files": plan.get("files"), "copies": plan.get("copies"),
+                                      "model_id": plan.get("model_id") or "", "statuses": plan.get("statuses_planned")},
+                                     sort_keys=True, default=str).encode()).hexdigest()[:12]
 
 
 def untokenized_expressions(kind: str, body: dict) -> list[str]:
@@ -8975,8 +9007,12 @@ def build_plan(findings_doc: dict, *, model_id: str = "", statuses: tuple[str, .
                 dest = bundle_path(bundle, "lookups/" + os.path.basename(str(ar["csv"])))
                 copies[dest] = str(ar["csv"])
                 ar["csv_source"], ar["csv"] = str(ar["csv"]), dest
-    problems: list[str] = list(check_findings(findings_doc)["problems"]) + moved[0]
-    warnings: list[str] = list(moved[1])
+    # what is wrong in a declined finding's actions is no reason to hold back the approved ones: nothing runs them
+    declined = tuple(f"{f['id']}:" for f in findings_doc.get("findings") or []
+                     if f.get("id") and f.get("status") == "declined" and "declined" not in statuses)
+    found = list(check_findings(findings_doc)["problems"])
+    problems: list[str] = [p for p in found if not (declined and p.startswith(declined))] + moved[0]
+    warnings: list[str] = list(moved[1]) + [f"{p} (declined, so not planned)" for p in found if declined and p.startswith(declined)]
     every = findings_doc.get("findings") or []
     by_id = {f.get("id"): f for f in every}
     chosen = []
@@ -9024,7 +9060,8 @@ def build_plan(findings_doc: dict, *, model_id: str = "", statuses: tuple[str, .
                         f"{'; '.join(rerun)}")
     mid = model_id or "<MODEL_ID>"
     if not model_id:
-        warnings.append("no --model-id: commands carry the <MODEL_ID> placeholder")
+        warnings.append("no --model-id: this plan can't be previewed or applied, its commands carry the <MODEL_ID> placeholder. "
+                        "connect.py finds the id; then plan again with it")
     for f in chosen:
         for dep in f.get("depends_on") or []:
             d = by_id.get(dep)
@@ -9284,7 +9321,7 @@ def build_plan(findings_doc: dict, *, model_id: str = "", statuses: tuple[str, .
                 files[path] = {k: args[k] for k in ("presets", "metrics") if k in args}
                 a["args"] = {**args, "spec": path}
 
-    problems += bundle_patch_specs(ordered, bundle, files, copies, warnings)
+    problems += bundle_patch_specs(ordered, bundle, files, copies, warnings, export)
 
     described = [dict(it, finding=f["id"]) for f in ordered for a in f.get("actions") or []
                  if a.get("kind") == "rename_describe" for it in (a.get("args") or {}).get("items") or []
@@ -9387,7 +9424,7 @@ def build_plan(findings_doc: dict, *, model_id: str = "", statuses: tuple[str, .
                     if tests:
                         steps.append({"finding": f["id"], "title": f.get("title"), "kind": "verify",
                                       "dry_run": None, "apply": None, "manual": None, "risks": [],
-                                      "note": "Checked by /verify-changes after this phase: " + " ".join(tests)})
+                                      "note": "Checked when this phase is verified: " + " ".join(tests)})
                         if not work:
                             continue
                         c = {**c, "manual": " ".join(f"{i}. {w.rstrip('.')}." for i, w in enumerate(work, 1))}
@@ -9423,7 +9460,7 @@ def build_plan(findings_doc: dict, *, model_id: str = "", statuses: tuple[str, .
                     old = str((action.get("args") or {}).get("remove") or "")
                     steps[-1]["risks"] = list(steps[-1]["risks"]) + [
                         f"SQL, dashboards and reports that use '{old}' break: it is gone after this step. The question "
-                        f"bank's SQL is rewritten by references in /verify-changes."]
+                        f"bank's SQL is rewritten by the references command when the phase is verified."]
                 if kind == "patch_model_object":
                     steps[-1]["object_kind"] = str((action.get("args") or {}).get("kind") or "")
                 if kind == "create_time_shift_metric":
@@ -9515,7 +9552,7 @@ def build_plan(findings_doc: dict, *, model_id: str = "", statuses: tuple[str, .
             warnings.append(f"phase {ph['phase']}: no script until these findings are answered: "
                             f"{', '.join(unanswered[ph['phase']])}")
     # spec files that only blocked phases read are held back (not written) until those phases are answered, as the
-    # plugin's script writer does: a file in the bundle should mean a script that runs reads it
+    # apply command does: a file in the bundle should mean a script that runs reads it
     blocked = {ph["phase"] for ph in phases if ph.get("blocked_by")}
     readers: dict[str, set[int]] = {}
     for ph in phases:
@@ -9528,12 +9565,16 @@ def build_plan(findings_doc: dict, *, model_id: str = "", statuses: tuple[str, .
     # A finding change that alters no step (verify-changes marking findings verified, a decision note) keeps the id,
     # so delivered scripts still run (seen 2026-11-18); one that alters a step, or an engine change that does, retires
     # the scripts made before it
-    digest = hashlib.sha256(json.dumps({"phases": phases, "files": files, "copies": copies, "model_id": model_id,
-                                        "statuses": list(statuses)},
-                                       sort_keys=True, default=str).encode()).hexdigest()[:12]
+    digest = plan_digest({"phases": phases, "files": files, "copies": copies, "model_id": model_id,
+                          "statuses_planned": list(statuses)})
     engine = engine_commit()
     return {"version": 1, "model": findings_doc.get("model"), "model_id": model_id or None,
             "generated": time.strftime("%Y-%m-%d"), "statuses_planned": list(statuses), "plan_id": digest,
+            # when, and on which decisions: the apply command refuses a plan older than the bundle's, or one whose
+            # findings were decided again since. Neither is part of the id
+            "made_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "planned_decisions": {str(f.get("id")): {"status": f.get("status"), "note": f.get("decision_note") or ""}
+                                  for f in chosen},
             **({"engine_commit": engine} if engine else {}),
             "bundle_dir": bundle, "copies": copies,
             "phases": phases, "files": files, **({"files_held": held} if held else {}),
@@ -9775,7 +9816,9 @@ def check_findings(doc: dict) -> dict[str, Any]:
         if f.get("status") in ("modified", "declined") and not (f.get("decision_note") or "").strip():
             warnings.append(f"{fid}: {f.get('status')} without a decision_note")
         if not f.get("tests"):
-            if not f.get("checks"):
+            texts_only = bool(f.get("actions")) and all(a.get("kind") in ("rename_describe", "write_ai_descriptions")
+                                                        for a in f["actions"])      # tested by the read-back, not a question
+            if not f.get("checks") and not texts_only:
                 warnings.append(f"{fid}: no tests named")
         cov = f.get("covered_by")
         if cov:
@@ -10214,11 +10257,8 @@ def _bank_metrics(args: argparse.Namespace) -> list[str]:
 
 
 def main(argv: list[str] | None = None, runner_factory: Callable[[argparse.Namespace], Runner] | None = None) -> int:
-    if os.environ.get("MOSAIC_PLAIN_OUTPUT") == "1":   # run from a generated PowerShell script
-        sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, os.pardir,
-                                        "strategy-platform", "scripts"))
-        import plain_output
-        plain_output.enable()
+    import plain_output      # strategy-platform/scripts, on the path since the top of this file
+    plain_output.enable()
     args = build_parser().parse_args(argv)
 
     def log(msg: str) -> None:
@@ -10591,7 +10631,8 @@ def _offline(args: argparse.Namespace) -> int:
         if res["lost"]:
             print(f"STOP: {len(res['lost'])} relationship(s) lost: "
                   + "; ".join(f"{r['parent']} -> {r['child']}" for r in res["lost"])
-                  + ". Run /verify-changes: it proposes restoring them. Don't continue this phase.", file=sys.stderr)
+                  + ". Don't continue this phase. Verify it instead (references/verify.md, step 3a): "
+                    "join-paths then proposes the actions that restore them.", file=sys.stderr)
             stop = True
         if res["attributes_lost"]:
             print(f"{'STOP' if args.expected else 'NOTE'}: {len(res['attributes_lost'])} attribute(s) gone that nothing "
@@ -10600,6 +10641,10 @@ def _offline(args: argparse.Namespace) -> int:
         if res.get("settings_changed"):
             print("NOTE: model setting(s) changed, which can change answers: " + "; ".join(
                 f"{x['setting']}: {x['before']} -> {x['after']}" for x in res["settings_changed"]), file=sys.stderr)
+        for r in res.get("turned_invalid") or []:
+            print(f"WARNING: the relationship {r['parent']} -> {r['child']} is now marked invalid"
+                  + (" (this plan changed it)" if r["planned_change"] else ", and this plan didn't touch it")
+                  + ": check a filter through it before relying on the model.", file=sys.stderr)
         if res.get("not_applied"):
             print("NOTE: planned but not in the model (a step skipped?): " + "; ".join(res["not_applied"]), file=sys.stderr)
         if res["type_changed"]:
@@ -10610,7 +10655,7 @@ def _offline(args: argparse.Namespace) -> int:
         if res["lookup_changed"] and args.stop_on_lookup_change:
             print(f"STOP: Strategy changed the lookup table of {len(res['lookup_changed'])} attribute(s): "
                   + "; ".join(f"{x['attribute']}: {x['before']} -> {x['after']}" for x in res["lookup_changed"][:10])
-                  + ". Don't republish; run /verify-changes with both exports.", file=sys.stderr)
+                  + ". Don't republish: compare both exports first (references/verify.md, step 3a).", file=sys.stderr)
             stop = True
         return 1 if stop else 0
     if args.cmd == "add-findings":
@@ -10743,8 +10788,8 @@ def _offline(args: argparse.Namespace) -> int:
                    "plan_id unchanged: scripts already delivered for this plan still run" if before_id == out["plan_id"]
                    else f"plan_id changed ({before_id} -> {out['plan_id']}): nothing is left to run, so the scripts "
                         f"made before now refuse, as they should (their phases are applied)" if not out["phases"]
-                   else f"plan_id changed ({before_id} -> {out['plan_id']}): the steps changed, so scripts made before "
-                        f"refuse to run; deliver the new ones (plan_id.txt included)")
+                   else f"plan_id changed ({before_id} -> {out['plan_id']}): the steps changed, so the earlier plan "
+                        f"and scripts made from it are refused; use this one")
         print(json.dumps({"ok": not out["problems"], "out": args.out, "plan_id": out["plan_id"], "plan_id_note": id_note,
                           "bundle_dir": out["bundle_dir"], "bundle_dir_from": bundle_from,
                           "phases": [p["phase"] for p in out["phases"]],

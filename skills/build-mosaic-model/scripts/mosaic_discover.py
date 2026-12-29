@@ -20,7 +20,9 @@ import re
 import sys
 from typing import Any
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "strategy-platform", "scripts"))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import plain_output  # noqa: E402
 import mosaic_plan as mp  # noqa: E402
 
 EVIDENCE = {"declared": 0.95, "primary_key_name": 0.75, "same_name": 0.55, "suffix_name": 0.5, "measured": 0.85, "history": 0.9, "statistics": 0.75, "metadata_conformance": 0.65}
@@ -1028,6 +1030,7 @@ def _json_scopes(value: Any, anchors: bool = False) -> list[dict]:
     return value
 
 def main() -> int:
+    plain_output.safe()
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("scan")

@@ -3,6 +3,7 @@
 Skills, field-verified notes and Python helpers that let AI coding agents automate **Strategy** (formerly MicroStrategy) through its REST API and Mosaic MCP server.
 
 - **Build Mosaic semantic models** from warehouse tables: plan a star schema, create tables, attributes and metrics, wire relationships, set ACLs and security filters, then publish and certify (`build_mosaic.py`).
+- **Assess and improve a live model**: ask it the business questions its users will ask, get findings with evidence, approve what you want changed, apply it with a dry run before every change, and ask again (`skills/strategy-model-assessment/`).
 - **Check the result** with a structural gate (`validate-model`) and paired queries against a trusted reference (`strategy_validate_models.py`).
 - **Migrate and administer classic projects**: inventory schema objects, trace reports to tables, convert classic objects to Mosaic, replay Library publications, upload documents for AI agents.
 - **Reach every REST operation safely**: list, describe and call any of the ~1,700 operations in the tenant's own OpenAPI spec, validated before sending, with domain skills for admin, distribution, content, migration, operations and AI work (`strategy_api.py`).
@@ -34,6 +35,7 @@ strategy-automate/
 │   ├── reference_strategy_*.md              # surface matrix, env, OpenAPI, legacy, etc.
 │   ├── feedback_*.md                        # durable fixes learned from failures
 │   └── checklist_*.md                       # modeling playbook + review gate
+├── .agents/skills/                # one pointer per skill, for tools that find skills by themselves
 ├── skills/
 │   ├── strategy-platform/         # the core every other skill uses
 │   │   ├── SKILL.md
@@ -66,7 +68,7 @@ strategy-automate/
 │   │       └── strategy_validate.py           # live-tenant runtime-workflow validator
 │   ├── create-unstructured-data/  # upload documents / decks as AI-agent knowledge
 │   ├── strategy-data-modeling/SKILL.md   # Kimball-first planning layer
-│   ├── strategy-model-assessment/        # question-driven assessment of a live model → change plan (assess_model.py)
+│   ├── strategy-model-assessment/        # assess a live model with business questions → decisions → apply → re-test
 │   └── strategy-validation/SKILL.md      # paired-query numeric-correctness validator, Test Center
 ├── tests/                         # hermetic unit tests + REST contract test (run in CI)
 ├── captures/                      # dated tenant transcripts; raw payloads stay local
@@ -85,6 +87,18 @@ cp .env.example .env
 # edit .env with your Library URL, project name/ID, dest folder (and credentials, if you use a password)
 set -a; source .env; set +a
 ```
+
+On Windows, in PowerShell (the scripts read the environment, not the `.env` file; use `python` where this page says `python3`):
+
+```powershell
+git clone <this-repo> strategy-automate
+cd strategy-automate
+$env:MSTR_BASE = "https://<host>/MicroStrategyLibrary"
+$env:MSTR_PROJECT_NAME = "<project>"
+python skills/strategy-platform/scripts/strategy_auth.py login
+```
+
+These last as long as the window: start your AI tool from the same one. `setx NAME "value"` keeps a setting for new windows.
 
 Required: `MSTR_BASE` and either `MSTR_PROJECT_ID` or `MSTR_PROJECT_NAME`. For building new Mosaic models, also set `MSTR_DEST_FOLDER_ID`. Full env-var list in [`memory/reference_strategy_env.md`](memory/reference_strategy_env.md).
 
@@ -108,7 +122,7 @@ uv run python3 skills/strategy-platform/scripts/strategy_auth.py methods
 
 or, without uv, `python3 -m pip install --user "requests>=2.32.5"`.
 
-`requests` (with its `urllib3`) is the only non-stdlib dependency, declared in [`pyproject.toml`](pyproject.toml) and pinned in `uv.lock` (dependency declaration only — scripts stay directly runnable, no install required). Optionally add `PyYAML` for YAML configs (used by `build-from-config` and other `--file *.yaml` inputs); without it the scripts fall back to a `ruby -ryaml` one-liner for YAML parsing. Prefer Python 3.10 or newer: the current security fixes in requests (2.33+) and urllib3 (2.8+) don't install on 3.9, which still works with the advisories reviewed in `tests/tools/osv_audit.py`. `strategy_auth.py methods` warns when the Python it runs under has older HTTP libraries. If your default Python is Anaconda and you see SSL-handshake timeouts against your tenant, use `uv sync` / `uv run` (or `/usr/bin/python3`) — some Anaconda builds ship an old OpenSSL that hangs on Strategy Cloud TLS.
+`requests` (with its `urllib3`) is the only non-stdlib dependency, declared in [`pyproject.toml`](pyproject.toml) and pinned in `uv.lock` (dependency declaration only — scripts stay directly runnable, no install required). Optionally add `openpyxl` (`uv sync --extra workbook`) for the Excel workbook of a model assessment, and `PyYAML` for YAML configs (used by `build-from-config` and other `--file *.yaml` inputs); without it the scripts fall back to a `ruby -ryaml` one-liner for YAML parsing. Prefer Python 3.10 or newer: the current security fixes in requests (2.33+) and urllib3 (2.8+) don't install on 3.9, which still works with the advisories reviewed in `tests/tools/osv_audit.py`. `strategy_auth.py methods` warns when the Python it runs under has older HTTP libraries. If your default Python is Anaconda and you see SSL-handshake timeouts against your tenant, use `uv sync` / `uv run` (or `/usr/bin/python3`) — some Anaconda builds ship an old OpenSSL that hangs on Strategy Cloud TLS.
 
 ### 3. Verify tenant connectivity
 
@@ -125,7 +139,7 @@ The repo is **LLM-agnostic**. [`AGENTS.md`](AGENTS.md) is the canonical entry po
 | Harness | Entry file | Notes |
 |---|---|---|
 | Claude Code | [`CLAUDE.md`](CLAUDE.md) | `CLAUDE.md` is auto-loaded and routes to `AGENTS.md`; skills + memory are read on demand. |
-| OpenAI Codex CLI | [`CODEX.md`](CODEX.md) | Reads `AGENTS.md` on `cd`; skills loaded on demand. |
+| OpenAI Codex CLI | [`CODEX.md`](CODEX.md) | Reads `AGENTS.md` on `cd`; finds the skills through `.agents/skills/`. |
 | Google Gemini CLI | [`GEMINI.md`](GEMINI.md) | Same contract as Codex. |
 | xAI Grok / Grok Code | [`GROK.md`](GROK.md) | Each `SKILL.md` treated as long-form instruction. |
 | Ollama local models | [`OLLAMA.md`](OLLAMA.md) | Bootstrap system-prompt template for harnesses that don't auto-load Markdown. |
@@ -203,6 +217,28 @@ python3 skills/build-mosaic-model/scripts/strategy_validate_models.py \
 
 See [`skills/strategy-validation/SKILL.md`](skills/strategy-validation/SKILL.md) and [`memory/reference_strategy_data_validation.md`](memory/reference_strategy_data_validation.md) for the 5-query minimum suite, the 10-check design suite, comparator-source decision matrix, and failure-triage mapped to Kimball root causes.
 
+### Assess a model, fix it, and check the fixes
+
+Ask your AI tool, in this repo:
+
+```
+Assess the <model> model in <project>.
+```
+
+It works in any tool that can read files and run commands. The method is in [`skills/strategy-model-assessment/SKILL.md`](skills/strategy-model-assessment/SKILL.md): four jobs, and you decide between them.
+
+1. **Assess** (read-only). It scopes the model, researches what its users need, asks it a bank of business questions and grades the answers. You get findings with evidence and, if you like, an Excel workbook. Say "a quick assessment" for a first look.
+2. **Decide.** Approve, decline or modify each finding, in the conversation or in the workbook. It then writes a plan in phases, and shows what each phase will ask you.
+3. **Apply**, one phase at a time. You run this yourself, in a terminal. It makes a dry run and asks before every change; stop when you like, and the same command goes on from there:
+
+   ```bash
+   python3 skills/strategy-model-assessment/scripts/apply_plan.py run --plan ignore/assessments/<model>/change_plan.json --phase 1
+   ```
+
+4. **Verify.** Say "I applied phase 1". It asks the same questions again and marks each finding verified or failed.
+
+You need the model's name and project, the model **certified** (the connector shows no others), and the sign-in from step 1 of the setup, made before you start the AI tool. The first thing it runs is `connect.py`, which checks this and may open your browser: click **Allow**. A session that has only the Mosaic connector can assess too, at one call per query (replay mode). Save a copy of the model before you apply anything. Everything it writes about your model stays under `ignore/`, which git never commits.
+
 ### Inspect every Mosaic model in a project
 
 ```bash
@@ -248,7 +284,7 @@ The source-SQL helpers reject identifiers/literals whose backslashes or control 
 The suite is offline and hermetic: no tenant, no network beyond loopback, no Keychain.
 
 ```bash
-python3 -m unittest discover -s tests          # the whole suite (529 tests, about 15 s)
+python3 -m unittest discover -s tests          # the whole suite (about 1,600 tests)
 python3 tests/tools/check.py                   # the CI gates: tests, ruff, mypy, bandit, coverage
 python3 tests/tools/check.py --online deps     # OSV audit of every package in uv.lock
 python3 tests/live/smoke.py --project "<p>"    # read-only checks against YOUR tenant (signs in with auto)

@@ -23,6 +23,9 @@ dependencies = [
 # back to a `ruby -ryaml` one-liner to convert YAML to JSON. Install this extra
 # to read YAML configs (build-from-config, --file *.yaml) without ruby.
 yaml = ["PyYAML"]
+# Optional: the "Suggested changes" workbook of a model assessment
+# (skills/strategy-model-assessment/scripts/workbook.py). Everything else runs without it.
+workbook = ["openpyxl>=3.1.5"]
 
 [tool.ruff]
 # Lint only — no formatting config; do not reformat this repo.

@@ -29,6 +29,7 @@ except ImportError:
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 _PLATFORM = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, os.pardir, "strategy-platform", "scripts"))
 sys.path.insert(0, _PLATFORM)   # shared core: sign-in, API client, MCP
+import plain_output  # noqa: E402
 from _client import add_auth_args  # noqa: E402  (tolerates absent requests)
 
 
@@ -446,6 +447,7 @@ def _run_mosaic_adapter(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def main() -> int:
+    plain_output.safe()
     args = parse_args()
 
     # Still-unimplemented adapters → honest error with workaround.

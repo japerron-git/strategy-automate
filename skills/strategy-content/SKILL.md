@@ -71,6 +71,12 @@ $API call getDependentSubscriptions -p objectId=<id> -p type=report             
 
 Page `createSearch` results with `searchObjectList` in the same session. Run this before any delete, move or overwrite.
 
+What each search shows for a Mosaic model (live, 2026-12-23):
+- **Agents show only with `usesRecursive=true`:** they reach the model through their AI data collection. The quick search, a direct search and `getDependentCount` list the collection and the dashboards, not the agents.
+- **Ontologies show in none of them.** Check the project's committed ontology separately (`strategy-ai`).
+- **Not covered:** connector, SQL and BI-tool users, other projects, and objects this account can't see. Ask the owner.
+- **A failed or cut-short search means "unknown", not "no dependents".** Compare the rows you paged with `totalItems`.
+
 ### 3. Folders, copy, move, rename, certify, delete
 
 ```bash

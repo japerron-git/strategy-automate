@@ -35,7 +35,7 @@ User task → which branch?
      → skills/strategy-validation/SKILL.md
 3a. Assessing an existing model with business questions (fitness, gaps, what to fix)?
      → skills/strategy-model-assessment/SKILL.md (findings + change plan)
-     → skills/build-mosaic-model/SKILL.md → skills/strategy-validation/SKILL.md
+     → the same skill records the decisions, plans the changes and re-tests each phase (its job table)
 4. Legacy (classic) → Mosaic migration?
      → memory/reference_strategy_legacy_to_mosaic_mining.md (start-here hub)
      → skills/strategy-data-modeling/SKILL.md → skills/build-mosaic-model/SKILL.md
@@ -57,7 +57,7 @@ User task → which branch?
    - `skills/strategy-data-modeling/SKILL.md` — the modeling-planning layer: declare business process, grain, attributes, facts, metrics, relationships, hierarchies, time semantics, and validation before build / migration / review work.
    - `skills/build-mosaic-model/SKILL.md` — the `build-mosaic-model` skill (discovery + build + ACL + security filter + publish + post-build edits).
    - `skills/strategy-validation/SKILL.md` — paired-query data-correctness validation against any reference source; Test Center comparisons.
-   - `skills/strategy-model-assessment/SKILL.md` — planning-layer review of an existing model against live data: sourced domain research, a graded question bank (levels 1-5) run through MCP, findings and an ordered change plan handed to build and validation.
+   - `skills/strategy-model-assessment/SKILL.md` — planning-layer review of an existing model against live data: sourced domain research, a graded question bank (levels 1-5) run through MCP, findings and an ordered change plan; then the user's decisions, one apply command per phase, and the re-test.
    - `skills/strategy-admin/SKILL.md` — users, groups, security roles, privileges, SCIM, tenants, license, server and project settings.
    - `skills/strategy-distribution/SKILL.md` — subscriptions, schedules, events, contacts, history list, scheduled model refresh.
    - `skills/strategy-content/SKILL.md` — reports, dashboards, documents, objects, folders, search, certification, cubes, datasets, Library.
@@ -99,7 +99,8 @@ For Mosaic work, distinguish the entry path:
 - `skills/strategy-data-modeling/SKILL.md` — modeling-planning layer for grain, dimensions, metrics, relationships, hierarchies, and validation design.
 - `skills/strategy-automation/SKILL.md` — NLQ router.
 - `skills/strategy-validation/SKILL.md` — data-correctness validator.
-- `skills/strategy-model-assessment/` — question-driven model assessment: SKILL.md, `scripts/assess_model.py` (scope, relationships, lookups, run, grade, plan, check), `examples/`.
+- `skills/strategy-model-assessment/` — question-driven model assessment: SKILL.md (which job), `references/` (assess, review, verify, blind test), `scripts/assess_model.py` (scope, relationships, lookups, run, grade, plan, check), `decisions.py` and `workbook.py` (the user's decisions), `apply_plan.py` (applies a plan, run by the user), `examples/`.
+- `.agents/skills/` — one pointer per skill, for tools that find skills by themselves.
 - `skills/strategy-dashboard/` — dashboard authoring: `scripts/dashboard.py` (profile / check / build), the `sdc` builder package, the browser client, one catalog per visualization under `references/`, example specs.
 - `skills/create-unstructured-data/` — unstructured-data (nugget) creation for AI grounding: PPTX→Markdown extractor + multipart upload/status scripts.
 - `tests/` — hermetic unit tests (`python3 -m unittest discover -s tests`); run in CI.
@@ -139,4 +140,4 @@ The memory writes say "MCP" — don't hunt for a server-id prefix. If your tool 
 
 All harnesses follow the same contract: read this file, load `memory/MEMORY.md` on demand, invoke `skills/strategy-platform/scripts/strategy_api.py`, `skills/build-mosaic-model/scripts/build_mosaic.py` and their siblings via whatever shell/tool-call mechanism is available. Harness-specific notes live in the root shim for that harness (`CLAUDE.md`, `CODEX.md`, `GEMINI.md`, `GROK.md`, `OLLAMA.md`, `CURSOR.md`) — one file per harness, maintained there only. Any harness without a shim needs no configuration: read this file plus the memory index and follow the routing.
 
-Note for skill-aware harnesses (Claude Code included): the `SKILL.md` files here are read on demand via the routing above — they are NOT auto-discovered project skills unless you link them under `.claude/skills/` or install them as a plugin. Prefer a symlink to a copy: a copied `SKILL.md` (and any scripts copied with it) goes stale when this repo changes.
+Note for skill-aware harnesses: `.agents/skills/` holds one small pointer per skill, with the skill's own name and description, for the tools that look for skills there (Codex, Cursor and Gemini CLI, among others). A pointer leads to `skills/<name>/SKILL.md`; the instructions live only there. Change a skill's description in both places (`tests/test_skill_pointers.py` compares them). Claude Code doesn't look in that folder: it reads the `SKILL.md` files on demand via the routing above, unless you link them under your own `.claude/skills/`, which is never committed. Prefer a link to a copy: a copied `SKILL.md` (and any scripts copied with it) goes stale when this repo changes.

@@ -508,7 +508,7 @@ class _LoopbackHandler(http.server.BaseHTTPRequestHandler):
         if path == "/" and self.server.page is not None:
             return self._reply(200, self.server.page, "text/html; charset=utf-8",
                                {"Content-Security-Policy": self.server.csp, "X-Frame-Options": "DENY"})
-        if path == "/oauth/callback" and self.server.page is None:
+        if path in ("/", "/oauth/callback") and self.server.page is None:
             params = {k: v[0] for k, v in urllib.parse.parse_qs(query).items()}
             if not hmac.compare_digest(params.get("state", ""), self.server.state):
                 return self._reply(400, b"This sign-in link is stale. Start the sign-in again.")
@@ -1149,6 +1149,8 @@ def _end_cached(base: str, account: str) -> bool:
 
 
 def main(argv: list[str] | None = None) -> int:
+    import plain_output      # beside this file; only the command line needs it
+    plain_output.safe()
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--base", default="", help="Library URL (env MSTR_BASE)")
     sub = ap.add_subparsers(dest="cmd", required=True)

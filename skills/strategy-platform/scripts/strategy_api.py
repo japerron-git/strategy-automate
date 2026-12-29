@@ -34,6 +34,7 @@ import urllib.parse
 from typing import Any
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import plain_output  # noqa: E402
 import strategy_auth as sa  # noqa: E402
 
 try:
@@ -634,6 +635,7 @@ def coverage_markdown(rows: list[dict], totals: dict, spec: dict) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
+    plain_output.safe()
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--base", default="", help="Library URL (env MSTR_BASE)")
     sub = ap.add_subparsers(dest="cmd", required=True)

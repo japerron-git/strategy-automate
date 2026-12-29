@@ -29,6 +29,7 @@ strategy-automation (this skill — classify)
   │           └─► strategy-validation (verify)
   ├─► skills/build-mosaic-model/SKILL.md directly     ← post-build edits on known-good plans; classic schema objects; datasources
   ├─► strategy-validation directly                    ← data-correctness checks, Test Center comparisons
+  ├─► strategy-model-assessment ← how good is this model, what to fix, plan the approved changes, re-test a phase
   ├─► strategy-admin         ← users, groups, security roles, privileges, SCIM, tenants, license, settings
   ├─► strategy-distribution  ← subscriptions, schedules, events, contacts, history list
   ├─► strategy-content       ← reports, dashboards, documents, objects, folders, search, cubes, datasets, Library
@@ -68,6 +69,7 @@ strategy-automation (this skill — classify)
 - **AI/Agent/Bot:** `skills/strategy-ai/SKILL.md`; background `reference_strategy_ai_agents.md`. The documented agent API is `/api/questions`; v2 bot management is internal in the spec.
 - **Unstructured data / document upload for AI grounding:** route to `skills/create-unstructured-data/SKILL.md` — converts PPTX decks to Markdown (stdlib extractor) and creates nuggets via `POST /api/nuggets?type=unstructuredData` with status polling; also documents the delete path (`DELETE /api/objects/{id}?type=90`).
 - **Validation/testing:** read `reference_strategy_validation_workflows.md`; do not run live write tests until the user signs off on the numbered workflows and cleanup behavior.
+- **Assessing a live model ("how good is this model", "what should we fix", "plan the approved changes", "I applied phase 2", "blind test"):** route to `skills/strategy-model-assessment/SKILL.md`. It asks the model business questions, records the user's decisions, writes a plan the user applies phase by phase, and re-tests it.
 - **Data-correctness validation (post-build, pre-ship):** route through `skills/strategy-validation/SKILL.md` and `reference_strategy_data_validation.md` (covers both the design-time 10-check suite and the runnable 5-query paired-query suite). Reference can be another Mosaic model, legacy/classic report, flat file, direct warehouse SQL, or a saved REST fixture — NOT Mosaic-to-Mosaic only. Required after every build per `feedback_mosaic_ship_bar.md` checklist item 8.
 - **Drop-in ERDs, dictionaries, rosters, or legacy update briefs:** read `reference_strategy_intake_patterns.md`, normalize files to supported JSON/YAML/CSV/DBML/Mermaid/SQL formats, then resolve IDs before writing.
 - **Any REST operation no skill wraps:** use the spec-validated tool (checks parameters and body, fills project / changeset / `Prefer` headers, gates writes behind `--yes`):

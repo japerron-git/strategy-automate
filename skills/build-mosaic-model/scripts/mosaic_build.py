@@ -20,7 +20,9 @@ import re
 import sys
 import time
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "strategy-platform", "scripts"))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import plain_output  # noqa: E402
 import mosaic_apply as ma  # noqa: E402
 import mosaic_live as live  # noqa: E402
 import mosaic_plan as mp  # noqa: E402
@@ -340,6 +342,7 @@ def cmd_fix(args) -> int:
 
 
 def main() -> int:
+    plain_output.safe()
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     b = sub.add_parser("build")

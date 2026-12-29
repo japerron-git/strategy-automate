@@ -114,6 +114,9 @@ class MSTR(BaseMSTR):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._memo: dict[tuple, Any] = {}
+        # lineage searches that failed or were cut short: their rows are not all there is, and an empty answer
+        # does not mean "nothing found"
+        self.search_problems: list[str] = []
 
     def _memoized(self, key: tuple, fetch: Any) -> Any:
         if key not in self._memo:
@@ -140,7 +143,14 @@ class MSTR(BaseMSTR):
         if target_type is not None:
             params["type"] = target_type
         resp = self.try_request("GET", "/api/searches/results", params=params)
-        return items_from_payload(response_json(resp)) if resp is not None else []
+        if resp is None:
+            self.search_problems.append(f"quick search for what uses {object_id} ({type_label(target_type)}) failed")
+            return []
+        rows = items_from_payload(response_json(resp))
+        if len(rows) >= limit:
+            self.search_problems.append(f"quick search for what uses {object_id} ({type_label(target_type)}) "
+                                        f"stopped at its limit of {limit}")
+        return rows
 
     def metadata_search(self, params: dict[str, Any], limit: int = 200,
                         max_rows: int = 5000) -> list[dict[str, Any]]:
@@ -150,11 +160,20 @@ class MSTR(BaseMSTR):
     def _metadata_search(self, params: dict[str, Any], limit: int, max_rows: int) -> list[dict[str, Any]]:
         """POST /api/metadataSearches/results starts a search and answers {id, totalItems};
         GET /api/metadataSearches/results?searchId=&offset=&limit= pages through it."""
+        what = "metadata search " + ", ".join(
+            f"{k}={type_label(v) if k == 'type' else v}" for k, v in params.items() if not k.endswith("Recursive"))
         resp = self.try_request("POST", "/api/metadataSearches/results", params=params, json={})
         payload = response_json(resp) if resp is not None else None
+        if payload is None:
+            self.search_problems.append(f"{what} failed")
+            return []
         if not isinstance(payload, dict) or not payload.get("id"):
-            return items_from_payload(payload) if payload is not None else []
-        total = min(int(payload.get("totalItems") or 0), max_rows)
+            listed = items_from_payload(payload)
+            if not listed and isinstance(payload, dict):   # neither a search id nor rows
+                self.search_problems.append(f"{what} gave no usable answer")
+            return listed
+        found = int(payload.get("totalItems") or 0)
+        total = min(found, max_rows)
         rows: list[dict[str, Any]] = []
         while len(rows) < total:
             page = self.try_request("GET", "/api/metadataSearches/results", params={
@@ -163,6 +182,8 @@ class MSTR(BaseMSTR):
             if not items:
                 break
             rows.extend(items)
+        if len(rows) < found:
+            self.search_problems.append(f"{what} returned {len(rows)} of {found}")
         return rows
 
     def read_model_object(self, object_id: str, obj_type: int) -> dict[str, Any] | None:
@@ -274,6 +295,9 @@ def search_dependencies(m: MSTR, seed: dict[str, Any], target_types: list[int], 
 
 
 def search_dependents(m: MSTR, seed: dict[str, Any], target_types: list[int], recursive: bool = True) -> list[dict[str, Any]]:
+    """What uses the seed. A search that failed or was cut short is named in m.search_problems, also when the quick
+    search below then finds something: that one misses what uses the seed through another object. Neither search
+    lists a project's ontology."""
     if not seed.get("id") or not seed.get("type"):
         return []
     out = []
@@ -469,7 +493,7 @@ def collect_tables_for_object(m: MSTR, obj: dict[str, Any], state: MineState, re
             state.add_table(table, 3, f"{reason}; model definition")
 
 
-def summarize(state: MineState, args: argparse.Namespace) -> dict[str, Any]:
+def summarize(state: MineState, args: argparse.Namespace, search_problems: list[str] | None = None) -> dict[str, Any]:
     semantic_by_type: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for obj in state.objects.values():
         semantic_by_type[obj["typeName"]].append(obj)
@@ -501,6 +525,9 @@ def summarize(state: MineState, args: argparse.Namespace) -> dict[str, Any]:
             ],
         },
         "warnings": state.warnings,
+        # lists above are incomplete when any lineage search failed: "not listed" is then not "not used"
+        "complete": not search_problems,
+        **({"searchProblems": search_problems} if search_problems else {}),
     }
 
 
@@ -549,7 +576,7 @@ def main(argv: list[str] | None = None) -> int:
             args.project_id = project["id"]
 
         state = mine_top_down(m, seeds, args) if args.mode == "top-down" else mine_reverse(m, seeds, args)
-        output = summarize(state, args)
+        output = summarize(state, args, m.search_problems)
         text = json.dumps(output, indent=2)
         if args.out:
             with private_open(args.out, encoding="utf-8") as f:

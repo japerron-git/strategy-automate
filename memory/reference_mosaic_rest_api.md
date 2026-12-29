@@ -98,5 +98,5 @@ See `reference_mosaic_modeling_concepts.md` for full body shapes. Endpoints:
 - **Relationships must live in a separate changeset after tables/attributes commit** — the objects referenced must already exist in metadata.
 
 ## Model-level operations added in the 2026 spec (listed 2026-10-01, not yet exercised)
-- `POST /api/model/dataModels/{id}/export` → the model as YAML (`ms-YamlModel`); `POST …/restore` (multipart YAML file) restores a definition inside a changeset — commit it; `POST …/saveAs` (`ms-DataModelSaveAsRequest`) copies the model. First documented export/import path for Mosaic models; try before building another clone-and-remap script.
+- `POST /api/model/dataModels/{id}/export` → the model as YAML (`ms-YamlModel`); `POST …/restore` (multipart YAML file) restores a definition inside a changeset — commit it, on a copy first: a restored model could not be published (`reference_mosaic_yaml_osi_dbt_interop.md`); `POST …/saveAs` (`ms-DataModelSaveAsRequest`) copies the model. First documented export/import path for Mosaic models; try before building another clone-and-remap script.
 - `GET …/externalDataModels/{externalId}/objects?showDefinition=` → the objects a composed model imported from one base model.
