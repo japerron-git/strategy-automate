@@ -577,6 +577,8 @@ class PhaseRun:
     def record(self, s: Step, status: str, why: str = "") -> None:
         self.results["steps"][str(s.n)] = {"finding": s.raw.get("finding"), "kind": s.kind, "what": describe(s), "status": status,
                                            "at": clock(), **({"why": why} if why else {})}
+        if status in DONE or status == "started":      # the model changed: comparisons from here on have to look again
+            self.results["compared"] = [n for n in self.results.get("compared") or [] if n < s.n]
         self.log.event(f"step {s.n}: {status}{': ' + why if why else ''}")
         self.save()
 
@@ -770,8 +772,11 @@ class PhaseRun:
                     for x in lines[:40] + ([f"... {len(lines) - 40} more lines in the log"] if len(lines) > 40 else []):
                         self.log.screen("     " + x)
                 self.approve([s])
-        if s.raw.get("guard_after"):
+        # one that passed is not made again on a rerun: later steps have changed the model since, as planned
+        if s.raw.get("guard_after") and s.n not in (self.results.get("compared") or []):
             self.exports(s.raw["guard_after"], s)
+            self.results.setdefault("compared", []).append(s.n)
+            self.save()
 
     def by_hand(self, s: Step) -> None:
         text = s.raw["manual"]

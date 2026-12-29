@@ -24,6 +24,7 @@ SCRIPTS = os.path.join(ROOT, "skills", "strategy-model-assessment", "scripts")
 sys.path.insert(0, SCRIPTS)
 
 import apply_core as core
+import test_table_replacement as trt
 import apply_plan as cli
 import assess_model as am
 import object_ids
@@ -391,6 +392,68 @@ class StructureTests(ApplyCase):
         exports = [c[c.index("--out") + 1].rsplit("/", 1)[1] for c in self.model.calls if c[0] == "export-model"]
         self.assertEqual(exports.count("before_phase3.json"), 1)
         self.assertEqual(self.model.writes, ["merge region (1)", "wire"])
+
+
+class ReplacedTableTests(ApplyCase):
+    """A column type, then a table replaced by hand: each comparison looks only at what came before it, also on a rerun."""
+
+    def setUp(self):
+        super().setUp()
+        self.now = trt.BEFORE
+        head = {"information": {"name": "Store Sales", "objectId": MID}, "metrics": []}
+        self.model.export = lambda: {"model": {**self.now["model"], **head}}
+        self.made = self.plan(
+            finding("F1", [{"kind": "change_column_type", "args": {"column": "AMOUNT", "type": "double"}}], "data_type"),
+            finding("F2", [{"kind": "add_lookup_table", "args": {
+                "csv": "status_map_2.csv", "key_attribute": "Status", "extends_table": "status_map.csv",
+                "keep_columns": ["STATUS", "status_group"], "columns": ["STATUS", "status_group"]}}], "lookup"))
+        with open(os.path.join(self.root, "status_map_2.csv"), "w", encoding="utf-8") as f:
+            f.write("STATUS,status_group\nA,Open\n")
+
+    def diffs(self):
+        return [c[c.index("--after") + 1].rsplit("/", 1)[1] for c in self.model.calls if c[0] == "relationship-diff"]
+
+    def in_studio(self, doc):
+        def ask(q):
+            self.asked.append(q.kind)
+            if q.kind == "manual":
+                self.now = doc
+            return "y"
+        ph = core.phase_of(self.made, 2)
+        self.assertEqual(core.install(self.made, ph, self.root, self.root), [])
+        log = core.Log(core.bundle_of(self.made, self.root), 2, self.screen.append)
+        run = core.PhaseRun(self.made, 2, root=self.root, ask=ask, log=log, run=self.model)
+        try:
+            run.run_all("Store Sales")
+            return ""
+        except core.Stop as e:
+            return e.text
+        finally:
+            log.close()
+
+    def test_it_stops_until_the_replacement_is_whole_and_then_goes_on(self):
+        half = trt.changed(trt.DONE, lambda m: m["tables"].append(trt.table(trt.OLD, "STATUS", "status_group")))
+        self.assertIn("comparing the model with the one before failed around step 2", self.in_studio(half))
+        self.assertIn("the old table 'status_map.csv' is still in the model", self.text())
+        self.now = trt.changed(trt.DONE, lambda m: m["hierarchy"].update(relationships=[]))
+        self.assertIn("around step 2", self.in_studio(None))
+        self.assertIn("STOP: 1 relationship(s) lost: status group -> status", self.text())
+        self.now = trt.DONE
+        self.assertEqual(self.in_studio(None), "")
+        self.assertEqual(self.asked.count("manual"), 1)
+        self.assertEqual(self.diffs().count("after_types_main.json"), 1)      # passed once; the replacement came after it
+        self.assertEqual([c[0] for c in self.model.calls].count("publish"), 1)
+
+    def test_a_step_done_later_is_compared_again(self):
+        os.makedirs(core.bundle_of(self.made, self.root))
+        run = core.PhaseRun(self.made, 2, root=self.root, ask=lambda q: "y", log=core.Log(
+            core.bundle_of(self.made, self.root), 2, self.screen.append), run=self.model)
+        self.addCleanup(run.log.close)
+        run.results["compared"] = [1, 2]
+        run.record(run.steps[1], "skipped", "not done by hand")
+        self.assertEqual(run.results["compared"], [1, 2])
+        run.record(run.steps[1], "applied", "by hand")
+        self.assertEqual(run.results["compared"], [1])
 
 
 class RefusalTests(ApplyCase):

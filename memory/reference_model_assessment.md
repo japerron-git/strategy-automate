@@ -416,7 +416,10 @@ Resolved:
   were exactly those added to both display lists (set in the UI); the build already sets displays
   through the same PATCH. Running it on a form already shown changes nothing.
 - *Reloading a table:* no API replaces a model's file table in place (Push Data upload sessions are for
-  datasets; publish reloads from the existing source), so the reload stays manual. The phase script
+  datasets; publish reloads from the existing source), so the reload stays manual. In Studio it is a replacement: add the
+  new file as a table, map its columns to the attributes that read the old one, delete the old table, whose own
+  relationships go with it. Told only to "add the CSV as a new table", a user ended with both tables and a second attribute,
+  and nothing noticed (live 2026-12-29): `relationship-diff --replaced <table>` stops on that. The phase script
   exports the model before and after it (a lookup reload or the phase-1 source rebuild) and runs
   `relationship-diff`, which stops the script when a
   relationship was lost and lists the actions that restore it, or when one changed type
