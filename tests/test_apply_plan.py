@@ -523,11 +523,26 @@ class SkippedAndDoneLaterTests(ApplyCase):
         self.assertEqual(self.go("s"), "")
         self.assertEqual(self.go("y", "whole"), "", self.text())
         self.assertEqual((self.exported("before_phase2_reload.json"), self.exported("before_phase2.json")), (2, 1))
-        self.assertIn("The model changed since step 1 was skipped", self.text())
+        self.assertIn("Step 1 was skipped and the model has changed since", self.text())
+        self.assertNotIn("nothing in its place", self.text())               # skipped: that it is still there is no news
+
+    def test_work_begun_in_studio_before_the_rerun_is_seen(self):
+        self.assertEqual(self.go("s"), "")
+        self.replaced = "half"                                              # done first, then the same command
+        self.assertIn("around step 1", self.go("y"))
+        self.assertIn("the old table 'status_map.csv' is still in the model", self.text())
+        self.replaced = "whole"
+        self.assertEqual(self.go("y"), "", self.text())
+
+    def test_a_run_cut_off_after_the_skip_is_caught_up_on(self):
+        with mock.patch.object(core.PhaseRun, "save_for_skipped"):          # the window was closed before that
+            self.assertEqual(self.go("s"), "")
+        self.assertEqual(self.go("y", "whole"), "", self.text())
+        self.assertEqual(self.exported("before_phase2_reload.json"), 2)
 
     def test_skipped_twice_and_done_the_third_time(self):
         self.assertEqual([self.go("s"), self.go("s"), self.go("y", "whole")], ["", "", ""], self.text())
-        self.assertEqual((self.exported("before_phase2_reload.json"), self.exported("before_phase2.json")), (3, 1))
+        self.assertEqual((self.exported("before_phase2_reload.json"), self.exported("before_phase2.json")), (2, 1))
 
     def test_a_relationship_a_later_step_lost_still_stops_the_phase(self):
         self.loses = True

@@ -217,7 +217,8 @@ def spec_lines(step: Step, files: dict[str, Any]) -> list[str]:
             bits = [f"'{it.get('current_name') or it.get('object_type')}'" + (f" -> '{it['new_name']}'" if it.get("new_name") else "")]
             if it.get("description") is not None:
                 text = str(it["description"])
-                bits.append(("adds to the description: " if it.get("append") else "description: ") + (text[:100].rstrip() + "..." if len(text) > 103 else text))
+                bits.append(f"adds to the description: {text}" if it.get("append") else
+                            "description: " + (text[:100].rstrip() + "..." if len(text) > 103 else text))
             out.append(", ".join(bits))
         for r in spec.get("relationships") or []:
             was = f"{r['retype_from']} to " if r.get("retype_from") else ""
@@ -579,6 +580,9 @@ class PhaseRun:
                                            "at": clock(), **({"why": why} if why else {})}
         if status in DONE or status == "started":      # the model changed: comparisons from here on have to look again
             self.results["compared"] = [n for n in self.results.get("compared") or [] if n < s.n]
+            for e in self.results["steps"].values():
+                if e.get("untouched"):
+                    e["behind"] = True      # what was saved before that step is behind the model now
         self.log.event(f"step {s.n}: {status}{': ' + why if why else ''}")
         self.save()
 
@@ -640,7 +644,9 @@ class PhaseRun:
             what = "Saving the model as it is" if argv[2] == "export-model" else "Comparing the model with the one before"
             self.log.say(f"{what} (read only) ...")
             code, out = self.command(argv, loud=False)
-            found = told(out)
+            # a table step that was skipped: that nothing changed is no news
+            found = [x for x in told(out) if not (assess_model.TABLE_UNTOUCHED in x and any(
+                self.status(e) == "skipped" and e.kind == "add_lookup_table" for e in self.steps))]
             for x in found:
                 self.log.say("   " + x)
             where = f" around step {s.n}" if s else ""
@@ -766,18 +772,30 @@ class PhaseRun:
         return [g for g in s.raw.get("guard_before") or [] if _flag(list(g.get("argv") or []), "--out") in mine
                 and not re.search(r"before_phase\d+\.json$", _flag(list(g.get("argv") or []), "--out"))]
 
-    def look_again(self, s: Step) -> None:
-        """A step skipped at first and asked for now: the steps after it have changed the model, as planned, so its own
-        comparison needs the model as it is now. Once only: what is done by hand from here on has to show in it."""
-        entry = self.results["steps"].get(str(s.n)) or {}
-        if entry.get("status") != "skipped" or not entry.get("untouched"):
-            return
-        mine = self.own_exports(s)
-        if mine:
-            self.log.say(f"The model changed since step {s.n} was skipped: it is saved again, to compare this step alone.")
+    def save_for_skipped(self) -> None:
+        """Before this run ends: a skipped step's own comparison needs the model as the other steps left it, when they are done and
+        before anyone does the step in Studio. Only its own export is taken again, never the phase's."""
+        for s in self.steps:
+            entry = self.results["steps"].get(str(s.n)) or {}
+            mine = self.own_exports(s) if entry.get("status") == "skipped" and entry.get("behind") else []
+            if not mine:
+                continue
+            self.log.say(f"Step {s.n} was skipped and the model has changed since. For when you do it later:")
             self.exports(mine, s)
-        del self.results["steps"][str(s.n)]
-        self.results["compared"] = [n for n in self.results.get("compared") or [] if n != s.n]      # skipped again: look again
+            entry.pop("behind")
+            self.save()
+
+    def ask_again(self, s: Step) -> None:
+        """A step skipped in an earlier run and asked for now: whatever is answered, it is compared again."""
+        entry = self.results["steps"].get(str(s.n)) or {}
+        if entry.get("status") != "skipped":
+            return
+        if entry.pop("behind", None):      # the earlier run was cut off before it could do this
+            self.log.say(f"The model has changed since step {s.n} was skipped, so it is saved again. If you did the step in Studio "
+                         f"already, only the comparison at the end of the phase covers it.")
+            self.exports(self.own_exports(s), s)
+        entry.pop("untouched", None)
+        self.results["compared"] = [n for n in self.results.get("compared") or [] if n != s.n]
         self.save()
 
     def alone(self, s: Step) -> None:
@@ -787,7 +805,7 @@ class PhaseRun:
             guards.append(s.n)
             self.save()
         elif s.raw.get("guard_before"):
-            self.look_again(s)
+            self.ask_again(s)
         if self.status(s) not in DONE and not self.held_back(s):
             self.log.say()
             for r in s.raw.get("risks") or []:
@@ -884,11 +902,19 @@ class PhaseRun:
             self.log.say(f"Phase {self.ph['phase']} changes nothing in the model.")
             return
         self.begin(model_name)
-        for g in group_steps(self.steps):
-            if g[0].alone:
-                self.alone(g[0])
-            else:
-                self.group(g)
+        try:
+            for g in group_steps(self.steps):
+                if g[0].alone:
+                    self.alone(g[0])
+                else:
+                    self.group(g)
+        except Stop:
+            try:
+                self.save_for_skipped()
+            except Stop as e:       # what stopped the phase is what the user has to read; a rerun saves it then
+                self.log.event(f"Not saved for a skipped step: {e.text}")
+            raise
+        self.save_for_skipped()
         if any(self.status(s) in DONE for s in self.steps):
             self.after()
         else:

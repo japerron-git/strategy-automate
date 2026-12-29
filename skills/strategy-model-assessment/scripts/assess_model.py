@@ -5518,6 +5518,9 @@ def reload_facts(export: dict | None, table: str) -> dict[str, Any] | None:
                                 if str((a.get("attributeLookupTable") or {}).get("objectId") or "") == tid)}
 
 
+TABLE_UNTOUCHED = "the same table is there and nothing in its place"
+
+
 def replaced_table(before: dict, after: dict, name: str) -> dict[str, Any]:
     """Whether another table took the place of a model's table, whole: every attribute form and fact metric that read the old
     one reads the other, no second object was made for them, the old one is deleted. The other table can come from a file or a
@@ -5537,7 +5540,7 @@ def replaced_table(before: dict, after: dict, name: str) -> dict[str, Any]:
     out: dict[str, Any] = {"table": was[old]["name"], "by": [now[i]["name"] for i in heirs], "problems": []}
     if not heirs:
         if old in now:
-            out["unclear"] = "the same table is there and nothing in its place: only its values can show whether its data was replaced"
+            out["unclear"] = f"{TABLE_UNTOUCHED}: only its values can show whether its data was replaced"
         else:
             out["problems"].append(f"'{was[old]['name']}' is gone and nothing reads another table in its place")
         return out
