@@ -32,6 +32,7 @@ import urllib.parse
 from typing import Any, Iterable, Iterator
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import plain_output  # noqa: E402
 import strategy_auth as sa  # noqa: E402
 
 try:
@@ -396,6 +397,7 @@ def tool_text(result: dict) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
+    plain_output.safe()
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--base", default="", help="Library URL used to find the MCP server (env MSTR_BASE)")
     ap.add_argument("--mcp-url", default=os.environ.get("MSTR_MCP_URL", ""), help="MCP endpoint (env MSTR_MCP_URL)")

@@ -35,7 +35,9 @@ import time
 import zlib
 from typing import Any
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "strategy-platform", "scripts"))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import plain_output  # noqa: E402
 import decisions  # noqa: E402
 from assess_model import CATEGORY_PHASE, PHASED_KINDS, PHASES as PHASE_NAMES  # noqa: E402
 from decisions import STATUS_TO_DECISION, load as _load, save as _save  # noqa: E402
@@ -942,6 +944,7 @@ def extract(workbook: str, folder: str) -> dict[str, Any]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    plain_output.safe()
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     sp = sub.add_parser("build", help="write the workbook from the assessment folder")

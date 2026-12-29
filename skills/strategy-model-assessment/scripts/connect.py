@@ -25,6 +25,7 @@ from typing import Any
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import apply_core  # noqa: E402
 import assess_model  # noqa: E402
+import plain_output  # noqa: E402
 from strategy_mcp import REFUSED  # noqa: E402  (assess_model puts its folder on the path)
 
 DATA_MODEL = "779"          # object subtype of a Mosaic data model
@@ -124,6 +125,7 @@ def advice(rest: dict, connector: dict, project: str, model: str, export: str) -
 
 
 def main(argv: list[str] | None = None) -> int:
+    plain_output.safe()
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--project", required=True)
     ap.add_argument("--model", required=True)

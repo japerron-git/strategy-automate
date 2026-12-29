@@ -30,6 +30,7 @@ from typing import Any
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import apply_core as core  # noqa: E402
 import assess_model  # noqa: E402
+import plain_output  # noqa: E402
 import object_ids  # noqa: E402
 
 
@@ -222,6 +223,7 @@ def check_terminal() -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    plain_output.safe()
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     for cmd, text in (("show", "the order of the steps and the questions (no sign-in)"),

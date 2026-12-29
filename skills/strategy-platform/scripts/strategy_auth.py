@@ -1149,6 +1149,8 @@ def _end_cached(base: str, account: str) -> bool:
 
 
 def main(argv: list[str] | None = None) -> int:
+    import plain_output      # beside this file; only the command line needs it
+    plain_output.safe()
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--base", default="", help="Library URL (env MSTR_BASE)")
     sub = ap.add_subparsers(dest="cmd", required=True)

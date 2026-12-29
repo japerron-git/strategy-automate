@@ -9910,7 +9910,7 @@ def expand_argv_file(argv: list[str]) -> list[str]:
 
 
 def main():
-    plain_output.enable()   # run from a generated PowerShell script: one ASCII stream (see plain_output.py)
+    plain_output.enable()   # output that no code page can break (see plain_output.py)
     argv = expand_argv_file(sys.argv[1:])
     args = build_parser().parse_args(argv)
     if any(a.split("=", 1)[0] in _SECRET_FLAGS for a in argv):

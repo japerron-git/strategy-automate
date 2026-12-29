@@ -10257,11 +10257,8 @@ def _bank_metrics(args: argparse.Namespace) -> list[str]:
 
 
 def main(argv: list[str] | None = None, runner_factory: Callable[[argparse.Namespace], Runner] | None = None) -> int:
-    if os.environ.get("MOSAIC_PLAIN_OUTPUT") == "1":   # run from a generated PowerShell script
-        sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, os.pardir,
-                                        "strategy-platform", "scripts"))
-        import plain_output
-        plain_output.enable()
+    import plain_output      # strategy-platform/scripts, on the path since the top of this file
+    plain_output.enable()
     args = build_parser().parse_args(argv)
 
     def log(msg: str) -> None:

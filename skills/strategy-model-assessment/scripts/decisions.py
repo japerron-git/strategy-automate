@@ -25,6 +25,7 @@ from typing import Any, Iterable
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import assess_model  # noqa: E402  (phases, and which findings block them)
+import plain_output  # noqa: E402
 
 DECISIONS = {"approve": "approved", "decline": "declined", "modify": "modified"}
 STATUS_TO_DECISION = {"approved": "Approve", "declined": "Decline", "modified": "Modify"}
@@ -175,6 +176,7 @@ def show(folder: str) -> dict[str, Any]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    plain_output.safe()
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     sp = sub.add_parser("show", help="findings, decisions and the phases still waiting")

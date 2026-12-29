@@ -27,7 +27,9 @@ import sys
 import time
 import traceback
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "strategy-platform", "scripts"))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import plain_output  # noqa: E402
 import build_mosaic as bm  # noqa: E402
 import mosaic_apply as ma  # noqa: E402
 import mosaic_build as mb  # noqa: E402
@@ -230,6 +232,7 @@ def cmd_gate(args) -> int:
 
 
 def main() -> int:
+    plain_output.safe()
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run")
