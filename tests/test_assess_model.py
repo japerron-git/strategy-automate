@@ -1376,10 +1376,10 @@ class SourceChangeAndLookupStepTests(unittest.TestCase):
     def test_lookup_steps_make_filtered_columns_attributes(self):
         text = am.lookup_steps({"csv": "period.csv", "key_attribute": "snapshot month",
                                 "new_attributes": ["latest period flag", "year"], "new_forms": ["month name"]})
-        self.assertIn("Create 'latest period flag', 'year' as attributes of their own (not forms)", text)
-        self.assertIn("Add 'month name' as forms of 'snapshot month'", text)
+        self.assertIn("New attributes of their own (not forms), each related to 'snapshot month': latest period flag, year", text)
+        self.assertIn("New forms of 'snapshot month' (shown only, never filtered on): month name", text)
         self.assertIn("EXISTING attribute 'snapshot month'", text)
-        self.assertIn("as attributes of their own if any metric will filter on them",
+        self.assertIn("attributes of their own if a metric will filter on them",
                       am.lookup_steps({"csv": "c.csv", "key_attribute": "k"}))
 
     def test_plan_rejects_a_filter_on_a_column_added_as_a_form(self):
@@ -1522,7 +1522,7 @@ class SourceChangeAndLookupStepTests(unittest.TestCase):
         self.assertEqual([w for w in plan["warnings"] if "display column" in w],
                          ["F1: 'status description' looks like a display column; list it under new_forms unless a "
                           "metric will filter on it"])
-        self.assertIn("sources are in separate files that are not loaded", plan["phases"][0]["steps"][0]["manual"])
+        self.assertIn("Its sources are in a separate file. Don't load that one.", plan["phases"][0]["steps"][0]["manual"])
 
     def test_plan_cli_writes_spec_files(self):
         d = tempfile.mkdtemp(prefix="assess-plan-")
@@ -1602,13 +1602,14 @@ class SourceChangeAndLookupStepTests(unittest.TestCase):
         self.assertEqual([st["kind"] for st in steps], ["change_column_type", "add_lookup_table", "change_column_type"])
         merged = steps[1]
         self.assertEqual((merged["finding"], merged["title"]), ("F2, F3", "Add 3 lookup tables"))
-        self.assertIn("(1) ignore/apply/model/lookups/status_lookup.csv: map key column 'status' to the existing attribute 'status'; "
-                      "attributes: status group; forms: status description.",
-                      merged["manual"])
-        self.assertIn("(2) ignore/apply/model/lookups/region_lookup.csv: map key column 'region' to the existing attribute 'region'; "
-                      "forms: region name; key column typed like 'region'.",
-                      merged["manual"])
-        self.assertIn("set by the commands right after this step", merged["manual"])
+        status, region, _ = merged["manual"].split("\n\n")[:3]                 # one block each, its details in it
+        for block, parts in ((status, ("Table 1 of 3.", "lookups/status_lookup.csv", "status -> the EXISTING attribute 'status'",
+                                       "status group", "(shown only, never filtered on): status description",
+                                       "the commands right after this step set the key's")),
+                             (region, ("Table 2 of 3.", "lookups/region_lookup.csv", "region -> the EXISTING attribute 'region'",
+                                       "region name", "the key column like 'region'"))):
+            for part in parts:
+                self.assertIn(part, block)
         self.assertEqual(merged["risks"], ["map to the existing attribute"])
         self.assertEqual(steps[2]["apply"]["argv"][-5:], ["--table", "status_lookup", "--set", "status", "text"])
 
@@ -2834,7 +2835,7 @@ class ExistingTableTests(unittest.TestCase):
         self.assertTrue(any("drops ['late flag']" in p for p in plan(["status code", "status code description"])["problems"]))
         ok = plan(["status code", "late flag", "status code description"])
         self.assertEqual(ok["problems"], [])
-        self.assertIn("takes the place of 'status_map.csv'", json.dumps(ok))
+        self.assertIn("Replace the table 'status_map.csv'", json.dumps(ok))
 
 
 class RelationshipErrorTests(unittest.TestCase):

@@ -249,6 +249,8 @@ def _token_request(http: Any, meta: dict, client: dict, form: dict) -> dict:
 
 def login(http: Any, meta: dict, cfg: sa.AuthConfig) -> dict:
     """Browser sign-in; returns the token response (also stored when the store allows)."""
+    if sa.no_browser_here():
+        raise McpError(sa.NO_BROWSER)
     verifier, challenge = sa.pkce_pair()
     state = secrets.token_urlsafe(24)
     for redirect_uri in _redirects(cfg):

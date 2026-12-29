@@ -5795,8 +5795,9 @@ def cmd_create_compound_metric(m: MSTR, args):
         description = description or (cur.get("information") or {}).get("description") or ""
         if fmt_values is None:
             fmt_values = (cur.get("format") or {}).get("values")
+    name = (existing[0].get("name") if existing else None) or args.name      # a rewrite in place never changes its capitals
     join = getattr(args, "join", None) or ""
-    body = compound_metric_body(args.name, tree, description=description, join=join, fmt_values=fmt_values)
+    body = compound_metric_body(name, tree, description=description, join=join, fmt_values=fmt_values)
     method, path = ("PUT", f"{mp}/metrics/{target_id}") if target_id else ("POST", f"{mp}/metrics")
     warnings = compound_constant_warnings(args.formula)
     if getattr(args, "dry_run", False):
@@ -7940,7 +7941,8 @@ DESCRIPTION_LIMIT = 250   # characters, Strategy's limit for a description
 
 
 def rename_describe_items(spec: dict | list) -> list[dict]:
-    """{"items": [{object_type, current_name, new_name?, description?}]} (or the list itself) -> checked items."""
+    """{"items": [{object_type, current_name, new_name?, description?, append?}]} (or the list itself) -> checked items.
+    `append`: true adds the description's text to what the object already says, instead of replacing it."""
     items = spec.get("items") if isinstance(spec, dict) else spec
     out = []
     for it in items or []:
@@ -7961,23 +7963,36 @@ def rename_describe_items(spec: dict | list) -> list[dict]:
             die(f"{it['current_name']}: description is {len(str(desc))} characters (max {DESCRIPTION_LIMIT})")
         if not (it.get("new_name") or desc is not None):
             die(f"{it['current_name']}: give new_name, description or both")
+        if it.get("append") and (kind == "model" or not str(desc or "").strip()):
+            die(f"{it.get('current_name') or 'model'}: append needs a description, of an attribute or a metric")
         out.append({"object_type": kind, "current_name": str(it.get("current_name") or "model"),
-                    "new_name": it.get("new_name") or None, "description": desc})
+                    "new_name": it.get("new_name") or None, "description": desc, **({"append": True} if it.get("append") else {})})
     if not out:
         die("no items")
     return out
 
 
-def _form_description_updates(o: dict, desc: str) -> tuple[list[dict] | None, list[str]]:
+def _with_sentences(text: str, more: list[str]) -> str:
+    """`text` with each addition after it, but one it already holds (whatever the spacing): a rerun adds nothing."""
+    for add in more:
+        if " ".join(add.split()).casefold() not in " ".join(text.split()).casefold():
+            text = f"{text.rstrip()}{'' if not text.strip() or text.rstrip()[-1] in '.!?:;' else '.'} {add.strip()}".strip()
+    return text
+
+
+def _form_description_updates(o: dict, desc: str, add: list[str] | None = None) -> tuple[list[dict] | None, list[str]]:
     """An attribute's forms can carry their own description, and the connector's SHOW COLUMNS shows a form's text
     in place of the attribute's (seen 2026-12-01: 9 of 10 described attributes kept their key form's older text).
     -> (the full forms list with each such form's description replaced, or None when no form has other text;
-    the forms changed)."""
+    the forms changed). With `add`, a form keeps its own text and gets the additions after it."""
     forms = o.get("forms") or []
-    changed = [f for f in forms if str(f.get("description") or "").strip() and str(f.get("description")) != desc]
+
+    def new(f: dict) -> str:
+        return desc if add is None else _with_sentences(str(f["description"]), add)
+    changed = [f for f in forms if str(f.get("description") or "").strip() and str(f.get("description")) != new(f)]
     if not changed:
         return None, []
-    return ([{**f, "description": desc} if f in changed else f for f in forms],
+    return ([{**f, "description": new(f)} if f in changed else f for f in forms],
             [str(f.get("name") or f.get("id")) for f in changed])
 
 
@@ -8078,8 +8093,10 @@ def rename_describe_writes(model: dict, mid: str, items: list[dict],
                          f"connector shows on every form")
         if it["new_name"]:
             renamed[kind][it["new_name"].casefold()] = o     # later items may use the new name
-        w = wanted.setdefault(info["objectId"], {"o": o, "kind": kind, "items": [], "name": None, "desc": None})
-        for key, val in (("name", it["new_name"]), ("desc", it["description"])):
+        w = wanted.setdefault(info["objectId"], {"o": o, "kind": kind, "items": [], "name": None, "desc": None, "add": []})
+        if it.get("append"):
+            w["add"].append(str(it["description"]))
+        for key, val in (("name", it["new_name"]), ("desc", None if it.get("append") else it["description"])):
             if val is None:
                 continue
             if w[key] is not None and str(w[key]) != str(val):
@@ -8092,18 +8109,29 @@ def rename_describe_writes(model: dict, mid: str, items: list[dict],
         kind, o = w["kind"], w["o"]
         info, names = o["information"], by_name[kind]
         name = w["name"] or info["name"]
-        desc = info.get("description", "") if w["desc"] is None else str(w["desc"])
+        desc = _with_sentences(str(info.get("description") or "") if w["desc"] is None else str(w["desc"]), w["add"])
+        if w["add"] and len(desc) > DESCRIPTION_LIMIT:
+            problems.append(f"{info['name']}: with the text added its description is {len(desc)} characters (max {DESCRIPTION_LIMIT})")
+            continue
+        said = w["desc"] is not None or bool(w["add"])
         if name.casefold() != info["name"].casefold() and name.casefold() in names \
                 and names[name.casefold()] is not o:
             problems.append(f"{info['name']}: another {kind} is already named '{name}'")
             continue
-        if described is not None and w["desc"] is not None:
+        if described is not None and said:
             described[str(info["objectId"])] = {"name": info["name"], "desc": desc}
-        forms, forms_changed = _form_description_updates(o, desc) if kind == "attribute" and w["desc"] is not None \
+        only_adds = w["add"] if w["desc"] is None else None
+        forms, forms_changed = _form_description_updates(o, desc, only_adds) if kind == "attribute" and said \
             else (None, [])
         if forms is not None:   # SHOW COLUMNS shows a form's own text in place of the attribute's: write both
             notes.append(f"attribute '{info['name']}': form(s) {', '.join(forms_changed)} carried their own description "
-                         f"(SHOW COLUMNS shows it in place of the attribute's); the new one is written to them too")
+                         f"(SHOW COLUMNS shows it in place of the attribute's); "
+                         + ("the text is added to theirs too" if only_adds else "the new one is written to them too"))
+            long = [str(f.get("name")) for f in forms if len(str(f.get("description") or "")) > DESCRIPTION_LIMIT]
+            if long:
+                problems.append(f"{info['name']}: with the text added, the description of form(s) {', '.join(long)} is over "
+                                f"{DESCRIPTION_LIMIT} characters")
+                continue
         if name == info["name"] and desc == info.get("description", "") and forms is None:
             notes.append(f"{info['name']}: unchanged")
             continue
@@ -8120,7 +8148,7 @@ def rename_describe_writes(model: dict, mid: str, items: list[dict],
             body = {"information": {"description": desc, **({"name": name} if name != info["name"] else {})}}
         if forms is not None:   # verified live 2026-12-01 (probe 10): the forms are read again with their expressions
             # as tokens when written (the PATCH refuses text-only expressions, 8004ccde), and sent whole
-            body["_form_descriptions"] = {str(f.get("id")): desc for f in o.get("forms") or []
+            body["_form_descriptions"] = {str(f.get("id")): f["description"] for f in forms
                                           if str(f.get("name") or f.get("id")) in forms_changed}
         if kind == "metric":
             body["_full_put"] = True   # a derived metric takes no PATCH: its whole body is read and PUT back

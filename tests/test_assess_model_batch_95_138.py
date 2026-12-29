@@ -235,6 +235,31 @@ class FilterThroughKeyTests(unittest.TestCase):
         self.assertNotIn("J-through-key-tickets", {f["id"] for f in applied["findings"]})   # the live filter works
         self.assertNotIn("inflated_beside_case", applied)
 
+    def test_the_count_finding_names_the_metric_and_says_so_on_the_attribute(self):
+        scope, _ = _structured()
+        key = dict(scope["undercounted_keys"][0], display="Customer ID")
+        make, tell = am.undercounted_finding(key, scope, 1)["actions"]
+        self.assertEqual(make["args"]["name"], "Distinct Customer ID Count")
+        self.assertNotIn(key["table"].casefold(), make["args"]["description"].casefold().replace("customer id", ""))   # no table
+        item = tell["args"]["items"][0]
+        self.assertEqual((item["append"], item["current_name"]), (True, "customer"))
+        self.assertIn("Distinct Customer ID Count", item["description"])
+        next(a for a in scope["attributes"] if a["name"] == key["attribute"])["description"] = "x" * 190
+        short = am.undercounted_finding(key, scope, 1)["actions"][1]["args"]["items"][0]["description"]
+        self.assertEqual(short, "Count it with Distinct Customer ID Count.")
+        plain = am.undercounted_finding({**key, "display": None, "attribute": "order id"}, scope, 1)
+        self.assertEqual(plain["actions"][0]["args"]["name"], "Distinct Order ID Count")
+
+    def test_the_plan_refuses_a_sentence_that_makes_a_description_too_long(self):
+        scope, _ = _structured()
+        f = {**am.undercounted_finding(scope["undercounted_keys"][0], scope, 1), "status": "approved"}
+        export = _export()
+        for size, ok in ((60, True), (200, False)):
+            for a in export["model"]["attributes"]:
+                a["information"].update(objectId=a["information"]["name"], description="x" * size)
+            plan = am.build_plan({"version": 1, "findings": [f]}, model_id="M", scope=scope, export=export)
+            self.assertEqual(not [p for p in plan["problems"] if "whole new description" in p], ok, plan["problems"])
+
     def test_the_count_finding_plans(self):
         scope, _ = _structured()
         f = am.undercounted_finding(scope["undercounted_keys"][0], scope, 1)

@@ -237,6 +237,13 @@ It works in any tool that can read files and run commands. The method is in [`sk
 
 4. **Verify.** Say "I applied phase 1". It asks the same questions again and marks each finding verified or failed.
 
+Smaller jobs, when you don't need all of that. Ask for them in the same way:
+
+- **Health check:** "health check the <model> model in <project>". One command, no AI, about three minutes. It finds what is broken in the structure and the data: joins, filters, keys, blanks, types. It can't tell whether a metric means what its name says, so it doesn't replace an assessment.
+- **Regression:** "did anything break?". Asks an assessed model's questions again and lists the answers that got worse.
+- **Add metrics:** "add the metrics my team needs". Up to ten at a time, each for questions you name, with what it adds to the description every AI session reads.
+- **Names and descriptions:** "clean up the names and descriptions". Changes nothing else.
+
 You need the model's name and project, the model **certified** (the connector shows no others), and the sign-in from step 1 of the setup, made before you start the AI tool. The first thing it runs is `connect.py`, which checks this and may open your browser: click **Allow**. A session that has only the Mosaic connector can assess too, at one call per query (replay mode). Save a copy of the model before you apply anything. Everything it writes about your model stays under `ignore/`, which git never commits.
 
 ### Inspect every Mosaic model in a project

@@ -84,6 +84,11 @@ Tenant requirements: CORS must allow the page origin (`http://127.0.0.1:8753`) w
   session saved 552 min earlier was reused until the server refused it (HTTP 401), then the browser was asked once,
   so the cache works there; the earlier "browser every step" runs fit an explicit sso method.
 - `auto` never falls through to a browser sign-in where nobody can answer it (`CI`, `MSTR_NO_BROWSER=1`, Linux without a display) — it fails fast naming `MSTR_API_TOKEN` / `MSTR_USER` + `MSTR_PASSWORD`. `MSTR_LOGIN_MODE=4096` with the token in `MSTR_USER` still works.
+- In a cloud session of an AI tool (`CLAUDE_CODE_REMOTE=true`, or `MSTR_NO_BROWSER=1` set by hand) an explicit `sso` and the MCP
+  sign-in stop at once too: a page opened there reaches nobody. What needs no browser is still tried (a cached session or token,
+  an API token, a password).
+- The file store takes a lock around each save: `flock`, or on Windows a lock on the first byte of `secrets.json.lock`. Without
+  it, two commands that saved at once could lose an entry (seen on Windows, where the lock did nothing until 2026-12-29).
 - The file secret store (no Keychain / libsecret) is locked across read-modify-write, so parallel commands don't drop each other's entries.
 
 ## Library OAuth2 authorization server (Strategy ONE, Managed Cloud Enterprise)

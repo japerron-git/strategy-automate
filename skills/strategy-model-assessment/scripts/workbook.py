@@ -275,7 +275,7 @@ def _action_label(kind: str, args: dict) -> str:
             bits = [f"'{cur}' -> '{it['new_name']}'" if it.get("new_name") else f"'{cur}'"]
             if it.get("description") is not None:
                 d = str(it["description"])
-                bits.append("description: " + (d[:80].rstrip() + "…" if len(d) > 80 else d))
+                bits.append(("adds to the description: " if it.get("append") else "description: ") + (d[:80].rstrip() + "…" if len(d) > 80 else d))
             bits += [_carrier_text(c) for c in (it["carrier"] if isinstance(it.get("carrier"), list) else [it.get("carrier")])
                      if isinstance(c, dict)]
             lines.append(", ".join(bits))
@@ -345,8 +345,8 @@ def _summary_rows(data: dict) -> list[list[Any]]:
         ["Generated", time.strftime("%Y-%m-%d %H:%M")],
         ["Made with", "strategy-automate engine " + described(engine_commit())],
         ["Assessed with", _made_with({"engine_commit": meta.get("repo_commit")}) or "not recorded"],
-        ["Assessment depth", "quick (smaller question bank; a first look)" if meta.get("depth") == "quick"
-         else "full"],
+        ["Assessment depth", {"quick": "quick (smaller question bank; a first look)",
+                              "health": "health check (structure and data only; no questions asked)"}.get(str(meta.get("depth")), "full")],
     ]
     if meta.get("uncovered_use_cases"):
         rows.append(["Use cases not covered", "; ".join(str(u) for u in meta["uncovered_use_cases"])])

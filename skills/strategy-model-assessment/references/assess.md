@@ -140,7 +140,9 @@ Then, for every step:
   With a filter on a shared attribute, the result lists every entity the attribute's lookup has, blank where
   the filter left no data: `grade` leaves all-blank rows out.
 - Findings: attributes that reach only some facts are one `J-partial-reach` finding (describe which facts
-  each serves, or map its key on a fact it should serve). The metrics of a `dimension_tables` table are one
+  each serves, or map its key on a fact it should serve). `join-paths` reads up to six such pairs live and rates it by what
+  they show: `medium` when a fact's full total repeats in every group with no error, `high` when a metric of the model
+  combines the two facts (actual against plan), else `low`. The metrics of a `dimension_tables` table are one
   description finding per table (read per its key; next to the larger fact's metrics they repeat), unless
   one should move to a fact.
 - Reach follows the model's relationships: an attribute reaches a fact through its parents. An attribute that
@@ -240,13 +242,13 @@ without one skip this, nothing else depends on it). Ask it two or three of the d
   - `M-several-tables` (low): fact metrics reading several tables. `A-unqueryable-columns`: listed columns the
     connector can't query (a name ending in `_`).
   - `K-distinct-<key>`: a key `COUNT(DISTINCT)` counts too low. The fix is a governed count guided by a fact metric, and a
-    line in the key's description; another lookup table doesn't help.
+    line in the key's description (both are in the finding's actions; a new name goes in both); another lookup table doesn't help.
   - `J-through-key-<table>`: attributes of one fact that don't filter the other facts sharing its key. They can, when each
     is declared many to many with the key on that table. Approve it only for attributes people filter other facts by
     ("orders of the customers with a claim of type X"); groups by such an attribute overlap.
   `export_checks` also has `movable_lookups` (attributes whose lookup table Strategy picks itself: a save in Studio can move
   it) and `settings` (data mode, sampling, automatic joins): say in the findings' risks when a change depends on one.
-  A calendar filter test that passes where the export predicted otherwise is a warning: report it to the
+  A live filter test that passes on every fact the export predicted otherwise for is a warning: report it to the
   repo (a wrong prediction). Merge with `add-findings --findings findings.json --from probes.json`.
 - Date-typed metrics are read with MIN and MAX only; a Count typed as a date is an issue (set a number type).
 - Probe also filters each calendar attribute (year, quarter, month, week, day, date, period) on one value and
@@ -299,8 +301,8 @@ metrics in the SQL, and use `{{MODEL}}` for the model name. Give at least a thir
 (strongest available source).
 
 Where the model has several fact tables, always ask one ratio or gap that combines two of them (actual against plan, say) by
-an attribute that only one of the two tables holds. Its groups can repeat the other table's total with no error, which no
-check rates by its impact: if the groups add up to more than the total, that is a finding of its own.
+an attribute that only one of the two tables holds. Its groups can repeat the other table's total with no error: use the
+question as evidence for `J-partial-reach`.
 
 In every SQL you write (questions, best answers, checks), count fact rows with the anchor metric from
 `scope.json` (`COUNT(<anchor>)`, `COUNT(CASE WHEN <condition> THEN <anchor> END)`) and sum fact metrics.
@@ -433,7 +435,7 @@ Give each finding:
   `create_level_metric`, `create_weighted_average`, `delete_derived_metric`, `patch_model_object`,
   `patch_fact_metrics`, `add_lookup_table`, `change_column_type`, `source_change`, `wire_relationships`,
   `rename_describe`, `add_column_attribute`, `add_column_fact_metric`, `merge_attributes`,
-  `manual`). Args are listed in the memory note. Give `patch_fact_metrics` its spec inline (`args.metrics`) and
+  `replace_table`, `manual`). Args are listed in the memory note. Give `patch_fact_metrics` its spec inline (`args.metrics`) and
   `patch_model_object` its request (`args.body`): `plan` writes the files. An `object_id` always comes with the object's
   name (`object_name`).
   - Two attributes that mean the same thing (one per table) are one `merge_attributes` (`remove`, `into`): the kept one gets

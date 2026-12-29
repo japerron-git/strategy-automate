@@ -368,7 +368,9 @@ class JoinPathTests(unittest.TestCase):
         runner = _Connector()
         out = am.check_join_paths(runner, "retail", scope)
         self.assertEqual([f["anchor"] for f in out["facts"]], ["order lines", "returned units", "floor area"])
-        self.assertFalse(any('"return reason"' in q and 'COUNT("order lines")' in q for q in runner.calls))
+        # asked at most once, to see what a total repeated in its groups looks like (repeated_totals), never per attribute
+        asked = [q for q in runner.calls if 'COUNT("order lines")' in q and re.search(r'SELECT "(return|return date|return reason)"', q)]
+        self.assertEqual(len(asked), 1)
         self.assertEqual(out["attributes"]["return reason"]["order lines"]["verdict"], "not_reached")
         ids = [f["id"] for f in out["findings"]]
         self.assertIn("J-partial-reach", ids)
