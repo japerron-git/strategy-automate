@@ -1,4 +1,4 @@
-"""A file that takes the place of a model's table, by hand in Studio: the instruction names what the new table takes over, and
+"""A table that takes the place of another in a model, by hand in Studio: the instruction names what the new table takes over, and
 the comparison stops the phase while that is only half done. Seen live 2026-12-29: the step said "add the CSV as a new table",
 the old table and a second attribute stayed, and the phase ended as done."""
 import os as _os
@@ -89,9 +89,38 @@ class ReplacedTableTests(unittest.TestCase):
             m["attributes"].append(attribute("A8", "Status Group (1)", "status_group", NEW, NEW))
         code, _, err = self.diff(changed(DONE, second), "--replaced", "status_map.csv")
         self.assertEqual(code, 1)
-        self.assertIn("attribute 'Status Group' doesn't read status_group from the new table", err)
+        self.assertIn("attribute 'Status Group' read status_group from the old table and nothing from the new one", err)
         self.assertIn("delete 'Status Group (1)'", err)
         self.assertNotIn("Status Note", err)                    # a column the old table didn't have may get an attribute
+
+    def test_a_table_whose_columns_have_other_names_passes(self):
+        other = {"objectId": "T7", "name": "DIM_STATUS"}
+
+        def from_a_source(m):
+            m["tables"][1] = table(other, "STATUS_CD", "GROUP_NM")
+            m["attributes"] = [attribute("A1", "Status", "STATUS", other, ORDERS), attribute("A2", "Status Group", "GROUP_NM", other, other)]
+            m["attributes"][0]["forms"][0]["expressions"].append({"expression": {"text": "STATUS_CD"}, "tables": [other]})
+            m["hierarchy"]["relationships"] = [link(other)]
+        code, out, err = self.diff(changed(DONE, from_a_source), "--replaced", "status_map.csv")
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(out["replaced"][0]["by"], ["DIM_STATUS"])
+
+    def test_a_table_the_model_already_had_can_take_over(self):
+        def merged(m):
+            m["tables"] = [table(ORDERS, "STATUS", "AMOUNT", "status_group")]
+            m["attributes"] = [attribute("A1", "Status", "STATUS", ORDERS, ORDERS), attribute("A2", "Status Group", "status_group", ORDERS, ORDERS)]
+            m["hierarchy"]["relationships"] = [link(ORDERS)]
+        code, out, err = self.diff(changed(DONE, merged), "--replaced", "status_map.csv")
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(out["replaced"][0]["by"], ["ORDERS"])
+
+    def test_a_fact_metric_left_on_the_old_table_stops(self):
+        def fact(on):
+            return {"information": {"objectId": "F1", "name": "Weight"}, "fact": {"expressions": [
+                {"expression": {"text": "weight"}, "tables": [on]}]}}
+        before, after = (changed(d, lambda m, on=on: m["factMetrics"].append(fact(on))) for d, on in ((BEFORE, OLD), (DONE, ORDERS)))
+        out = am.replaced_table(before, after, "status_map.csv")
+        self.assertEqual(out["problems"], ["fact metric 'Weight' read weight from the old table and nothing from the new one"])
 
     def test_a_relationship_that_went_with_the_old_table_stops(self):
         code, out, err = self.diff(changed(DONE, lambda m: m["hierarchy"].update(relationships=[])), "--replaced", "status_map.csv")
@@ -105,7 +134,7 @@ class ReplacedTableTests(unittest.TestCase):
             m["attributes"].pop(1)
         code, _, err = self.diff(changed(BEFORE, gone), "--replaced", "status_map.csv")
         self.assertEqual(code, 1)
-        self.assertIn("is gone and no new table has its columns", err)
+        self.assertIn("attribute 'Status Group' read status_group from the old table and nothing from the new one", err)
         self.assertIn("STOP: 1 attribute(s) gone", err)
 
     def test_the_same_table_without_a_new_one_is_said_not_judged(self):
@@ -142,9 +171,22 @@ class ReplacementPlanTests(unittest.TestCase):
         self.assertEqual(plan["files"]["ignore/apply/sales/specs/expected_phase_2.json"]["replaced"], ["status_map.csv"])
         self.assertEqual(step["guard_after"][1]["argv"][-2:], ["--replaced", "status_map.csv"])
 
+    def test_a_table_of_a_data_source_takes_the_place_of_one(self):
+        action = {"kind": "add_lookup_table", "args": {"key_attribute": "Status", "extends_table": "status_map.csv",
+                                                       "source_table": {"datasource": "DW", "namespace": "SALES", "table": "DIM_STATUS"}}}
+        plan = am.build_plan({"model": "Sales", "findings": [{"id": "F1", "title": "t", "category": "lookup", "status": "approved",
+                                                              "impact": "low", "effort": "small", "tests": ["Q1"],
+                                                              "actions": [action]}]}, model_id="MID", export=BEFORE)
+        self.assertEqual(plan["problems"], [])
+        (step,) = [s for p in plan["phases"] for s in p["steps"] if s["kind"] == "add_lookup_table"]
+        self.assertIsNone(step["apply"])
+        self.assertIn("table 'DIM_STATUS' (SALES, data source DW) takes the place of 'status_map.csv'", step["manual"])
+        self.assertNotRegex(step["manual"], r"(?i)\bfile\b|import settings|<the new table>")
+        self.assertEqual(step["guard_after"][1]["argv"][-2:], ["--replaced", "status_map.csv"])
+
     def test_without_an_export_it_says_what_to_look_up(self):
         _, step = self.plan()
-        self.assertIn("map STATUS, status_group to the attributes that read them from 'status_map.csv' now", step["manual"])
+        self.assertIn("map STATUS, status_group to the attributes and metrics that read them from 'status_map.csv' now", step["manual"])
 
     def test_a_table_the_model_does_not_have_is_a_problem(self):
         plan, _ = self.plan(BEFORE, extends="other.csv")

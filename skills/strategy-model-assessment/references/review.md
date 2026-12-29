@@ -126,10 +126,9 @@ the findings the user modified, writes the ordered change plan and hands the use
    check raised may carry a proposed action (a relationship to create, with its table): Approve plans it
    as is, Modify reworks it from the user's notes, Decline drops it.
    `plan` counts each phase's manual steps (`manual_steps`, and a warning): tell the user how many each phase will stop for.
-   When a phase reloads tables by hand (a source rebuild, or a file that takes the place of an existing lookup table: no API
-   does that), the apply command exports the model before and after and runs `relationship-diff`: if a relationship was lost,
-   it stops and names it; the user declares it again in Studio and runs the same command again. **Replacing a table's file** means: add the file as a new table, map its columns to the attributes
-   that read the old one, carry its relationships over, delete the old table. Plan with `--model-export`: the step then names
+   When a phase reloads tables by hand (a source rebuild, or a table that takes the place of another: no API does that), the apply command exports the model before and after and runs `relationship-diff`: if a relationship was lost,
+   it stops and names it; the user declares it again in Studio and runs the same command again. **Replacing a table** means: add the new one (from a file or a data source), map its columns to the
+   attributes and metrics that read the old one, carry its relationships over, delete the old table. Plan with `--model-export`: the step then names
    the attribute of every column and the relationships. The command stops while the old table is still there or a column got
    a second attribute; finish it in Studio and run the same command again. Phases that write attributes or relationships do the same around their steps and again after the publish from
    Studio, against what the plan expects to change: a STOP there means changes nobody planned, to bring back before going on.

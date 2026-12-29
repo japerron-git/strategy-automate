@@ -5311,21 +5311,21 @@ def _model_tables(export: dict) -> dict[str, dict[str, Any]]:
 
 
 def _table_readers(export: dict, table_id: str) -> dict[str, dict[str, Any]]:
-    """Attributes and fact metrics that read a table: object id -> {name, kind, columns: {lower case: as written}}. A formula
-    counts as a column of its own text."""
+    """Attributes and fact metrics that read a table: object id -> {name, kind, parts: {part: column as written}}. A part is a
+    form of the attribute, or the metric's fact. A formula counts as a column of its own text."""
     model = _export_model(export) or {}
     out: dict[str, dict[str, Any]] = {}
     for key, kind in (("attributes", "attribute"), ("factMetrics", "fact metric")):
         for o in model.get(key) or []:
             info = o.get("information") or {}
             sources = (o.get("forms") or []) if kind == "attribute" else [o.get("fact") or {}]
-            for e in (e for s in sources for e in s.get("expressions") or []):
-                if any(str(x.get("objectId") or x.get("name") or "") == table_id for x in e.get("tables") or []):
-                    text = str((e.get("expression") or {}).get("text") or "")
-                    col = _plain_column(text) or text
-                    row = out.setdefault(str(info.get("objectId") or info.get("name")),
-                                         {"name": str(info.get("name") or ""), "kind": kind, "columns": {}})
-                    row["columns"][col.casefold()] = col
+            for s in sources:
+                for e in s.get("expressions") or []:
+                    if any(str(x.get("objectId") or x.get("name") or "") == table_id for x in e.get("tables") or []):
+                        text = str((e.get("expression") or {}).get("text") or "")
+                        row = out.setdefault(str(info.get("objectId") or info.get("name")),
+                                             {"name": str(info.get("name") or ""), "kind": kind, "parts": {}})
+                        row["parts"][str(s.get("name") or s.get("id") or "").casefold()] = _plain_column(text) or text
     return out
 
 
@@ -5338,7 +5338,7 @@ def _find_table(export: dict, name: str) -> str | None:
 
 
 def reload_facts(export: dict | None, table: str) -> dict[str, Any] | None:
-    """What a file has to take over from the table it replaces: which object reads each column, the relationships declared on
+    """What a table has to take over from the one it replaces: which object reads each column, the relationships declared on
     the table, and the attributes that use it as their lookup. None when the export doesn't hold the table."""
     tid = _find_table(export, table) if export else None
     if not export or tid is None:
@@ -5348,7 +5348,7 @@ def reload_facts(export: dict | None, table: str) -> dict[str, Any] | None:
     shown = {str((a.get("information") or {}).get("name") or "").lower(): str((a.get("information") or {}).get("name") or "")
              for a in (_export_model(export) or {}).get("attributes") or []}
     return {"table": name,
-            "columns": sorted(((col, r["kind"], r["name"]) for r in readers.values() for col in r["columns"].values()),
+            "columns": sorted({(col, r["kind"], r["name"]) for r in readers.values() for col in r["parts"].values()},
                               key=lambda x: (x[0].casefold(), x[2].casefold())),
             "relationships": [{"parent": shown.get(p, p), "child": shown.get(c, c), "type": on[name.lower()]["type"]}
                               for (p, c), on in sorted(_relationship_rows(export, {}).items()) if name.lower() in on],
@@ -5357,33 +5357,37 @@ def reload_facts(export: dict | None, table: str) -> dict[str, Any] | None:
 
 
 def replaced_table(before: dict, after: dict, name: str) -> dict[str, Any]:
-    """Whether a file took the place of a model's table, whole: added as a new table, every column read by the object that read
-    it before, the old table deleted. `problems` say what is missing. A table still there with no new one beside it can't be
-    judged from the exports (its file replaced in place, or nothing done): `unclear`."""
+    """Whether another table took the place of a model's table, whole: every attribute form and fact metric that read the old
+    one reads the other, no second object was made for them, the old one is deleted. The other table can come from a file or a
+    data source, name its columns differently, or have been in the model before. `problems` say what is missing. A table that is
+    still there with nothing in its place can't be judged from the exports (its data replaced in place, or nothing done):
+    `unclear`."""
     old = _find_table(before, name)
     if old is None:
         return {"table": name, "problems": [], "unclear": "the export from before has no such table"}
     was, now = _model_tables(before), _model_tables(after)
     readers = _table_readers(before, old)
-    read = {c for r in readers.values() for c in r["columns"] if c in was[old]["columns"]}
-    fresh = [i for i, x in now.items() if i not in was and read and read & x["columns"]]
-    out: dict[str, Any] = {"table": was[old]["name"], "by": [now[i]["name"] for i in fresh], "problems": []}
-    if not fresh:
+    read = {str(c).casefold() for r in readers.values() for c in r["parts"].values()}
+    reads_now = {i: _table_readers(after, i) for i in now if i != old}
+    new = [i for i in reads_now if i not in was and (read & now[i]["columns"] or set(readers) & set(reads_now[i]))]
+    heirs = new or ([i for i in reads_now if set(readers) & set(reads_now[i])] if old not in now else [])
+    heirs.sort(key=lambda i: -len(set(readers) & set(reads_now[i])))
+    out: dict[str, Any] = {"table": was[old]["name"], "by": [now[i]["name"] for i in heirs], "problems": []}
+    if not heirs:
         if old in now:
-            out["unclear"] = "the same table is there and no new one: only its values can show whether the file was replaced"
+            out["unclear"] = "the same table is there and nothing in its place: only its values can show whether its data was replaced"
         else:
-            out["problems"].append(f"'{was[old]['name']}' is gone and no new table has its columns")
+            out["problems"].append(f"'{was[old]['name']}' is gone and nothing reads another table in its place")
         return out
-    takes = {oid: r for i in fresh for oid, r in _table_readers(after, i).items()}
     for oid, r in readers.items():
-        still = {c for i in fresh for c in (_table_readers(after, i).get(oid) or {"columns": {}})["columns"]}
-        left = [r["columns"][c] for c in sorted(set(r["columns"]) & read - still)]
+        taken = {part for i in heirs for part in (reads_now[i].get(oid) or {"parts": {}})["parts"]}
+        left = [col for part, col in sorted(r["parts"].items()) if part not in taken]
         if left:
-            out["problems"].append(f"{r['kind']} '{r['name']}' doesn't read {', '.join(left)} from the new table")
+            out["problems"].append(f"{r['kind']} '{r['name']}' read {', '.join(left)} from the old table and nothing from the new one")
     known = {str((o.get("information") or {}).get("objectId")) for k in ("attributes", "factMetrics")
              for o in (_export_model(before) or {}).get(k) or []}
-    for oid, r in takes.items():
-        again = [r["columns"][c] for c in sorted(set(r["columns"]) & read)]
+    for oid, r in ((oid, r) for i in heirs for oid, r in reads_now[i].items()):
+        again = sorted({c for c in r["parts"].values() if c.casefold() in read})
         if oid not in known and again:
             out["problems"].append(f"{r['kind']} '{r['name']}' is new and reads {', '.join(again)}, a column that already had one: "
                                    f"map the column to the old one and delete '{r['name']}'")
@@ -5397,8 +5401,8 @@ def relationship_diff(before: dict, after: dict, expected: dict | None = None) -
     with the action that restores each lost relationship. Names follow object ids, so a rename loses nothing.
 
     `expected` is what the plan meant to change (plan's specs/expected_phase_<n>.json): `merged` [{removed, into}],
-    `removed`, `retyped` and `added` [{parent, child, ...}], `lookups` [attribute], `replaced` [a table a file takes the place
-    of]. Those go under `planned`; what is left in lost, type_changed, lookup_changed and attributes_lost was not asked for.
+    `removed`, `retyped` and `added` [{parent, child, ...}], `lookups` [attribute], `replaced` [a table another one takes the
+    place of]. Those go under `planned`; what is left in lost, type_changed, lookup_changed and attributes_lost was not asked for.
     `not_applied` lists planned changes the export after doesn't show (a step skipped); `replaced` says whether each
     replacement is whole."""
     exp = expected or {}
@@ -6564,15 +6568,16 @@ def _lookup_line(a: dict, retyped: bool, bits: list[str], kept: Iterable[str] = 
 
 
 def replace_checklist(items: list[tuple[dict, bool]], export: dict | None) -> str:
-    """The manual step for files that take the place of tables the model has. Studio has no "replace the data" for a model's
-    table: the file goes in as a new table, takes over what the old one gave, and the old one is deleted. With the model export
-    it names the attribute of every column and the relationships to carry over."""
+    """The manual step for tables that take the place of tables the model has, from a file or a data source. How it
+    is done in Studio: the new table goes in beside the old one, takes over what that one gave, and the old one is deleted. With the model export it names the attribute of every column and the relationships to carry over."""
     lines = []
     for i, (a, retyped) in enumerate(items, 1):
-        old, key = str(a["extends_table"]), a.get("key_attribute") or "<key attribute>"
+        old, key, st = str(a["extends_table"]), a.get("key_attribute") or "<key attribute>", a.get("source_table")
         kept = [str(c) for c in a.get("keep_columns") or []]
         facts = reload_facts(export, old)
-        bits = [f"{a.get('csv') or '<csv file>'} takes the place of '{old}'"]
+        new = f"table '{st.get('table')}' ({st.get('namespace')}, data source {st.get('datasource')})" if isinstance(st, dict) else \
+            str(a.get("csv") or "<the new table>")
+        bits = [f"{new} takes the place of '{old}'"]
         if facts:
             bits.append("map " + ", ".join(f"{col} to the {kind} '{name}'" for col, kind, name in facts["columns"]))
             rels = [f"{x['parent']} -> {x['child']} ({x['type'].replace('_', ' ')})" for x in facts["relationships"]]
@@ -6581,15 +6586,17 @@ def replace_checklist(items: list[tuple[dict, bool]], export: dict | None) -> st
                 bits.append("the new table becomes the lookup of " + ", ".join(facts["lookup_of"]))
             kept += [col for col, _, _ in facts["columns"]]
         else:
-            bits.append(f"map {', '.join(kept)} to the attributes that read them from '{old}' now (key: '{key}'); note the "
-                        f"relationships that use '{old}' first, and have the same ones on the new table")
+            bits.append(f"map {', '.join(kept) or 'its columns'} to the attributes and metrics that read them from '{old}' now (key: "
+                        f"'{key}'); note the relationships that use '{old}' first, and have the same ones on the new table")
         lines.append(f"({i}) " + _lookup_line(a, retyped, bits, kept))
-    return ("Replace " + (f"these {len(items)} tables" if len(items) > 1 else "this table") + ", in this order: (a) add the CSV as "
-            "a new table, with the import settings shown; (b) map its columns to the EXISTING attributes named below, and delete "
-            "any attribute Studio makes for them; (c) check the relationships named below are declared on the new table; (d) "
-            "delete the old table from the model, never an attribute (the derived metrics that filter on it go with it); (e) "
-            "check the relationships once more, because deleting a table takes its own with it, and save. The sources file is not "
-            "loaded. The phase republishes once at the end. Tables: " + " ".join(lines))
+    files = any(not a.get("source_table") for a, _ in items)
+    return ("Replace " + (f"these {len(items)} tables" if len(items) > 1 else "this table") + ", in this order: (a) add the new "
+            "table to the model" + (" (a file with the import settings shown; its sources file is not loaded)" if files else "")
+            + "; (b) map its columns to the EXISTING attributes and metrics named below, and delete any Studio makes for them "
+            "(the columns are named as in the old table; the new one may call them something else); (c) check the relationships "
+            "named below are declared on the new table; (d) delete the old table from the model, never an attribute (the derived "
+            "metrics that filter on it go with it); (e) check the relationships once more, because deleting a table takes its own "
+            "with it, and save. The phase republishes once at the end. Tables: " + " ".join(lines))
 
 
 def lookups_checklist(items: list[tuple[dict, bool]], export: dict | None = None) -> str:
@@ -8747,16 +8754,20 @@ def action_commands(action: dict, model_id: str, python: str = "python3") -> dic
                                 f"{', '.join(RELATIONSHIP_TYPES)}), and type the one it should get")
         argv = base + ["wire-relationships", "--model-id", model_id, "--hints", RELATIONSHIP_HINTS]
         return {"dry_run": argv + ["--dry-run"], "apply": argv, "manual": None, "problems": problems}
-    if kind == "add_lookup_table" and a.get("source_table"):
+    def source_names() -> dict:
+        st = a.get("source_table")
+        if isinstance(st, dict) and all(st.get(k) for k in ("datasource", "namespace", "table")):
+            return st
+        problems.append(f"{kind}: args.source_table is {{datasource, namespace, table}} as the data source names "
+                        f"them (list-datasources, list-namespaces)")
+        return {}
+
+    if kind == "add_lookup_table" and a.get("source_table") and not a.get("extends_table"):
         # the table already sits in a data source: build_mosaic.py add-source-table adds it (verified live 2026-11-20)
         need("key_attribute")
-        st = a.get("source_table")
-        if not isinstance(st, dict) or not all(st.get(k) for k in ("datasource", "namespace", "table")):
-            problems.append(f"{kind}: args.source_table is {{datasource, namespace, table}} as the data source names "
-                            f"them (list-datasources, list-namespaces)")
-            st = {}
-        if a.get("new_forms") or a.get("extends_table"):
-            problems.append(f"{kind}: new_forms and extends_table aren't supported for a source_table yet; add the "
+        st = source_names()
+        if a.get("new_forms"):
+            problems.append(f"{kind}: new_forms aren't supported for a source_table yet; add the "
                             f"forms in Studio after this step")
         argv = base + ["add-source-table", "--model-id", model_id, "--instance", str(st.get("datasource", "")),
                        "--namespace", str(st.get("namespace", "")), "--table", str(st.get("table", "")),
@@ -8767,8 +8778,12 @@ def action_commands(action: dict, model_id: str, python: str = "python3") -> dic
             argv += ["--attribute", f"{name}={name}"]
         return {"dry_run": argv + ["--dry-run"], "apply": argv, "manual": None, "problems": problems}
     if kind == "add_lookup_table":
-        need("csv", "key_attribute")
-        if a.get("extends_table"):   # replacing an existing table's data: it must keep every column read from it
+        if a.get("source_table"):    # a table of a data source that takes the place of one: its columns may have other names
+            need("key_attribute")
+            source_names()
+        else:
+            need("csv", "key_attribute")
+        if a.get("extends_table") and not a.get("source_table"):   # the file must keep every column read from the old table
             keep = [str(c) for c in a.get("keep_columns") or []]
             cols = [str(c) for c in a.get("columns") or []] or _csv_header(str(a.get("csv_source") or a.get("csv") or ""), a.get("load_format"))
             if not keep:
@@ -8787,7 +8802,7 @@ def action_commands(action: dict, model_id: str, python: str = "python3") -> dic
             problems.append(f"{kind}: check-lookup failed for {a.get('csv')}: " + "; ".join(chk.get("problems") or []))
         out = {"dry_run": None, "apply": None, "manual": lookup_steps(a), "problems": problems}
         if a.get("extends_table"):
-            # no API replaces a file table's data, so it is done by hand, and that has dropped attribute relationships
+            # no API replaces a table of a model, so it is done by hand, and that has dropped attribute relationships
             # (seen live): export before and after, and stop if any was lost or the old table is still there
             slug = _slug(str(a["extends_table"]))
             before, after = f"ignore/exports/before_reload_{slug}.json", f"ignore/exports/after_reload_{slug}.json"
@@ -9564,20 +9579,22 @@ def build_plan(findings_doc: dict, *, model_id: str = "", statuses: tuple[str, .
                             continue
                         c = {**c, "manual": " ".join(f"{i}. {w.rstrip('.')}." for i, w in enumerate(work, 1))}
                 retype = None
-                from_source = kind == "add_lookup_table" and bool((action.get("args") or {}).get("source_table"))
+                largs = action.get("args") or {}      # a replacement is done by hand, wherever the new table comes from
+                from_source = kind == "add_lookup_table" and bool(largs.get("source_table")) and not largs.get("extends_table")
                 if kind == "add_lookup_table" and not from_source:   # add-source-table checks the key's type itself
-                    largs = action.get("args") or {}
                     key = str(largs.get("key_column") or largs.get("key_attribute") or "")
                     t = retyped_to.get(key.casefold()) or retyped_to.get(str(largs.get("key_attribute") or "").casefold())
                     if t:   # the fact column changes type in this plan: the lookup's key must match it to join
-                        table = os.path.splitext(os.path.basename(str(largs.get("csv") or "")))[0]
+                        st = largs.get("source_table")
+                        table = str(st.get("table")) if isinstance(st, dict) else \
+                            os.path.splitext(os.path.basename(str(largs.get("csv") or "")))[0]
                         argv = [python, BUILD_SCRIPT, "set-column-types", "--model-id", mid, "--table", table,
                                 "--set", key, t[0]] + ([t[1]] if t[1] else [])
                         retype = {"finding": f["id"], "title": f"Give the {table} key the type of '{key}'",
                                   "kind": "change_column_type", "dry_run": cmd(argv + ["--dry-run"]),
                                   "apply": cmd(argv), "manual": None,
-                                  "risks": ["Run after the lookup table is added; the table name is the CSV's, "
-                                            "matched loosely."]}
+                                  "risks": ["Run after the lookup table is added; the table name is the new "
+                                            "table's (a CSV's file name), matched loosely."]}
                 first = (f["id"], "risks") not in noted          # a finding's risks show on its first step only
                 noted.add((f["id"], "risks"))
                 if kind == "add_lookup_table" and not from_source:   # a phase's CSV lookups: one checklist step
@@ -9748,7 +9765,7 @@ def _reload_guards(python: str, mid: str, cmd: Callable, label: str, lookup_chan
     """Around a step that reloads tables by hand (a source rebuild, a lookup reload) or retypes columns: export
     the model before and after (to ignore/, never committed) and stop the script when a relationship was lost,
     and, with lookup_changes, when an attribute's lookup table changed (a reload changes lookups on purpose). `replaced`:
-    tables a file takes the place of; stops when that is only half done."""
+    tables another one takes the place of; stops when that is only half done."""
     b4, af = f"ignore/exports/before_{label}.json", f"ignore/exports/after_{label}.json"
     diff = [python, ASSESS_SCRIPT, "relationship-diff", "--before", b4, "--after", af, "--stop-on-type-change"]
     diff += [x for name in replaced for x in ("--replaced", name)]
@@ -10336,7 +10353,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--expected", help="what the plan meant to change (its specs/expected_phase_<n>.json): those changes "
                     "are listed as planned and don't stop the script")
     sp.add_argument("--replaced", action="append", default=[], metavar="TABLE",
-                    help="a table a new file takes the place of (repeatable): also exit 1 when that is only half done")
+                    help="a table another one takes the place of (repeatable): also exit 1 when that is only half done")
     sp.add_argument("--stop-on-lookup-change", action="store_true",
                     help="also exit 1 when an attribute's lookup table changed (after a type change, where none should)")
     sp.add_argument("--stop-on-type-change", action="store_true",

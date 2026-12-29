@@ -356,4 +356,4 @@ class SourceTableLookupPlanTests(unittest.TestCase):
                                                    "source_table": {"datasource": "DW", "table": "T"}}}
         problems = am.build_plan({"findings": [_f("F1", "lookup", [st])]}, model_id="MID")["problems"]
         self.assertTrue(any("{datasource, namespace, table}" in p for p in problems))
-        self.assertTrue(any("new_forms and extends_table aren't supported" in p for p in problems))
+        self.assertTrue(any("new_forms aren't supported for a source_table" in p for p in problems))
