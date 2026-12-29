@@ -103,7 +103,7 @@ python3 $S/assess_model.py grade --bank question_bank.json --results results_rou
    relationships lost), the `join-paths` comparison reports them as `L-…` findings with the action that restores each one.
 3b. **Compare reloaded tables with their files.** For each lookup table a phase added or reloaded, run
    `python3 $S/assess_model.py check-lookup --project P --lookups lookups.json --id <id> --csv
-   lookups/<file> --record` (add `--read-as "<column>=<connector name>"` for a new description form). It
+   lookups/<file> --record` (a table that took the place of another has its own name, a file the name of the file; add `--read-as "<column>=<connector name>"` for a new description form). It
    reads the table through the connector, attribute by attribute, and compares its rows with the file's: a
    shifted column or a cut value fails its finding before the question bank runs. A table that no
    suggestion in `lookups.json` names (already extended, reloaded by hand) is checked with `--table <name>

@@ -416,7 +416,10 @@ Resolved:
   were exactly those added to both display lists (set in the UI); the build already sets displays
   through the same PATCH. Running it on a form already shown changes nothing.
 - *Reloading a table:* no API replaces a model's file table in place (Push Data upload sessions are for
-  datasets; publish reloads from the existing source), so the reload stays manual. The phase script
+  datasets; publish reloads from the existing source), so the reload stays manual. In Studio it is a replacement: add the
+  new table (from a file or a data source), map its columns to the attributes and metrics that read the old one, delete
+  the old table, whose own relationships go with it. Told only to "add the CSV as a new table", a user ended with both tables and a second attribute,
+  and nothing noticed (live 2026-12-29): `relationship-diff --replaced <table>` stops on that. The phase script
   exports the model before and after it (a lookup reload or the phase-1 source rebuild) and runs
   `relationship-diff`, which stops the script when a
   relationship was lost and lists the actions that restore it, or when one changed type
@@ -1065,8 +1068,8 @@ label column is listed as an attribute that no metric filters on.
 
 `add_lookup_table` with `source_table: {datasource, namespace, table}` (a lookup the user loaded into a data
 source) runs `add-source-table` instead of joining the phase's CSV checklist: `key_attribute`, optional
-`key_column`, `new_attributes` (matched to columns by letters and digits); no `new_forms` or `extends_table`
-yet. The key's type is checked by the command, so no retype step follows.
+`key_column`, `new_attributes` (matched to columns by letters and digits); no `new_forms`
+yet. With `extends_table` it takes that table's place, a step by hand like any replacement. The key's type is checked by the command, so no retype step follows.
 `args` use the CLI option names without dashes (`source_metric`, `count_attribute`, `base_metric`,
 `attribute`, `elements`, `and` as a list of lists, `ranges` as a list of `[attribute, between, from, to]` or
 `[attribute, ge | gt | le | lt | eq, value]`, `level_rule`, `level_attribute`, `formula`,

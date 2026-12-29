@@ -2834,7 +2834,7 @@ class ExistingTableTests(unittest.TestCase):
         self.assertTrue(any("drops ['late flag']" in p for p in plan(["status code", "status code description"])["problems"]))
         ok = plan(["status code", "late flag", "status code description"])
         self.assertEqual(ok["problems"], [])
-        self.assertIn("REPLACES the data of existing table 'status_map.csv'", json.dumps(ok))
+        self.assertIn("takes the place of 'status_map.csv'", json.dumps(ok))
 
 
 class RelationshipErrorTests(unittest.TestCase):
