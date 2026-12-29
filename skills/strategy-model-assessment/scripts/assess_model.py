@@ -6677,36 +6677,8 @@ def _csv_header(path: str, fmt: dict | None = None) -> list[str]:
 
 
 def lookup_steps(args: dict) -> str:
-    """Manual steps for adding a lookup table. `new_attributes` become attributes of their own (related
-    to the key attribute): anything a metric filters on, such as a flag, must be an attribute, because
-    an embedded filter targets attributes, not forms. `new_forms` become forms of the key attribute
-    (descriptions, labels)."""
-    key = args.get("key_attribute") or "<key attribute>"
-    attrs = list(args.get("new_attributes") or [])
-    forms = list(args.get("new_forms") or [])
-    if args.get("extends_table"):
-        return replace_checklist([(args, False)], None)
-    steps = [f"Add {args.get('csv') or '<csv file>'} to the model as a new table.",
-             f"Map its key column to the EXISTING attribute '{key}' — keep the attribute; deleting or replacing it "
-             f"deletes the derived metrics that filter on it."]
-    if attrs:
-        steps.append(f"Create {', '.join(repr(a) for a in attrs)} as attributes of their own (not forms), each "
-                     f"related to '{key}', with business names and descriptions: metrics filter on them, and an "
-                     f"embedded filter can target an attribute but not a form.")
-    if forms:
-        steps.append(f"Add {', '.join(repr(f) for f in forms)} as forms of '{key}' (display only, never filtered on).")
-    if not attrs and not forms:
-        steps.append(f"Add the new columns: as attributes of their own if any metric will filter on them, "
-                     f"otherwise as forms of '{key}'.")
-    steps += [f"Give the CSV's key column the same type as '{key}' (codes such as 01 stay text; set-column-types "
-              f"can change it after the table is added).",
-              f"Check that '{key}' uses the new table as its lookup (auto-detection may keep the fact table).",
-              "Load the file as it is, with the table's own import settings (separator, quote character, header, "
-              "encoding)" + (f": {_format_text(args['load_format'])}" if args.get("load_format") else "") +
-              ". check-lookup has confirmed it splits into the table's columns; its sources are in a separate file "
-              "that is not loaded.",
-              "The phase republishes once at the end; then re-run the questions that depend on this lookup."]
-    return " ".join(f"{i}. {t}" for i, t in enumerate(steps, 1))
+    """The step by hand for one table, without what only the whole plan knows (the export, the types it changes)."""
+    return lookups_checklist([(args, False)])
 
 
 def _format_text(fmt: dict) -> str:
@@ -6715,80 +6687,98 @@ def _format_text(fmt: dict) -> str:
     return f"separator {sep}, {q}, {'a' if fmt.get('header', True) else 'no'} header row, {fmt.get('encoding')}"
 
 
-def _lookup_line(a: dict, retyped: bool, bits: list[str], kept: Iterable[str] = ()) -> str:
-    """What one table of a checklist needs besides its first words: new columns, the key's type, the load format."""
+def _file_or_table(a: dict) -> str:
+    st = a.get("source_table")
+    if isinstance(st, dict):
+        return f"'{st.get('table')}' ({st.get('namespace')}, data source {st.get('datasource')})"
+    return str(a.get("csv") or "<csv file>")
+
+
+def _load_lines(a: dict, retyped: bool, types: str) -> list[str]:
+    """What matters at the moment the new table is loaded: how the file is read, and the types of its columns."""
+    out = []
+    if a.get("load_format"):
+        out.append(f"Import settings: {_format_text(a['load_format'])}.")
+    out.append("Column types: the commands right after this step set the key's." if retyped else types)
+    if not a.get("source_table") and not a.get("any_table"):
+        out.append("Its sources are in a separate file. Don't load that one.")
+    return out
+
+
+def _new_columns(a: dict, kept: Iterable[str] = ()) -> list[str]:
+    """New columns: attributes of their own where a metric may filter on them (an embedded filter can target an attribute, not a
+    form), forms of the key where they are only shown."""
     key, old = a.get("key_attribute") or "<key attribute>", {str(c).casefold() for c in kept}
     attrs, forms = ([str(x) for x in a.get(k) or [] if str(x).casefold() not in old] for k in ("new_attributes", "new_forms"))
+    out = []
     if attrs:
-        bits.append(("new " if a.get("extends_table") else "") + "attributes: " + ", ".join(attrs))
+        out.append(f"New attributes of their own (not forms), each related to '{key}': {', '.join(attrs)}")
     if forms:
-        bits.append(("new " if a.get("extends_table") else "") + "forms: " + ", ".join(forms))
+        out.append(f"New forms of '{key}' (shown only, never filtered on): {', '.join(forms)}")
     if not attrs and not forms and not a.get("extends_table"):
-        bits.append("new columns: attributes if a metric filters on them, otherwise forms")
-    if not retyped:
-        bits.append("columns typed as in the old table" if a.get("any_table") else f"key column typed like '{key}'")
-    if a.get("load_format"):
-        bits.append(f"load with {_format_text(a['load_format'])}")
-    return "; ".join(bits) + "."
+        out.append(f"The other columns: attributes of their own if a metric will filter on them, otherwise forms of '{key}'")
+    return out
 
 
-def replace_checklist(items: list[tuple[dict, bool]], export: dict | None) -> str:
-    """The manual step for tables that take the place of tables the model has, from a file or a data source. How it
-    is done in Studio: the new table goes in beside the old one, takes over what that one gave, and the old one is deleted. With the model export it names the attribute of every column and the relationships to carry over."""
-    lines = []
-    for i, (a, retyped) in enumerate(items, 1):
-        old, key, st = str(a["extends_table"]), a.get("key_attribute") or "<key attribute>", a.get("source_table")
-        kept = [str(c) for c in a.get("keep_columns") or []]
-        facts = reload_facts(export, old)
-        new = f"table '{st.get('table')}' ({st.get('namespace')}, data source {st.get('datasource')})" if isinstance(st, dict) else \
-            str(a.get("csv") or "<the new table>")
-        bits = [f"{new} takes the place of '{old}'"]
-        if facts:
-            bits.append("map " + ", ".join(f"{col} to the {kind} '{name}'" for col, kind, name in facts["columns"]))
-            rels = [f"{x['parent']} -> {x['child']} ({x['type'].replace('_', ' ')})" for x in facts["relationships"]]
-            bits.append("relationships to have on the new table: " + (", ".join(rels) if rels else "none"))
-            if facts["lookup_of"]:
-                bits.append("the new table becomes the lookup of " + ", ".join(facts["lookup_of"]))
-            kept += [col for col, _, _ in facts["columns"]]
-        else:
-            bits.append(f"map {', '.join(kept) or 'its columns'} to the attributes and metrics that read them from '{old}' now (key: "
-                        f"'{key}'); note the relationships that use '{old}' first, and have the same ones on the new table")
-        lines.append(f"({i}) " + _lookup_line(a, retyped, bits, kept))
-    files = any(not a.get("source_table") for a, _ in items)
-    shown, lookup = any(a.get("load_format") for a, _ in items), any(not a.get("any_table") for a, _ in items)
-    return ("Replace " + (f"these {len(items)} tables" if len(items) > 1 else "this table") + ", in this order: (a) add the new "
-            "table to the model" + ((" (a file with the import settings shown" if shown else " (a file")
-                                    + ("; its sources file is not loaded)" if lookup else ")") if files else "")
-            + "; (b) map its columns to the EXISTING attributes and metrics named below, and delete any Studio makes for them "
-            "(the columns are named as in the old table; the new one may call them something else); (c) check the relationships "
-            "named below are declared on the new table; (d) delete the old table from the model, never an attribute (the derived "
-            "metrics that filter on it go with it); (e) check the relationships once more, because deleting a table takes its own "
-            "with it, and save. The phase republishes once at the end. Tables: " + " ".join(lines))
+def _listed(title: str, steps: list[tuple[str, list[str]]]) -> str:
+    """A step by hand as it is read in a terminal: a title, then one lettered line per thing to do with its details under it."""
+    out = [title]
+    for letter, (text, details) in zip("abcdefghij", steps):
+        out += [f"  {letter}. {text}", *(f"     {x}" for x in details)]
+    return "\n".join(out)
+
+
+def _add_block(a: dict, retyped: bool, title: str) -> str:
+    key = a.get("key_attribute") or "<key attribute>"
+    column = a.get("key_column") or key
+    return _listed(title, [
+        (f"Add the new table: {_file_or_table(a)}", _load_lines(a, retyped, f"Column types: the key column like '{key}' "
+                                                                            f"(codes such as 01 stay text).")),
+        ("Map its columns:", [f"{column} -> the EXISTING attribute '{key}'", *_new_columns(a),
+                              f"Keep '{key}': deleting or replacing it deletes the metrics that filter on it."]),
+        (f"Check that '{key}' uses the new table as its lookup (Studio may have kept the fact table), and save.", [])])
+
+
+def _replace_block(a: dict, retyped: bool, title: str, export: dict | None) -> str:
+    """How a table takes the place of another in Studio: the new one goes in beside the old one, takes over what that one gave, and
+    the old one is deleted. With the model export it names what reads each column and the relationships to carry over."""
+    old, key = str(a["extends_table"]), a.get("key_attribute")
+    kept = [str(c) for c in a.get("keep_columns") or []]
+    facts = reload_facts(export, old)
+    if facts:
+        kept += [col for col, _, _ in facts["columns"]]
+        maps = [f"{col} -> {kind} '{name}'" for col, kind, name in facts["columns"]]
+        rels = [f"{x['parent']} -> {x['child']} ({x['type'].replace('_', ' ')})" for x in facts["relationships"]]
+        carry = ("Check that these relationships are declared on the new table:", rels) if rels else None
+        lookups = [(f"Check that the new table is the lookup of: {', '.join(facts['lookup_of'])}", [])] if facts["lookup_of"] else []
+    else:
+        maps = [f"{', '.join(kept) or 'Its columns'} -> the attributes and metrics that read them from '{old}' now"
+                + (f" (key: '{key}')" if key else "")]
+        carry = (f"Note the relationships that use '{old}', and declare the same ones on the new table.", [])
+        lookups = []
+    named = ["The columns are named as in the old table; the new one may call them something else."] if a.get("source_table") else []
+    after = "Check the relationships once more (deleting a table takes its own with it), and save." if carry else "Save."
+    return _listed(title, [
+        (f"Add the new table: {_file_or_table(a)}", _load_lines(a, retyped, "Column types: as in the old table.")),
+        ("Map its columns to what reads the old table now:", [*maps, *_new_columns(a, kept), *named,
+         "Studio may make new attributes or metrics for the mapped columns: delete those."]),
+        *([carry] if carry else []), *lookups,
+        (f"Delete the old table, '{old}', from the model. Never delete an attribute the model had before: the metrics that filter on it go with it.", []),
+        (after, [])])
 
 
 def lookups_checklist(items: list[tuple[dict, bool]], export: dict | None = None) -> str:
-    """One manual step for every lookup table of a phase: shared instructions once, then one line per table.
-    `items` is [(add_lookup_table args, key retyped by a command after this step)]."""
-    replaced = [x for x in items if x[0].get("extends_table")]
-    items = [x for x in items if not x[0].get("extends_table")]
-    if not items:
-        return replace_checklist(replaced, export)
-    lines = []
-    for i, (a, retyped) in enumerate(items, 1):
-        key = a.get("key_attribute") or "<key attribute>"
-        lines.append(f"({i}) " + _lookup_line(a, retyped, [
-            f"{a.get('csv') or '<csv file>'}: map key column '{a.get('key_column') or key}' to the existing attribute '{key}'"]))
-    head = (f"{'Add these ' + str(len(items)) + ' lookup tables, each the same way' if len(items) > 1 else 'Add this lookup table'}"
-            f": add the CSV as a new table; map its key column to the EXISTING attribute given for it below (keep "
-            f"that attribute: deleting or replacing it deletes the derived metrics that filter on it); create the "
-            f"listed attributes "
-            f"as attributes of their own, related to the key, since metrics filter on them; add the listed forms as "
-            f"forms of the key (display only); check the key attribute uses the new table as its lookup "
-            f"(auto-detection may keep the fact table); load each file with its table's import settings (shown per "
-            f"table); sources are in separate files that are not loaded."
-            + (" Key types that must change are set by the commands right after this step." if any(r for _, r in items)
-               else "") + " The phase republishes once at the end.")
-    return head + " Tables: " + " ".join(lines) + (" Then: " + replace_checklist(replaced, export) if replaced else "")
+    """The step by hand for a phase's tables, new ones first, one block for each: what to do, in order, with every detail where it
+    is needed. `items` is [(add_lookup_table args, key retyped by a command after this step)]."""
+    ordered = sorted(items, key=lambda x: bool(x[0].get("extends_table")))
+    blocks = []
+    for i, (a, retyped) in enumerate(ordered, 1):
+        count = f"Table {i} of {len(ordered)}. " if len(ordered) > 1 else ""
+        if a.get("extends_table"):
+            blocks.append(_replace_block(a, retyped, f"{count}Replace the table '{a['extends_table']}':", export))
+        else:
+            blocks.append(_add_block(a, retyped, f"{count}Add a lookup table for '{a.get('key_attribute') or '<key attribute>'}':"))
+    return "\n\n".join(blocks) + "\n\nDon't publish yet: the phase asks for that once, at the end."
 
 
 def split_test_steps(steps) -> tuple[list[str], list[str]]:

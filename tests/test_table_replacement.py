@@ -163,11 +163,11 @@ class ReplacementPlanTests(unittest.TestCase):
         plan, step = self.plan(BEFORE)
         self.assertEqual(plan["problems"], [])
         self.assertEqual(step["title"], "Replace 1 lookup table")
-        for part in ("STATUS to the attribute 'Status'", "status_group to the attribute 'Status Group'",
-                     "Status Group -> Status (one to many)", "delete the old table from the model", "takes the place of 'status_map.csv'",
-                     "new attributes: status_note;"):          # the column that is kept is no new attribute
+        for part in ("Replace the table 'status_map.csv'", "STATUS -> attribute 'Status'", "status_group -> attribute 'Status Group'",
+                     "Status Group -> Status (one to many)", "Delete the old table, 'status_map.csv'",
+                     "each related to 'Status': status_note\n"):          # the column that is kept is no new attribute
             self.assertIn(part, step["manual"])
-        self.assertNotIn("Add this lookup table", step["manual"])
+        self.assertNotIn("Add a lookup table", step["manual"])
         self.assertEqual(plan["files"]["ignore/apply/sales/specs/expected_phase_2.json"]["replaced"], ["status_map.csv"])
         self.assertEqual(step["guard_after"][1]["argv"][-2:], ["--replaced", "status_map.csv"])
 
@@ -180,13 +180,13 @@ class ReplacementPlanTests(unittest.TestCase):
         self.assertEqual(plan["problems"], [])
         (step,) = [s for p in plan["phases"] for s in p["steps"] if s["kind"] == "add_lookup_table"]
         self.assertIsNone(step["apply"])
-        self.assertIn("table 'DIM_STATUS' (SALES, data source DW) takes the place of 'status_map.csv'", step["manual"])
-        self.assertNotRegex(step["manual"], r"(?i)\bfile\b|import settings|<the new table>")
+        self.assertIn("Add the new table: 'DIM_STATUS' (SALES, data source DW)", step["manual"])
+        self.assertNotRegex(step["manual"], r"(?i)\bfile\b|import settings|<csv")
         self.assertEqual(step["guard_after"][1]["argv"][-2:], ["--replaced", "status_map.csv"])
 
     def test_without_an_export_it_says_what_to_look_up(self):
         _, step = self.plan()
-        self.assertIn("map STATUS, status_group to the attributes and metrics that read them from 'status_map.csv' now", step["manual"])
+        self.assertIn("STATUS, status_group -> the attributes and metrics that read them from 'status_map.csv' now", step["manual"])
 
     def test_a_table_the_model_does_not_have_is_a_problem(self):
         plan, _ = self.plan(BEFORE, extends="other.csv")
@@ -195,7 +195,7 @@ class ReplacementPlanTests(unittest.TestCase):
     def test_new_and_replaced_tables_in_one_step(self):
         _, step = self.plan(BEFORE, more=[{"csv": "lookups/region.csv", "key_attribute": "Region", "new_forms": ["region name"]}])
         self.assertEqual(step["title"], "Add 1 and replace 1 lookup tables")
-        self.assertLess(step["manual"].index("Add this lookup table"), step["manual"].index("Replace this table"))
+        self.assertLess(step["manual"].index("Add a lookup table"), step["manual"].index("Replace the table"))
         self.assertEqual(step["manual"].count("lookups/region.csv"), 1)
 
 
@@ -226,9 +226,16 @@ class AnyTableTests(unittest.TestCase):
         self.assertEqual(plan["problems"], [])
         (step,) = [s for p in plan["phases"] for s in p["steps"]]
         self.assertEqual((plan["phases"][0]["phase"], step["title"]), (1, "Replace 1 table"))
-        self.assertIn("takes the place of 'targets.csv'", step["manual"])
-        self.assertIn("STATUS to the attribute 'Status'", step["manual"])
-        self.assertIn("TARGET to the fact metric 'Target'", step["manual"])
+        self.assertEqual(step["manual"].splitlines(), [
+            "Replace the table 'targets.csv':",
+            "  a. Add the new table: ignore/apply/store-sales/lookups/targets_2.csv",
+            "     Column types: as in the old table.",
+            "  b. Map its columns to what reads the old table now:",
+            "     STATUS -> attribute 'Status'",
+            "     TARGET -> fact metric 'Target'",
+            "     Studio may make new attributes or metrics for the mapped columns: delete those.",
+            "  c. Delete the old table, 'targets.csv', from the model. Never delete an attribute the model had before: the metrics that filter on it go with it.",
+            "  d. Save.", "", "Don't publish yet: the phase asks for that once, at the end."])
         for word in ("<key", "None", "key column", "lookup", "sources file", "import settings"):
             self.assertNotIn(word, step["manual"].replace("/lookups/", "/"))       # the folder its file goes to
         self.assertTrue(any("--replaced" in g["argv"] for g in step["guard_after"]))
@@ -236,7 +243,7 @@ class AnyTableTests(unittest.TestCase):
     def test_it_can_come_from_a_data_source(self):
         plan = self.plan(source_table={"datasource": "WH", "namespace": "S", "table": "TARGETS_2027"})
         self.assertEqual(plan["problems"], [])
-        self.assertIn("table 'TARGETS_2027' (S, data source WH)", plan["phases"][0]["steps"][0]["manual"])
+        self.assertIn("'TARGETS_2027' (S, data source WH)", plan["phases"][0]["steps"][0]["manual"])
 
     def test_what_is_missing_is_a_problem(self):
         self.assertTrue(any("--model-export" in p for p in self.plan(export=False, csv="t.csv")["problems"]))

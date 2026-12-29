@@ -837,7 +837,8 @@ class PhaseRun:
         if isinstance(text, (list, tuple)):
             text = " ".join(f"{i}. {str(x).strip()}" for i, x in enumerate(text, 1) if str(x).strip())
         self.log.say(f"To do by hand - {s.label}")
-        self.log.say(f"   {text}")
+        for x in str(text).splitlines():
+            self.log.say(f"   {x}" if x.strip() else "")
         for e in self.steps:
             if e.n < s.n and self.status(e) == "skipped" and any(w in _name(text) for w in e.writes):
                 self.log.say(f"   ! It names something step {e.n} would have made, which was skipped.")
