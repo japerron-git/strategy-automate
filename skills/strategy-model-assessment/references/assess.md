@@ -140,7 +140,9 @@ Then, for every step:
   With a filter on a shared attribute, the result lists every entity the attribute's lookup has, blank where
   the filter left no data: `grade` leaves all-blank rows out.
 - Findings: attributes that reach only some facts are one `J-partial-reach` finding (describe which facts
-  each serves, or map its key on a fact it should serve). The metrics of a `dimension_tables` table are one
+  each serves, or map its key on a fact it should serve). `join-paths` reads up to six such pairs live and rates it by what
+  they show: `medium` when a fact's full total repeats in every group with no error, `high` when a metric of the model
+  combines the two facts (actual against plan), else `low`. The metrics of a `dimension_tables` table are one
   description finding per table (read per its key; next to the larger fact's metrics they repeat), unless
   one should move to a fact.
 - Reach follows the model's relationships: an attribute reaches a fact through its parents. An attribute that
@@ -246,7 +248,7 @@ without one skip this, nothing else depends on it). Ask it two or three of the d
     ("orders of the customers with a claim of type X"); groups by such an attribute overlap.
   `export_checks` also has `movable_lookups` (attributes whose lookup table Strategy picks itself: a save in Studio can move
   it) and `settings` (data mode, sampling, automatic joins): say in the findings' risks when a change depends on one.
-  A calendar filter test that passes where the export predicted otherwise is a warning: report it to the
+  A live filter test that passes on every fact the export predicted otherwise for is a warning: report it to the
   repo (a wrong prediction). Merge with `add-findings --findings findings.json --from probes.json`.
 - Date-typed metrics are read with MIN and MAX only; a Count typed as a date is an issue (set a number type).
 - Probe also filters each calendar attribute (year, quarter, month, week, day, date, period) on one value and
@@ -299,8 +301,8 @@ metrics in the SQL, and use `{{MODEL}}` for the model name. Give at least a thir
 (strongest available source).
 
 Where the model has several fact tables, always ask one ratio or gap that combines two of them (actual against plan, say) by
-an attribute that only one of the two tables holds. Its groups can repeat the other table's total with no error, which no
-check rates by its impact: if the groups add up to more than the total, that is a finding of its own.
+an attribute that only one of the two tables holds. Its groups can repeat the other table's total with no error: use the
+question as evidence for `J-partial-reach`.
 
 In every SQL you write (questions, best answers, checks), count fact rows with the anchor metric from
 `scope.json` (`COUNT(<anchor>)`, `COUNT(CASE WHEN <condition> THEN <anchor> END)`) and sum fact metrics.

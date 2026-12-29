@@ -287,11 +287,12 @@ Aggregates of fact metrics run on the fact. So:
     without the export) over one it reaches through another table, after the period-name preference. `relationships` uses that entity
     and pairs only attributes that share a fact; the period test uses the anchor fact's row id when it has one
     (one period per row: an event table), since the model-wide entity repeats across periods in any fact.
-    `probe` checks each attribute against the largest fact it reaches, groups and filters a fact's metrics only
+    `probe` checks each attribute against the largest fact it reaches, or against its own fact when it exists for only some
+    of the entities (a certificate's date: next to another fact it keeps those entities' rows, which its `notes` say once), groups and filters a fact's metrics only
     by attributes that reach it (its own period when the model's doesn't), and warns on a metric's table only
     when it describes an entity. `join-paths` uses one anchor per real fact, asks nothing scope already knows
-    not to reach, and lists the attributes that reach only some facts in one low-impact finding
-    (`J-partial-reach`).
+    not to reach, and lists the attributes that reach only some facts in one finding (`J-partial-reach`), rated by what up to
+    six queries show: the other fact's full total in every group, an error, or blanks.
   - **Writing SQL for several facts:** count each fact with its own anchor (`scope.json` `facts`); group a
     fact only by attributes that reach it; for a fact with no calendar link, use its own date: a subquery per
     row id with `date_trunc('month', MAX(<its date>)) AS m` and the fact's measures, then group the outer query

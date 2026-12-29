@@ -1750,6 +1750,23 @@ def _metric_fact_keys(name: str, mets_by: dict[str, dict], attrs_by: dict[str, d
     return keys
 
 
+def narrower_tables(scope: dict, names: list[str]) -> list[dict[str, Any]]:
+    """Attributes that exist only for some entities: they belong to facts that list fewer of the entity's keys than the
+    fullest table does. Next to another fact's metric they keep those keys' rows only, which is right and worth saying
+    once. [{table, key, keys, of, attributes}]"""
+    key = guess_entity(scope)
+    held = {str(t.get("table")): values_on(scope, key, str(t.get("table"))) or 0.0
+            for t in [*(scope.get("facts") or []), *(scope.get("dimension_tables") or [])]}
+    most = max(held.values(), default=0.0)
+    out: dict[str, dict[str, Any]] = {}
+    for n in names:
+        own = [f["table"] for f in direct_facts(scope, n)]
+        t = max(own, key=lambda x: held.get(x) or 0.0, default="")
+        if own and held.get(t) and held[t] < 0.99 * most:
+            out.setdefault(t, {"table": t, "key": key, "keys": held[t], "of": most, "attributes": []})["attributes"].append(n)
+    return list(out.values())
+
+
 def probe_objects(runner: Runner, project: str, scope: dict, *, attributes: list[str] | None = None,
                   metrics: list[str] | None = None, period: str = "", split: str = "", filter_spec: str = "",
                   where: str = "", max_values: int = PROBE_MAX_VALUES, batch: int = 6,
@@ -1871,10 +1888,18 @@ def probe_objects(runner: Runner, project: str, scope: dict, *, attributes: list
         verdict = reach_of(scope, attribute, table)
         return verdict == "reaches" or (verdict is None and not strict)
 
-    def fact_of_attribute(n: str) -> dict | None:   # the entity's own table for what it holds, else the largest reached
+    def fact_of_attribute(n: str) -> dict | None:
+        """The entity's own table for what it holds, else the largest fact it reaches, but one it belongs to: next to
+        another fact, joined through a key they share, it keeps only the keys its own fact lists (as it should)."""
         reached = reached_facts(scope, n) if multi else None
-        home = home_table(scope, n, facts_only=True) if reached else None
-        return home if home and home.get("entity_table") else reached[0] if reached else None
+        if not reached:
+            return None
+        home = home_table(scope, n, facts_only=True)
+        if home and home.get("entity_table"):
+            return home
+        own = [f for f in direct_facts(scope, n) if not f.get("anchor_reads_several_tables")
+               and any(f["table"] == x["table"] for x in reached)]
+        return reached[0] if not own or any(f["table"] == reached[0]["table"] for f in own) else own[0]
 
     own_filters: dict[str, tuple[str, str | None, str]] = {}
 
@@ -1921,6 +1946,8 @@ def probe_objects(runner: Runner, project: str, scope: dict, *, attributes: list
     later: dict[str, tuple] = {}
     unknown_reach: list[str] = []
     several: dict[str, str] = {}   # fact table -> its anchor, when that anchor reads several tables
+    # a partner that exists for some entities only drops the other facts' rows, whatever attribute stands beside it
+    partner_only_in = [f["table"] for f in direct_facts(scope, partner)] if multi and partner and narrower_tables(scope, [partner]) else []
     for n in [x for x in attributes if x in attrs_by]:
         log(f"probe attribute {n}")
         a, N = attrs_by[n], quote_ident(n)
@@ -1944,14 +1971,17 @@ def probe_objects(runner: Runner, project: str, scope: dict, *, attributes: list
             several.setdefault(fact["table"], anchor_n)
         if fact and anchor_n != anchor:
             item["anchor"] = anchor_n
-        p_ok = bool(partner) and (fact is None or fits(partner, fact["table"]))
+        p_few = bool(partner_only_in and fact and fact["table"] not in partner_only_in)
+        p_ok = bool(partner) and (fact is None or fits(partner, fact["table"])) and not p_few
         filt_n, value_n, fcond_n = (filter_for(fact["table"], anchor_n, str(fact.get("period") or "")) if fact else
                                     (filt, filt_value, fcond))
         f_ok = bool(fcond_n)
         partner_n = partner if p_ok else ""
         for label, wanted, ok in (("filtered", filt, f_ok), ("grouped with", partner, p_ok)):
             if wanted and not ok and n != wanted:
-                item.setdefault("not_asked", {})[label] = f"'{wanted}' doesn't reach {fact['table'] if fact else 'its fact'}"
+                item.setdefault("not_asked", {})[label] = (
+                    f"'{wanted}' exists only for some of the rows of {fact['table']}" if fact and p_few and wanted == partner else
+                    f"'{wanted}' doesn't reach {fact['table'] if fact else 'its fact'}")
         # Each check is one row: the connector sums and counts the groups, so a replayed reply is never a long value
         # list (item 32). The ORDER BY ... LIMIT barrier is needed: without it an outer aggregate over an
         # attribute-only GROUP BY is pushed down and misreads (COUNT(*) read 1 on one tenant and the fact's row count
@@ -2070,6 +2100,7 @@ def probe_objects(runner: Runner, project: str, scope: dict, *, attributes: list
                 it.setdefault("lost_anchor", f["anchor"])
                 warnings.append(f"attribute '{it['name']}': {it['issues'][-1]}")
 
+    narrower = narrower_tables(scope, [it["name"] for it in attr_out if it.get("shapes")]) if multi else []
     if unknown_reach:
         warnings.append(f"{len(unknown_reach)} attribute(s) have no reach in scope.json, so they were checked against the "
                         f"model's anchor '{anchor}', which may not be their fact: rows lost or repeated there can be "
@@ -2592,8 +2623,13 @@ def probe_objects(runner: Runner, project: str, scope: dict, *, attributes: list
                if multi else {}),
             **({"inflated_beside_case": inflated} if inflated else {}),
             **({"calendar_filters": calendar} if calendar else {}), "findings": findings,
+            **({"narrower_tables": narrower} if narrower else {}),
             "attributes": attr_out, "metrics": met_out, "warnings": warnings,
-            "notes": ["Each object is checked in several query shapes (alone, filtered, with a second attribute) "
+            "notes": [*(f"{len(x['attributes'])} attribute(s) of {x['table']} exist for {x['keys']:,.0f} of {x['of']:,.0f} "
+                        f"'{x['key']}' values ({', '.join(x['attributes'][:12])}{', ...' if len(x['attributes']) > 12 else ''}): "
+                        f"next to another table's metric they keep only those values' rows. That is expected, not lost rows; "
+                        f"they were checked on their own table" for x in narrower),
+                      "Each object is checked in several query shapes (alone, filtered, with a second attribute) "
                       "because the common defects only show in some of them.",
                       "Metrics are read plain, as analysts write them; the CAST variant is compared, not used.",
                       "Fact rows are counted with the anchor metric; attribute-only queries read lookups.",
@@ -4175,6 +4211,20 @@ def home_table(scope: dict, name: str, *, facts_only: bool = False) -> dict[str,
                default=None)
 
 
+def direct_facts(scope: dict, name: str) -> list[dict[str, Any]]:
+    """The facts an attribute belongs to: those that hold it, else those that hold the key its lookup joins on (through
+    further lookups when it takes more than one). Any other fact it reaches only through a key the two facts share, and
+    has rows for entities this one never lists. [] when the scope doesn't say (no model export)."""
+    facts = {str(f.get("table")).casefold(): f for f in scope.get("facts") or []}
+    tables = {a: set(ts) for a, ts in (scope.get("attribute_tables") or {}).items()}
+    seen: set[str] = set()
+    now = set(held_on(scope, name) or [])
+    while now and not now & set(facts):
+        seen |= now
+        now = {t for ts in tables.values() if ts & now for t in ts} - seen
+    return [facts[t] for t in sorted(now & set(facts), key=lambda t: (-_rows(facts[t]), t))]
+
+
 def reuse_fact_structure(scope: dict, previous: dict) -> dict[str, Any] | None:
     """A metric-only round (scope --reuse-profiles) keeps the previous round's facts, dimension tables, reach and
     entity when the same tables carry the raw metrics: no fact or attribute changed. The rows come from this
@@ -5036,6 +5086,46 @@ def filter_check(ask: Callable[[str], dict | None], model: str, name: str, typ: 
             **({"error": (fq.get("error") or "")[:300]} if not fq.get("ok") else {})}
 
 
+REPEAT_TESTS = 6   # join-paths: pairs of a fact and an attribute it isn't reached by whose groups are read (one query each)
+
+
+def combining_metrics(scope: dict, missed: Iterable[str], reached: Iterable[str]) -> list[str]:
+    """The model's own metrics that read both a fact an attribute doesn't reach and one it does (actual against plan):
+    grouped by it, one side repeats and the metric is wrong."""
+    m, r = {t.casefold() for t in missed}, {t.casefold() for t in reached}
+    tables = metric_facts(scope)
+    return [str(x["name"]) for x in scope.get("metrics") or []
+            if (ts := set(tables.get(str(x.get("name") or "").casefold()) or [])) & m and ts & r]
+
+
+def repeated_totals(ask: Callable[[str], dict | None], scope: dict, facts: list[dict], groups: dict[tuple[str, ...], list[str]],
+                    where: str = "") -> tuple[list[dict[str, Any]], int]:
+    """What a fact's metric shows when it is grouped by an attribute that doesn't reach it, read live: the fact's full
+    total in every group with no error ('repeats'), an error ('fails'), nothing ('blank'), or groups that aren't its rows
+    ('unrelated'). One attribute stands for all that reach the same facts; the pairs a metric of the model combines come
+    first. Returns the results and how many pairs were left out."""
+    attrs = {a["name"]: a for a in scope.get("attributes") or []}
+    pairs = []
+    for reached, names in groups.items():
+        usable = [n for n in names if (_distinct(attrs.get(n) or {}) or 0) >= 2]
+        for f in facts:
+            if usable and f.get("table") and f["table"] not in reached and _num(f.get("total")):
+                pairs.append({"fact": f["table"], "anchor": f["anchor"], "total": _num(f["total"]), "reaches": list(reached),
+                              "attribute": min(usable, key=lambda n: (_distinct(attrs[n]) or 0, n)),
+                              "metrics": combining_metrics(scope, [f["table"]], reached)})
+    pairs.sort(key=lambda p: (not p["metrics"], -p["total"], p["attribute"]))
+    out = []
+    for p in pairs[:REPEAT_TESTS]:
+        res = ask(join_path_sql(scope["model"], p["attribute"], p["anchor"], where))
+        if res is None:
+            continue
+        counts = [_num(r.get("n")) for r in res.get("rows") or []] if res.get("ok") else []
+        seen = ("fails" if not res.get("ok") else "blank" if not any(counts) else
+                "repeats" if len(counts) > 1 and all(c is not None and _close(c, p["total"]) for c in counts) else "unrelated")
+        out.append({**p, "seen": seen})
+    return out, max(len(pairs) - REPEAT_TESTS, 0)
+
+
 JOIN_PATHS_FILTER_SAMPLE = 8   # per fact: attributes the export predicts safe whose filter is still tested
 
 
@@ -5092,6 +5182,7 @@ def join_path_plan(scope: dict, export: dict | None, *, max_attributes: int = 30
         plan[fact["anchor"]] = per
         queries += 1   # the fact's total
     return {"facts": len(facts), "queries": queries, "plan": plan,
+            **({"repeat_tests_up_to": REPEAT_TESTS} if multi else {}),      # beyond `queries`
             **({"facts_not_tested": {t: "its anchor reads several tables, so its row count depends on the query"
                                      for t in skipped}} if skipped else {}),
             **({"reach_from_export": told} if told else {}),
@@ -5245,20 +5336,36 @@ def check_join_paths(runner: Runner | None, project: str, scope: dict, *, export
             "which, or decline if it is meant to stand alone.", round_no=round_no,
             impact="high" if none else "medium", source="join-paths",
             checks=[{"command": "join-paths", "attribute": n, "expect": "joined"}]))
+    repeats: list[dict[str, Any]] = []
     if partial:
         groups: dict[tuple[str, ...], list[str]] = {}
         for n, reached in partial.items():
             groups.setdefault(tuple(reached), []).append(n)
+
+        def ask(sql: str) -> dict | None:
+            try:
+                return parse_query_result(runner.call("query", {"project": project, "query": sql})) if runner else None
+            except PendingReply:
+                return None
+        repeats, left = repeated_totals(ask, scope, [f for f in facts if f["anchor"] in asked["plan"]], groups, where)
+        wrong = [p for p in repeats if p["seen"] == "repeats"]
+        mixed = sorted({m for p in wrong for m in p["metrics"]})
+        shown = "; ".join(f"'{p['anchor']}' by '{p['attribute']}': " + {
+            "repeats": f"every group shows its full total ({p['total']:,.0f}), with no error", "fails": "the query fails",
+            "blank": "blank", "unrelated": "groups that aren't its rows"}[p["seen"]] for p in repeats)
         findings.append(integrity_finding(
             "J-partial-reach", f"{len(partial)} attribute(s) reach only some of the {len(facts)} fact tables",
             "relationship",
             "; ".join(f"only {', '.join(k)}: {', '.join(v[:12])}{' …' if len(v) > 12 else ''}"
                       for k, v in sorted(groups.items(), key=lambda kv: (-len(kv[1]), kv[0])))
             + ". With another fact's metrics, such an attribute gives every group that fact's full total, repeats "
-              "its rows, or fails with 'too many intermediate rows'",
+              "its rows, or fails with 'too many intermediate rows'"
+            + (f". Read live: {shown}" + (f" ({left} more pairs not read)" if left else "") if shown else ". Not read live")
+            + (f". Metrics that combine the two sides, wrong in such a group: {', '.join(mixed)}" if mixed else ""),
             "Normal in a model with several facts, but analysts can't see it. Say in each attribute's description "
             "which facts it serves (or in the model description, once per group above), and map its key on a fact it "
-            "should serve but doesn't. Say which, or decline.", round_no=round_no, impact="low", source="join-paths",
+            "should serve but doesn't. Say which, or decline.", round_no=round_no,
+            impact="high" if mixed else "medium" if wrong else "low", source="join-paths",
             checks=[{"command": "join-paths", "expect": "reach as described"}]))
     rels = graph.get("relationships") or []
     joins = _join_attributes(export) if export else {}
@@ -5291,7 +5398,7 @@ def check_join_paths(runner: Runner | None, project: str, scope: dict, *, export
             checks=[{"command": "join-paths", "relationship": [r["parent"], r["child"]], "expect": "present"}]))
     return {"version": 2, "model": model, "facts": facts, "attributes": results,
             "asked": {k: v for k, v in asked.items() if k != "plan"},
-            **({"partial_reach": partial} if partial else {}),
+            **({"partial_reach": partial} if partial else {}), **({"repeated_totals": repeats} if repeats else {}),
             "mapped_to_fact": skipped,
             "not_tested": [t["name"] for t in todo if t["name"] not in results] if runner is not None
             else [t["name"] for t in todo],
@@ -9931,6 +10038,12 @@ def check_bank(bank: dict, time_shift: dict[str, dict] | None = None) -> dict[st
         if abs(m["share"] - m["target_share"]) > tolerance:
             warnings.append(f"level {lv}: {m['share']:.0%} of questions vs target {m['target_share']:.0%}")
     graded = sum(1 for q in qs if (q.get("expected") or {}).get("source", "none") != "none")
+    can = [q for q in qs if q.get("expected_path") != "not_answerable"]
+    given = sum(1 for q in can if (q.get("expected") or {}).get("source", "none") != "none")
+    if 3 * given < len(can):
+        warnings.append(f"{given} of {len(can)} answerable questions have an expected value: give at least a third one, from the "
+                        f"strongest source there is. Without them the grade shows that the queries ran, not that the answers "
+                        f"are right")
     return {"problems": problems, "warnings": warnings, "mix": mix,
             "with_expected_values": graded, "questions": len(qs)}
 
@@ -10622,7 +10735,8 @@ def _live(args: argparse.Namespace, runner: Callable[[], Runner], log: Callable[
                                  max_attributes=args.max_attributes, filter_sample=args.filter_sample, retest=retest)
             per_fact = {a: {"attributes": len(p), "filter_tests": sum(1 for x in p.values() if x["filter"])}
                         for a, p in est["plan"].items()}
-            print(json.dumps({"queries": est["queries"], "per_fact": per_fact, "note": est["note"]}, indent=2))
+            print(json.dumps({"queries": est["queries"], "per_fact": per_fact, "note": est["note"],
+                              **({"repeat_tests_up_to": est["repeat_tests_up_to"]} if est.get("repeat_tests_up_to") else {})}, indent=2))
             return 0
         prev = _load_json(args.previous) if args.previous else None
         structural = structural_actions(_load_json(args.findings) if args.findings else None, _phase_list(args.phases),
