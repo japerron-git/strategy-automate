@@ -371,7 +371,10 @@ class StructureTests(ApplyCase):
         self.model.build = lambda a: (0, "{}") if a[0] == "wire-relationships" else real(a)
         code, why = self.run_phase(self.structure(), 3)
         self.assertEqual(code, 1)
-        self.assertIn("comparing the model with the one before failed", why)
+        self.assertIn("the comparison found something to put right", why)
+        self.assertEqual(self.text().count("STOP: "), 1)                      # said once, without the raw output around it
+        self.assertNotIn('"lost": [', self.text())
+        self.assertIn("run the same command again", self.text())
         self.assertIn("STOP: 1 relationship(s) lost", self.text())
         self.assertNotIn("publish", [c[0] for c in self.model.calls])
 
@@ -433,7 +436,7 @@ class ReplacedTableTests(ApplyCase):
 
     def test_it_stops_until_the_replacement_is_whole_and_then_goes_on(self):
         half = trt.changed(trt.DONE, lambda m: m["tables"].append(trt.table(trt.OLD, "STATUS", "status_group")))
-        self.assertIn("comparing the model with the one before failed around step 2", self.in_studio(half))
+        self.assertIn("Stopped around step 2: the comparison found something to put right", self.in_studio(half))
         self.assertIn("the old table 'status_map.csv' is still in the model", self.text())
         self.now = trt.changed(trt.DONE, lambda m: m["hierarchy"].update(relationships=[]))
         self.assertIn("around step 2", self.in_studio(None))

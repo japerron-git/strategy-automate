@@ -640,8 +640,13 @@ class PhaseRun:
             what = "Saving the model as it is" if argv[2] == "export-model" else "Comparing the model with the one before"
             self.log.say(f"{what} (read only) ...")
             code, out = self.command(argv, loud=False)
-            for x in told(out):
+            found = told(out)
+            for x in found:
                 self.log.say("   " + x)
+            where = f" around step {s.n}" if s else ""
+            if code and any(x.lstrip().startswith("STOP") for x in found):      # said in full above
+                raise Stop(EXIT_FAILED, f"Stopped{where}: the comparison found something to put right (STOP, above). "
+                                        f"Nothing after it was run.")
             if code:
                 self.log.say("\n".join("   " + x for x in out.splitlines()[-15:]))
                 raise Stop(EXIT_FAILED, f"Stopped: {what[0].lower() + what[1:]} failed"

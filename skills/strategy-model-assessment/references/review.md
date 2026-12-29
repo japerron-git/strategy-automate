@@ -128,7 +128,7 @@ the findings the user modified, writes the ordered change plan and hands the use
    `plan` counts each phase's manual steps (`manual_steps`, and a warning): tell the user how many each phase will stop for.
    When a phase reloads tables by hand (a source rebuild, or a file that takes the place of an existing lookup table: no API
    does that), the apply command exports the model before and after and runs `relationship-diff`: if a relationship was lost,
-   it stops and says so. **Replacing a table's file** means: add the file as a new table, map its columns to the attributes
+   it stops and names it; the user declares it again in Studio and runs the same command again. **Replacing a table's file** means: add the file as a new table, map its columns to the attributes
    that read the old one, carry its relationships over, delete the old table. Plan with `--model-export`: the step then names
    the attribute of every column and the relationships. The command stops while the old table is still there or a column got
    a second attribute; finish it in Studio and run the same command again. Phases that write attributes or relationships do the same around their steps and again after the publish from

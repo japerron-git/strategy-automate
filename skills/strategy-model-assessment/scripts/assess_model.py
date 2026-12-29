@@ -10777,9 +10777,11 @@ def _offline(args: argparse.Namespace) -> int:
         stop = False
         if res["lost"]:
             print(f"STOP: {len(res['lost'])} relationship(s) lost: "
-                  + "; ".join(f"{r['parent']} -> {r['child']}" for r in res["lost"])
-                  + ". Don't continue this phase. Verify it instead (references/verify.md, step 3a): "
-                    "join-paths then proposes the actions that restore them.", file=sys.stderr)
+                  + "; ".join(f"{r['parent']} -> {r['child']} ({r['type'].replace('_', ' ')}" + (f", on table {r['table']}" if r.get("table") else "") + ")"
+                              for r in res["lost"])
+                  + ". Declare it again in Studio, save, and run the same command again: it compares once more before it goes on. "
+                    "If it can't be put back, stop here and verify the phase (references/verify.md, step 3a): join-paths then "
+                    "proposes the action that restores it.", file=sys.stderr)
             stop = True
         if res["attributes_lost"]:
             print(f"{'STOP' if meant else 'NOTE'}: {len(res['attributes_lost'])} attribute(s) gone that nothing "
