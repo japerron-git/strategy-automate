@@ -5795,8 +5795,9 @@ def cmd_create_compound_metric(m: MSTR, args):
         description = description or (cur.get("information") or {}).get("description") or ""
         if fmt_values is None:
             fmt_values = (cur.get("format") or {}).get("values")
+    name = (existing[0].get("name") if existing else None) or args.name      # a rewrite in place never changes its capitals
     join = getattr(args, "join", None) or ""
-    body = compound_metric_body(args.name, tree, description=description, join=join, fmt_values=fmt_values)
+    body = compound_metric_body(name, tree, description=description, join=join, fmt_values=fmt_values)
     method, path = ("PUT", f"{mp}/metrics/{target_id}") if target_id else ("POST", f"{mp}/metrics")
     warnings = compound_constant_warnings(args.formula)
     if getattr(args, "dry_run", False):

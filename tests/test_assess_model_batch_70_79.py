@@ -43,6 +43,7 @@ class DisplayFormulaTests(unittest.TestCase):
                          "[Returned Orders] / [operand 1]")
         self.assertEqual(am.compound_from_display("(Sum({Sales}) - Sum({Last Year})) / Sum({Last Year})"),
                          "([operand 1] - [operand 2]) / [operand 2]")
+        self.assertEqual(am.compound_from_display("({Returned Orders}/Orders)*100"), "([Returned Orders]/[Orders])*100")   # one word: no braces
         self.assertEqual(am.compound_from_display("100"), "")
         self.assertEqual(am.compound_from_display("Sum({Sales}"), "")          # unbalanced: not read
 

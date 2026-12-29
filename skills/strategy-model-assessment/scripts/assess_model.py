@@ -1767,6 +1767,19 @@ def narrower_tables(scope: dict, names: list[str]) -> list[dict[str, Any]]:
     return list(out.values())
 
 
+def lists_a_subset(scope: dict, table: dict) -> bool:
+    """Does an entity's table hold some of the entities on purpose? Yes when another table with one row per entity holds
+    (nearly) all of them: certified people next to all people. When none does, it is the list, and what it lacks is missing."""
+    key = guess_entity(scope)
+    held = {str(f.get("table")): values_on(scope, key, str(f.get("table"))) or 0.0
+            for f in [*(scope.get("facts") or []), *(scope.get("dimension_tables") or [])]}
+    most = max(held.values(), default=0.0)
+    if (held.get(str(table.get("table"))) or 0.0) >= 0.99 * most:
+        return False
+    return any(held[str(f.get("table"))] >= 0.99 * most and _base_name(str(f.get("row_id") or f.get("key") or "")) == _base_name(key)
+               for f in [*(scope.get("facts") or []), *(scope.get("dimension_tables") or [])])
+
+
 def probe_objects(runner: Runner, project: str, scope: dict, *, attributes: list[str] | None = None,
                   metrics: list[str] | None = None, period: str = "", split: str = "", filter_spec: str = "",
                   where: str = "", max_values: int = PROBE_MAX_VALUES, batch: int = 6,
@@ -2081,7 +2094,7 @@ def probe_objects(runner: Runner, project: str, scope: dict, *, attributes: list
 
     # What the entity's own table holds is checked on that table, where nothing can be lost. The other facts join it
     # through the entity's key, the same join for all its attributes: one of them is tried per fact.
-    for ent in [f for f in facts if f.get("entity_table")] if multi else []:
+    for ent in [f for f in facts if f.get("entity_table") and not lists_a_subset(scope, f)] if multi else []:
         mine = [it for it in attr_out if it.get("shapes", {}).get("alone") and it.get("anchor", anchor) == ent["anchor"]
                 and str(ent["table"]).casefold() in (held_on(scope, it["name"]) or [])]
         it = min(mine, key=lambda x: _distinct(attrs_by[x["name"]]) or 0, default=None)
@@ -4092,7 +4105,7 @@ def tables_by_query(ask: Callable[[str], dict | None], scope: dict, *, where: st
 def reach_of(scope: dict, name: str, table: str) -> str | None:
     """'reaches', another verdict, or None (not known) for an attribute and a metric table, from scope.json."""
     reach = scope.get("reach") or {}
-    base = _base_name(name)
+    base = name.casefold() if name.casefold() in reach else _base_name(name)      # 'cycle (months)' can be the whole name
     if base not in reach:   # a time attribute ('<date> (month)') reaches what its date reaches (older scope files,
         m = _TIME_FORM.match(base)   # and reach tested by query, which leaves time attributes out)
         base = m.group(1).casefold() if m else base
@@ -4194,7 +4207,7 @@ def held_on(scope: dict, name: str) -> list[str] | None:
     """The tables an attribute's forms read, casefolded (scope.json `attribute_tables`, from the model export; a time
     attribute's are its date's), or None when the scope doesn't say."""
     tables = scope.get("attribute_tables") or {}
-    base = _base_name(name)
+    base = name.casefold() if name.casefold() in tables else _base_name(name)
     if base not in tables:
         m = _TIME_FORM.match(base)
         base = m.group(1).casefold() if m else base
@@ -5678,6 +5691,7 @@ def merge_findings(doc: dict, new: list[dict]) -> dict[str, Any]:
         old = have.get(f["id"])
         if old is None:
             doc["findings"].append(f)
+            have[f["id"]] = f       # two checks can raise the same one
             added.append(f["id"])
         else:
             old["evidence"] = f["evidence"]
@@ -8612,6 +8626,8 @@ def compound_from_display(formula: str) -> str:
         out.append(text[i])
         i += 1
     converted = re.sub(r"\{([^{}]+)\}", r"[\1]", "".join(out))
+    converted = re.sub(r"(\[[^\]]*\])|\b([A-Za-z_]\w*)\b(?!\s*[(.])",             # a one-word metric has no braces
+                       lambda m: m.group(1) or f"[{m.group(2)}]", converted)
     return converted if "[" in converted else ""
 
 

@@ -345,8 +345,8 @@ def _summary_rows(data: dict) -> list[list[Any]]:
         ["Generated", time.strftime("%Y-%m-%d %H:%M")],
         ["Made with", "strategy-automate engine " + described(engine_commit())],
         ["Assessed with", _made_with({"engine_commit": meta.get("repo_commit")}) or "not recorded"],
-        ["Assessment depth", "quick (smaller question bank; a first look)" if meta.get("depth") == "quick"
-         else "full"],
+        ["Assessment depth", {"quick": "quick (smaller question bank; a first look)",
+                              "health": "health check (structure and data only; no questions asked)"}.get(str(meta.get("depth")), "full")],
     ]
     if meta.get("uncovered_use_cases"):
         rows.append(["Use cases not covered", "; ".join(str(u) for u in meta["uncovered_use_cases"])])

@@ -117,6 +117,24 @@ class ExpectedLossTests(unittest.TestCase):
         self.assertTrue(any("keeps 17 of 20" in x for x in out["attributes"][0]["issues"]), out["attributes"][0])
 
 
+    def test_a_name_that_ends_in_brackets_is_a_name(self):
+        scope = copy.deepcopy(self.SCOPE)
+        scope["attribute_tables"]["tier length (months)"] = ["tiers"]
+        scope["reach"]["tier length (months)"] = scope["reach"]["tier"]
+        self.assertEqual([f["table"] for f in am.direct_facts(scope, "tier length (months)")], ["members"])
+        self.assertEqual(am.reach_of(scope, "tier length (months)", "orders"), "reaches")
+        self.assertEqual(am.reach_of(scope, "tier (code)", "orders"), "reaches")            # a form is still its attribute's
+
+    def test_a_list_of_some_entities_is_a_subset_only_next_to_a_full_list(self):
+        scope = copy.deepcopy(self.SCOPE)
+        members = scope["facts"][1]
+        self.assertFalse(am.lists_a_subset(scope, members))         # nothing lists all customers: this one lacks some
+        scope["facts"].append({"table": "customers", "anchor": "customers", "rows": 200.0, "row_id": "customer"})
+        scope["table_counts"]["customers"] = {"customer": 200.0}
+        self.assertTrue(am.lists_a_subset(scope, members))
+        self.assertFalse(am.lists_a_subset(scope, scope["facts"][-1]))
+
+
 class ExpectedValueTests(unittest.TestCase):
     def _warn(self, given, path="governed_metric"):
         qs = [{"id": f"Q{i}", "level": i % 5 + 1, "question": f"q{i}", "expected_path": path, "sql": 'SELECT "a" FROM {{MODEL}}',

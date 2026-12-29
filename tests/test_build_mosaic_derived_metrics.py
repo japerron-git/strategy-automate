@@ -378,6 +378,12 @@ class CompoundFlowTests(unittest.TestCase):
         self.assertEqual(put["format"]["values"], fmt)
         self.assertIsNone(put["dimty"])
 
+    def test_replace_keeps_the_capitals_of_the_metric_it_finds(self):
+        fake = _FakeMSTR(_metrics_routes(metric_bodies={MARGIN["objectId"]: {"information": {"name": "Gross Margin"}}}))
+        _run(bm.cmd_create_compound_metric, fake, _compound_args(name="gross margin", formula="[Net Sales] - [Returns]", replace=True))
+        put = next(kw["json"] for method, _, kw, _ in fake.calls if method == "PUT")
+        self.assertEqual(put["information"]["name"], "Gross Margin")
+
     def test_replace_of_a_missing_metric_stops(self):
         fake = _FakeMSTR(_metrics_routes())
         _fails(self, bm.cmd_create_compound_metric, fake, _compound_args(replace=True))
