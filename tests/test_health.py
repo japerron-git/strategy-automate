@@ -65,6 +65,27 @@ class ConversionTests(unittest.TestCase):
         self.assertIn("by hand, because the formula has more in it: net margin", f["recommendation"])
         self.assertTrue(f["title"].startswith("2 metrics"))
 
+    def test_a_wrong_zero_that_was_read_is_told_apart_from_one_the_formula_allows(self):
+        class Runner:
+            asked: list = []
+
+            def call(self, tool, args):
+                self.asked.append(args["query"])
+                body = "| g | r0 | b0 | r1 | b1 |\n| --- | --- | --- | --- | --- |\n| 0 | 0 |  | 5 | 9 |\n| 1 | 0 | 7 | 0 | 9 |"
+                if len(self.asked) > 1:
+                    body = "| g | r0 | b0 |\n| --- | --- | --- |\n| x | 5 | 9 |"
+                return {"content": [{"type": "text", "text": body}]}
+        scope = copy.deepcopy(SCOPE)
+        scope["metrics"] += [{"name": "units", "formula": "sum(orders.units)"}, {"name": "sales", "formula": "sum(orders.sales)"}]
+        probes = _probes(return_rate=[ZERO], net_margin=[ZERO])
+        zeros = health.ratio_zeros(Runner(), "retail", scope, probes)
+        self.assertEqual(zeros, {"return rate": {"attribute": "on sale", "over": "units", "groups": ["0"]}})       # 0 over 7 is a real 0
+        f = _by_id(_all(scope, probes=probes, zeros=zeros))["M-blank-zero"]
+        self.assertEqual(f["impact"], "medium")
+        self.assertIn("(seen: return rate)", f["title"])
+        self.assertIn("no wrong 0 seen: net margin", f["evidence"]["observed"])
+        self.assertEqual(_by_id(_all(scope, probes=probes))["M-blank-zero"]["impact"], "low")
+
     def test_only_a_plain_ratio_is_rewritten(self):
         for text, want in (("({A b}/{C d})*100", ("A b", "C d")), ("100 * ({A b} / Units)", ("A b", "Units")), ("{A b}/({C d}*100)", None),
                            ("(({A b}-{C d})/{A b})*100", None), ("(Sum({A b})/Sum({C d}))*100", None), ("({A b}/{C d})*1000", None), ("", None)):

@@ -5380,15 +5380,18 @@ def check_join_paths(runner: Runner | None, project: str, scope: dict, *, export
         shown = "; ".join(f"'{p['anchor']}' by '{p['attribute']}': " + {
             "repeats": f"every group shows its full total ({p['total']:,.0f}), with no error", "fails": "the query fails",
             "blank": "blank", "unrelated": "groups that aren't its rows"}[p["seen"]] for p in repeats)
+        reach_some = f"{len(partial)} attribute(s) reach only some of the {len(facts)} fact tables"
+        title = (f"{', '.join(mixed)}: wrong, with no error, by some attributes ({reach_some})" if mixed else
+                 f"{', '.join(sorted({p['anchor'] for p in wrong}))}: every group shows the full total by some attributes ({reach_some})"
+                 if wrong else reach_some)
         findings.append(integrity_finding(
-            "J-partial-reach", f"{len(partial)} attribute(s) reach only some of the {len(facts)} fact tables",
-            "relationship",
-            "; ".join(f"only {', '.join(k)}: {', '.join(v[:12])}{' …' if len(v) > 12 else ''}"
+            "J-partial-reach", title, "relationship",
+            (f"Read live: {shown}" + (f" ({left} more pairs not read)" if left else "") if shown else "Not read live")
+            + (f". Metrics that combine the two sides, wrong in such a group: {', '.join(mixed)}" if mixed else "") + ". Reach: "
+            + "; ".join(f"only {', '.join(k)}: {', '.join(v[:12])}{' …' if len(v) > 12 else ''}"
                       for k, v in sorted(groups.items(), key=lambda kv: (-len(kv[1]), kv[0])))
             + ". With another fact's metrics, such an attribute gives every group that fact's full total, repeats "
-              "its rows, or fails with 'too many intermediate rows'"
-            + (f". Read live: {shown}" + (f" ({left} more pairs not read)" if left else "") if shown else ". Not read live")
-            + (f". Metrics that combine the two sides, wrong in such a group: {', '.join(mixed)}" if mixed else ""),
+              "its rows, or fails with 'too many intermediate rows'",
             "Normal in a model with several facts, but analysts can't see it. Say in each attribute's description "
             "which facts it serves (or in the model description, once per group above), and map its key on a fact it "
             "should serve but doesn't. Say which, or decline.", round_no=round_no,

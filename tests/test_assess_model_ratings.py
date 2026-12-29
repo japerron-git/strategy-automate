@@ -34,6 +34,7 @@ class RepeatedTotalTests(unittest.TestCase):
     def test_a_total_repeated_under_a_metric_of_the_model_is_high(self):
         f, out, _ = self._finding()
         self.assertEqual(f["impact"], "high")
+        self.assertTrue(f["title"].startswith("return rate: wrong, with no error, by some attributes"), f["title"])
         self.assertIn("every group shows its full total (1,000), with no error", f["evidence"]["observed"])
         self.assertIn("wrong in such a group: return rate", f["evidence"]["observed"])
         self.assertTrue(any(p["seen"] == "repeats" and p["anchor"] == "order lines" for p in out["repeated_totals"]))

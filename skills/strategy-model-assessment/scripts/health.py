@@ -34,6 +34,7 @@ import assess_model as am  # noqa: E402
 import connect  # noqa: E402
 import plain_output  # noqa: E402
 
+ZERO_TESTS = 12         # attributes tried to see a ratio read 0 where it has no data
 LOW_KEPT = 5            # low-impact findings kept, the ones with an action first; the rest are only counted
 NAMES_SHOWN = 12
 MAX_VALUES, MAX_PAIRS, FILTER_SAMPLE = 30, 40, 2      # smaller than an assessment's: a first look
@@ -84,7 +85,7 @@ METRIC_ISSUES: tuple[tuple[str, tuple[str, str, str, str] | None], ...] = (
                                 "Right for a total on purpose, wrong for anything else. If it is meant, say so in its description.")),
     ("for one period only", ("M-latest", "has a value for one period only and doesn't say so", "medium",
                              "Say in its name or description that it is the latest period's.")),
-    ("a constant times a blank reads 0", ("M-blank-zero", "shows 0 where there is no data", "medium", "")),
+    ("a constant times a blank reads 0", ("M-blank-zero", "can show 0 where there is no data", "low", "")),
     ("where", None),                                             # reads 0 in n groups where ... are blank: the formula says it above
     ("+ and - read a blank operand as 0", ("M-blank-side", "adds or subtracts a side that can be blank", "low",
                                            "Where one side has no data the result shows the other side alone. No formula fixes it: say in "
@@ -94,7 +95,7 @@ METRIC_ISSUES: tuple[tuple[str, tuple[str, str, str, str] | None], ...] = (
 )
 
 
-def metric_findings(scope: dict, probes: dict) -> tuple[list[Finding], list[str]]:
+def metric_findings(scope: dict, probes: dict, zeros: dict[str, dict] | None = None) -> tuple[list[Finding], list[str]]:
     formulas = {str(m.get("name")): str(m.get("formula") or "") for m in scope.get("metrics") or []}
     groups: dict[str, dict[str, Any]] = {}
     noted = []
@@ -119,12 +120,67 @@ def metric_findings(scope: dict, probes: dict) -> tuple[list[Finding], list[str]
             advice = ("Dividing by a hundredth instead of multiplying by 100 keeps groups with no data blank and real zeros 0. "
                       + (f"Proposed for {_names(ratios)}. " if ratios else "")
                       + (f"To rewrite by hand, because the formula has more in it: {_names(rest)}. " if rest else ""))
+            names.sort(key=lambda n: n not in (zeros or {}))
+            seen = {n: z for n, z in (zeros or {}).items() if n in names}
+            if seen:
+                g["title"], g["impact"] = g["title"] + f" (seen: {_names(seen)})", "medium"
+            live = [f"{n} reads 0 by '{z['attribute']}' for {_names(z['groups'])}, where '{z['over']}' is blank or 0" for n, z in seen.items()]
+            rest = [n for n in names if n not in seen]
+            told = ("Read live: " + "; ".join(live) if live else "No wrong 0 was seen in the groups tried") + (
+                f". Only the formula says so, no wrong 0 seen: {_names(rest)}" if rest else "") + ". A constant times a blank reads 0 in Mosaic"
+        else:
+            told = ("; ".join(f"{n}: {t[:220]}" for n, t in list(g["seen"].items())[:6])
+                    + (f"; also {_names(names[6:])}" if len(names) > 6 else ""))
         one = len(names) == 1
         out.append(_finding(fid, f"'{names[0]}' {g['title']}" if one else f"{len(names)} metrics: each {g['title']}",
-                            "metric_defect", g["impact"], "; ".join(f"{n}: {t[:220]}" for n, t in list(g["seen"].items())[:6])
-                            + (f"; also {_names(names[6:])}" if len(names) > 6 else ""),
+                            "metric_defect", g["impact"], told,
                             advice.strip() + " Approve, Modify, or Decline.", actions))
     return out, noted
+
+
+def _over(formula: str, names: list[str]) -> str:
+    """The metric a formula divides by last ('' when it isn't one metric)."""
+    m = re.search(rf"/\s*{_METRIC}[^/]*$", formula or "")
+    name = ((m.group(1) or m.group(2)) if m else "").strip().casefold()
+    return next((n for n in names if n.casefold() == name), "")
+
+
+def ratio_zeros(runner: Any, project: str, scope: dict, probes: dict, where: str = "") -> dict[str, dict]:
+    """Where a ratio the probe warned about really reads 0 with nothing to divide by: {metric: {attribute, over, groups}}. It
+    groups by attributes with few values, up to ZERO_TESTS of them, and stops when every ratio was seen."""
+    metrics = {m["name"]: m for m in scope.get("metrics") or []}
+    wanted = {}
+    for item in probes.get("metrics") or []:
+        over = _over(metrics.get(item["name"], {}).get("formula") or "", list(metrics))
+        if over and any("a constant times a blank reads 0" in x for x in item.get("issues") or []):
+            wanted[item["name"]] = over
+    few = sorted((a for a in scope.get("attributes") or [] if "__" not in a["name"] and 2 <= (am._distinct(a) or 0) <= MAX_VALUES),
+                 key=lambda a: am._distinct(a) or 0)
+    seen: dict[str, dict] = {}
+    waiting, asked = False, 0
+    for a in few:
+        def reaches(over: str, attribute: str = a["name"]) -> bool:
+            table = am._metric_table(metrics[over])
+            return not table or am.reach_of(scope, attribute, table) in (None, "reaches")
+        left = [(n, o) for n, o in wanted.items() if n not in seen and reaches(o)]
+        if asked >= ZERO_TESTS or not left:
+            continue
+        asked += 1
+        cols = ", ".join(f"SUM({am.quote_ident(n)}) AS r{i}, SUM({am.quote_ident(o)}) AS b{i}" for i, (n, o) in enumerate(left))
+        sql = (f"SELECT CAST({am.quote_ident(a['name'])} AS VARCHAR) AS g, {cols} FROM {am.quote_model(scope['model'])}"  # nosec B608
+               + (f" WHERE {where}" if where else "") + " GROUP BY 1")
+        try:
+            got = am.parse_query_result(runner.call("query", {"project": project, "query": sql}))
+        except am.PendingReply:
+            waiting = True
+            continue
+        for i, (n, o) in enumerate(left):
+            groups = [str(r.get("g") or "(blank)") for r in got["rows"] if am._num(r.get(f"r{i}")) == 0 and not am._num(r.get(f"b{i}"))]
+            if groups:
+                seen[n] = {"attribute": a["name"], "over": o, "groups": groups}
+    if waiting:
+        raise Halt(3, f"replies are missing: make the calls listed in {runner.write_pending()}, save them, and run the same command again")
+    return seen
 
 
 def attribute_notes(probes: dict) -> list[str]:
@@ -322,7 +378,7 @@ def combine(scope: dict, results: dict[str, dict], export: dict | None = None) -
     spelled = _spelled(export)
     am.merge_findings(doc, [*(probes.get("findings") or []), *(paths.get("findings") or [])])
     own = [f["id"] for f in doc["findings"]]
-    metrics, noted_m = metric_findings(scope, probes)
+    metrics, noted_m = metric_findings(scope, probes, results.get("zeros"))
     if "M-conditional-report-filter" in own:                       # the export says why: one finding for it
         metrics = [f for f in metrics if f["id"] != "M-ignores-filter"]
     kinds, noted_r = role_findings(roles)
@@ -463,6 +519,8 @@ def main(argv: list[str] | None = None, runner_factory: Callable[[], Any] | None
                 est = am.join_path_plan(_load(out), _load(export) if export else None, filter_sample=FILTER_SAMPLE if export else 8)
                 print(json.dumps({"scope": runner.calls.get("scope", 0), "join_paths_up_to": est["queries"] + est.get("repeat_tests_up_to", 0)}))
                 return 0
+        runner.stage = "zeros"
+        zeros = ratio_zeros(runner, args.project, _load(os.path.join(folder, "scope.json")), _load(os.path.join(folder, "probes.json")), args.where)
     except Halt as e:
         _say(e.text)
         return e.code
@@ -472,6 +530,7 @@ def main(argv: list[str] | None = None, runner_factory: Callable[[], Any] | None
         _say(f"{type(e).__name__}: {e}")
         return 2
     results = {name: _load(out) for name, out, _ in stages(args.project, args.model, folder, export, args.where)}
+    results["zeros"] = zeros
     got = combine(results["scope"], results, _load(export) if export else None)
     path = os.path.join(folder, "findings.json")
     doc = _load(path) if os.path.exists(path) else {"version": 1, "model": args.model, "findings": []}
