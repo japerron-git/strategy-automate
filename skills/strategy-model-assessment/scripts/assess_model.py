@@ -2127,8 +2127,8 @@ def probe_objects(runner: Runner, project: str, scope: dict, *, attributes: list
 
     # What the export alone says (scope.json `export_checks`, no query): attributes whose filter Mosaic ignores for
     # want of a relationship to the fact's key, conditional metrics that ignore the report's filter, fact metrics
-    # that read several tables, and listed columns the connector can't query. A calendar filter test above that
-    # passes overrides the prediction (and is reported: send it to the dev chat).
+    # that read several tables, and listed columns the connector can't query. A live filter test overrides the prediction
+    # for the fact it was made on, and for that one only.
     checks = scope.get("export_checks") or {}
     testable = {t["attribute"]: t["name"] for t in _testable_attributes(scope, None)}
     have = {f["id"] for f in findings}
@@ -2142,7 +2142,11 @@ def probe_objects(runner: Runner, project: str, scope: dict, *, attributes: list
     fact_anchor = {str(f.get("table")).casefold(): f["anchor"] for f in fact_anchors(scope)}
     for g in export_gaps:
         n = testable.get(g["attribute"].casefold(), g["attribute"])
+        about = gap_anchors(scope, g)      # the facts it is about -> the metric that counts each one's rows
         live = calendar.get(n)
+        elsewhere = live if live and live.get("anchor") not in about.values() else None   # tried on a fact it isn't about
+        if elsewhere:
+            live = None
         worst = several_parents.get(g["attribute"])
         refuted = g.get("not_a_parent") or (
             f"a {g['proposal']['child']} has up to {worst:,.0f} {g['attribute']} values" if worst and worst > 1 else "")
@@ -2158,28 +2162,32 @@ def probe_objects(runner: Runner, project: str, scope: dict, *, attributes: list
         if refuted:
             g = {**g, "proposal": None}
         tests = [live] if live else []
-        if not live and len(export_filters) < EXPORT_FILTER_TESTS:   # the export only predicts: ask each fact it names
-            tests = [r for r in (filter_check(ask, model, n, str((attrs_by.get(n) or {}).get("type") or ""),
-                                              fact_anchor[t.casefold()], where)
-                                 for t in g["facts"] if t.casefold() in fact_anchor) if r]
+        rest = [a for t, a in about.items() if t.casefold() in fact_anchor and not (live and a == live.get("anchor"))]
+        if rest and len(export_filters) < EXPORT_FILTER_TESTS:   # the export only predicts: ask each fact it names
+            tests += [r for r in (filter_check(ask, model, n, str((attrs_by.get(n) or {}).get("type") or ""), a, where)
+                                  for a in rest) if r]
             export_filters[n] = tests
-        if tests and all(r.get("verdict") == "ok" for r in tests):
+        holds = {r["anchor"] for r in tests if r.get("verdict") == "ok"}
+        if holds and all(a in holds for t, a in about.items() if t.casefold() in fact_anchor):
             warnings.append(f"attribute '{n}': the export predicts its filter is ignored (no relationship down to the "
                             f"key of {', '.join(g['facts'])}), but a live filter test applied it: no finding")
             continue
-        live = next((r for r in tests if r.get("verdict") in ("ignored", "mismatch")), None)
-        f = filter_finding(n, [r for r in tests if r.get("verdict") in ("ignored", "mismatch")],
+        bad = [r for r in [*tests, *([elsewhere] if elsewhere else [])] if r.get("verdict") in ("ignored", "mismatch")]
+        live = bad[0] if bad else None
+        g = {**g, "facts": [t for t, a in about.items() if a not in holds]}      # where the filter holds live, no finding
+        f = filter_finding(n, bad, untested=[about[t] for t in g["facts"]],
                            rel_note=(". From the model export: " if live else "From the model export, no query: ")
                            + f"'{g['attribute']}' reaches {', '.join(g['facts'])} through its table's join column but "
                              f"has no parent-child relationship down to an attribute those facts have, so a WHERE on "
                              f"it returns the facts' full totals (grouping by it still works)",
                            proposal=g.get("proposal"), round_no=round_no, source="probe")
-        if f["id"] in have:
-            continue
         if refuted:
             f["recommendation"] = (f"No one_to_many relationship fits: {refuted}. Added anyway, the filter would return "
                                    f"every {', '.join(g['facts'])} row of any key that has the value. Say in the "
                                    f"attribute's description which facts it can filter, or decline.")
+        if f["id"] in have:      # the calendar test above raised it, with no relationship to propose: this one says more
+            findings[next(i for i, x in enumerate(findings) if x["id"] == f["id"])] = f
+            continue
         findings.append(f)
         have.add(f["id"])
         warnings.append(f"attribute '{n}': {'its filter is ignored' if live else 'its filter will be ignored (export)'}: "
@@ -2264,6 +2272,7 @@ def probe_objects(runner: Runner, project: str, scope: dict, *, attributes: list
     for n in mnames:
         by_key.setdefault(keys[n], []).append(n)
     queue = [names[i:i + max(batch, 1)] for names in by_key.values() for i in range(0, len(names), max(batch, 1))]
+    shapes: dict[str, tuple[str, str, str]] = {}   # metric -> the period, partner and filter its groups were read with
     model_wide = (period, filt, fcond, partner, filt_rows, ent_total, ent_filtered, total, filt_value)
     while queue:
         chunk = queue.pop(0)
@@ -2328,6 +2337,7 @@ def probe_objects(runner: Runner, project: str, scope: dict, *, attributes: list
         for i, n in enumerate(chunk):
             m = mets_by[n]
             key = f"m{i}"
+            shapes[n] = (period, partner, fcond)
             item = {"name": n, "issues": [], "filter": f"{filt} = {filt_value}" if fcond else None, "partner": partner or None}
             if mkey:
                 item.update(fact=mkey, grouped_by={"period": period or None, "partner": partner or None},
@@ -2498,21 +2508,27 @@ def probe_objects(runner: Runner, project: str, scope: dict, *, attributes: list
     # Blank groups read as 0 (seen 2026-11-18): a constant times a blank operand evaluates as 0 in Mosaic, so
     # 100 * [ratio] reads 0 where the ratio is blank. Compare each derived metric's groups with its operands'
     # (read here when the probe list left them out), and with the previous round's probe of the same metric.
-    dims = {"period": period, "partner": partner}
+    # Both sides are read with the same grouping and filter, the derived metric's own: with several facts these differ by
+    # metric, and one fact's months say nothing about another's.
     probed = {it["name"]: it for it in met_out if it.get("groups")}
     operands = {n: formula_operands(mets_by[n].get("formula") or "", list(mets_by)) for n in probed}
-    missing = [o for ops in operands.values() for o in ops if o not in probed]
-    ref_groups: dict[str, dict[str, list]] = {n: probed[n]["groups"] for n in probed}
-    for chunk in [list(dict.fromkeys(missing))[i:i + max(batch, 1)]
-                  for i in range(0, len(set(missing)), max(batch, 1))]:
-        plain = ", ".join(f"SUM({quote_ident(n)}) AS m{i}" for i, n in enumerate(chunk))
-        rows_by = {"period": rows_of(ask(f"SELECT CAST({quote_ident(period)} AS VARCHAR) AS g, {plain} FROM {M}{base} "  # nosec B608
-                                         f"GROUP BY 1")) if period else None,
-                   "partner": rows_of(ask(f"SELECT CAST({quote_ident(partner)} AS VARCHAR) AS g, {plain} "  # nosec B608
-                                          f"FROM {M}{fcond or base} GROUP BY 1")) if partner else None}
-        for i, n in enumerate(chunk):
-            ref_groups[n] = {d: [[r.get("g"), _num(r.get(f"m{i}"))] for r in rows[:PROBE_GROUPS_KEPT]]
-                             for d, rows in rows_by.items() if rows}
+    ref_groups: dict[tuple[str, tuple[str, str, str]], dict[str, list]] = {(n, shapes[n]): probed[n]["groups"] for n in probed}
+    wanted_ops: dict[tuple[str, str, str], list[str]] = {}
+    for n, ops in operands.items():
+        for o in ops:
+            if (o, shapes[n]) not in ref_groups and o not in wanted_ops.setdefault(shapes[n], []):
+                wanted_ops[shapes[n]].append(o)
+    for shape, missing in wanted_ops.items():
+        op_period, op_partner, op_fcond = shape
+        for chunk in [missing[i:i + max(batch, 1)] for i in range(0, len(missing), max(batch, 1))]:
+            plain = ", ".join(f"SUM({quote_ident(n)}) AS m{i}" for i, n in enumerate(chunk))
+            rows_by = {"period": rows_of(ask(f"SELECT CAST({quote_ident(op_period)} AS VARCHAR) AS g, {plain} FROM {M}{base} "  # nosec B608
+                                             f"GROUP BY 1")) if op_period else None,
+                       "partner": rows_of(ask(f"SELECT CAST({quote_ident(op_partner)} AS VARCHAR) AS g, {plain} "  # nosec B608
+                                              f"FROM {M}{op_fcond or base} GROUP BY 1")) if op_partner else None}
+            for i, n in enumerate(chunk):
+                ref_groups[(n, shape)] = {d: [[r.get("g"), _num(r.get(f"m{i}"))] for r in rows[:PROBE_GROUPS_KEPT]]
+                                          for d, rows in rows_by.items() if rows}
     # An operand that is blank on the whole model: a compound over it reads 0 everywhere, which looks like an answer
     # (Mosaic reads a blank numerator over a filled denominator as 0; live 2026-12-22 on two tenants)
     totals = {it["name"]: it["total"] for it in met_out if "total" in it}
@@ -2525,20 +2541,24 @@ def probe_objects(runner: Runner, project: str, scope: dict, *, attributes: list
     for it in zero:
         empty = [o for o in formula_operands(mets_by[it["name"]]["formula"], list(mets_by)) if o in totals and totals[o] is None]
         if empty:
-            it["issues"].append(f"reads 0 on the whole model because {', '.join(repr(o) for o in empty)} "
-                                f"{'is' if len(empty) == 1 else 'are'} blank everywhere: not a real 0. Fix that metric first "
+            named = f"{', '.join(repr(o) for o in empty)} {'is' if len(empty) == 1 else 'are'} blank"
+            it["issues"].append(f"reads 0 on the rows read (--where {where}) because {named} on them: there may be nothing to "
+                                f"count there. Probe it without --where before calling it a defect" if where else
+                                f"reads 0 on the whole model because {named} everywhere: not a real 0. Fix that metric first "
                                 f"(its aggregation or its condition)")
             warnings.append(f"metric '{it['name']}': {it['issues'][-1]}")
     prev_items = {m.get("name"): m for m in (previous or {}).get("metrics") or []}
     for n, it in probed.items():
         ops = operands.get(n) or []
+        dims = {"period": shapes[n][0], "partner": shapes[n][1]}
         for dim, rows in it["groups"].items():
-            op_vals = [{str(g): v for g, v in (ref_groups.get(o) or {}).get(dim) or []} for o in ops]
-            if not ops or any(not (ref_groups.get(o) or {}).get(dim) for o in ops):
+            op_groups = [(ref_groups.get((o, shapes[n])) or {}).get(dim) for o in ops]
+            op_vals = [{str(g): v for g, v in groups or []} for groups in op_groups]
+            if not ops or not all(op_groups):
                 continue
             hit = [str(g) for g, v in rows if v == 0 and all(ov.get(str(g)) is None for ov in op_vals)]
             if hit:
-                label = (it.get("grouped_by") or {}).get(dim) or dims[dim]
+                label = dims[dim]
                 scaled = bool(compound_constant_warnings(compound_from_display(mets_by[n].get("formula") or "")))
                 cause = ("a constant times a blank operand reads 0 in Mosaic. Rebuild it so those groups stay blank, or "
                          "say in its description that 0 means no data" if scaled else
@@ -2550,7 +2570,7 @@ def probe_objects(runner: Runner, project: str, scope: dict, *, attributes: list
                 warnings.append(f"metric '{n}': {it['issues'][-1]}")
         changes = blank_zero_changes(it["groups"], (prev_items.get(n) or {}).get("groups") or {})
         if changes:
-            text = "; ".join(f"by '{(it.get('grouped_by') or {}).get(d) or dims[d]}' {', '.join(c[:5])}{', ...' if len(c) > 5 else ''}" for d, c in changes.items())
+            text = "; ".join(f"by '{dims[d]}' {', '.join(c[:5])}{', ...' if len(c) > 5 else ''}" for d, c in changes.items())
             it["issues"].append(f"blank and 0 changed places since the previous probe ({text}): a rewritten formula "
                                 f"changed how groups with no data read")
             warnings.append(f"metric '{n}': {it['issues'][-1]}")
@@ -2912,6 +2932,14 @@ def entity_pairs(scope: dict, entity: str) -> list[dict[str, Any]]:
             if n != entity and share_a_fact(scope, entity, n)] if entity in attrs else []
 
 
+def _dates_apart(scope: dict, a: str, b: str) -> bool:
+    """Are the two the time attributes of different dates that no table holds together (an order's quarter, a
+    certificate's)? Calendar words score such a pair high, but nothing relates the two dates."""
+    da, db = _TIME_FORM.match(a), _TIME_FORM.match(b)
+    ta, tb = held_on(scope, a), held_on(scope, b)
+    return bool(da and db and da.group(1).casefold() != db.group(1).casefold() and ta and tb and not set(ta) & set(tb))
+
+
 def candidate_pairs(scope: dict, *, entity: str = "", levels: dict[str, str] | None = None, max_pairs: int = 120,
                     max_parent_values: int = 1000) -> list[dict[str, Any]]:
     """child → parent candidates, ranked by name affinity. With `levels` (attribute → "entity" or
@@ -2926,7 +2954,7 @@ def candidate_pairs(scope: dict, *, entity: str = "", levels: dict[str, str] | N
                 continue
             if levels and levels.get(child) and levels.get(parent) and levels[child] != levels[parent]:
                 continue
-            if not share_a_fact(scope, child, parent):
+            if not share_a_fact(scope, child, parent) or _dates_apart(scope, child, parent):
                 continue
             dc, dp = _distinct(attrs[child]) or 0, _distinct(attrs[parent]) or 0
             if dp > dc or dp > max_parent_values or (dp == dc and child > parent):
@@ -4869,11 +4897,22 @@ def resolved_findings(findings_doc: dict, current: list[dict],
     return out
 
 
-def join_paths_tested(attributes: dict[str, dict[str, dict]]) -> Callable[[dict], bool]:
+def gap_anchors(scope: dict, gap: dict) -> dict[str, str]:
+    """{fact table: the metric that counts its rows} for the facts a filter gap names. A fact this scope left out stands
+    under its own name, which no run tests."""
+    by = {str(f.get("table")).casefold(): str(f["anchor"]) for f in fact_anchors(scope)}
+    return {str(t): by.get(str(t).casefold(), str(t)) for t in gap.get("facts") or []}
+
+
+def join_paths_tested(attributes: dict[str, dict[str, dict]], scope: dict | None = None) -> Callable[[dict], bool]:
     """Did this join-paths run (its `attributes` results) repeat a finding's test? A filter finding needs the filter
-    applied on each fact it was raised for (its check's `anchors`; at least one fact for older findings), a join
-    finding needs the attribute's groups read. A finding that names no attribute was judged on the whole run."""
+    applied on each fact it was raised for: its check's `anchors`, or, for a finding of an earlier engine that names
+    none, the facts the export (`scope`) still predicts the gap for, and at least one. A filter that holds live on all
+    of them closes it, whatever the export predicts. A join finding needs the attribute's groups read. A finding that
+    names no attribute was judged on the whole run."""
     by = {_base_name(n): per for n, per in attributes.items()}
+    predicted = {g["attribute"].casefold(): set(gap_anchors(scope or {}, g).values())
+                 for g in ((scope or {}).get("export_checks") or {}).get("filter_path_gaps") or []}
 
     def tested(f: dict) -> bool:
         for c in f.get("checks") or []:
@@ -4882,7 +4921,8 @@ def join_paths_tested(attributes: dict[str, dict[str, dict]]) -> Callable[[dict]
             per = by.get(_base_name(str(c["attribute"]))) or {}
             if "filter" in str(c.get("expect") or ""):
                 applied = {a for a, r in per.items() if (r.get("filter") or {}).get("verdict") == "ok"}
-                if not applied or not set(c.get("anchors") or []) <= applied:
+                needed = set(c.get("anchors") or []) or predicted.get(_base_name(str(c["attribute"]))) or set()
+                if not applied or not needed <= applied:
                     return False
             elif not any(r.get("verdict") in ("joined", "single_value") for r in per.values()):
                 return False
@@ -4900,9 +4940,10 @@ def filters_to_retest(findings_doc: dict) -> set[str]:
 
 def filter_finding(n: str, probs: list[dict], *, rel_note: str = "", metrics: list[str] | None = None,
                    proposal: dict[str, str] | None = None, round_no: int | None = None,
-                   source: str = "join-paths") -> dict[str, Any]:
+                   source: str = "join-paths", untested: Iterable[str] = ()) -> dict[str, Any]:
     """'Filtering on X doesn't filter the fact': one id (J-filter-<attribute>) whether join-paths or probe's
-    calendar filter test found it, so the two merge into one finding."""
+    calendar filter test found it, so the two merge into one finding. `untested`: the anchors of facts the export
+    predicts it for that no query tried; the finding is about them too."""
     detail = "; ".join(f"with {p['anchor']}: {n} = {p.get('sent') or repr(p['value'])} counts {p['filtered']} rows "
                        f"filtered, {p['grouped']} grouped" + (" (the full total: the filter is ignored)"
                                                               if p["verdict"] == "ignored" else "") for p in probs)
@@ -4917,7 +4958,7 @@ def filter_finding(n: str, probs: list[dict], *, rel_note: str = "", metrics: li
         round_no=round_no, source=source,
         actions=[_relationship_action(proposal)] if proposal else None,
         checks=[{"command": "join-paths", "attribute": n, "expect": "filter ok",
-                 **({"anchors": sorted({str(p["anchor"]) for p in probs})} if probs else {})}])
+                 **({"anchors": sorted({str(p["anchor"]) for p in probs} | set(untested))} if probs or untested else {})}])
 
 
 def parent_counts(ask: Callable[[str], dict | None], M: str, base: str, gaps: list[dict],
@@ -7913,17 +7954,20 @@ def carry_results(bank: dict, results: dict, earlier: list[dict]) -> dict[str, A
 
 def metrics_in_bank(bank: dict, scope: dict) -> dict[str, Any]:
     """Which of the model's metrics the bank's questions read: what a set of metrics costs (every analyst session reads
-    its names and descriptions) against what it answers."""
-    used: dict[str, int] = {}
+    its names and descriptions) against what it answers. A question reads what its SQL or its best answer reads."""
+    used: set[str] = set()
     for q in bank.get("questions") or []:
-        for n in {x.casefold() for x in re.findall(r'"([^"]+)"', _SQL_LITERAL.sub("''", q.get("sql") or ""))}:
-            used[n] = used.get(n, 0) + 1
+        for sql in (q.get("sql"), (q.get("best_answer") or {}).get("sql")):
+            used |= {x.casefold() for x in re.findall(r'"([^"]+)"', _SQL_LITERAL.sub("''", sql or ""))}
     names = [str(m.get("name")) for m in scope.get("metrics") or []]
-    formulas = " ".join(str(m.get("formula") or "") for m in scope.get("metrics") or []).casefold()
+
+    def formula(m: dict) -> str:      # an export writes [Name] where the connector writes {Name}
+        return re.sub(r"\[([^\[\]]+)\]", r"{\1}", str(m.get("formula") or ""))
+    inside = {o for m in scope.get("metrics") or [] for o in formula_operands(formula(m), names)
+              if o != str(m.get("name"))}
     idle = [n for n in names if n.casefold() not in used]
     return {"metrics": len(names), "read_by_questions": len(names) - len(idle),
-            "only_inside_other_metrics": [n for n in idle if n.casefold() in formulas],
-            "unused": [n for n in idle if n.casefold() not in formulas]}
+            "only_inside_other_metrics": [n for n in idle if n in inside], "unused": [n for n in idle if n not in inside]}
 
 
 def freeze_baselines(bank: dict, results: dict, ids: list[str], *, round_no: int | None, note: str = "",
@@ -10605,7 +10649,7 @@ def _live(args: argparse.Namespace, runner: Callable[[], Runner], log: Callable[
                     out["earlier_findings"] = resolved_findings(
                         _load_json(args.findings), out.get("findings") or [],
                         out.get("relationships") if args.model_export else None,
-                        tested=join_paths_tested(out.get("attributes") or {}))
+                        tested=join_paths_tested(out.get("attributes") or {}, scope))
                 out["sources"] = source_info(scope=args.scope, export=args.model_export)
                 _write_json(args.out, out)
                 print(json.dumps({"out": args.out, "carried": out["carried"], "unjoined": out.get("unjoined"),
@@ -10621,7 +10665,7 @@ def _live(args: argparse.Namespace, runner: Callable[[], Runner], log: Callable[
         elif args.findings:
             out["earlier_findings"] = resolved_findings(
                 _load_json(args.findings), out["findings"],
-                out.get("relationships") if args.model_export else None, tested=join_paths_tested(out["attributes"]))
+                out.get("relationships") if args.model_export else None, tested=join_paths_tested(out["attributes"], scope))
         out["sources"] = source_info(scope=args.scope, export=args.model_export)
         _write_json(args.out, out)
         print(json.dumps({"out": args.out, "facts": out["facts"], "unjoined": out["unjoined"],
