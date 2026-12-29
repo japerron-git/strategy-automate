@@ -6,6 +6,7 @@
   start must not be routed through a corporate proxy.
 - MOSAIC_PLAIN_OUTPUT is removed: a generated PowerShell script leaves it set in its window, and it
   sends stderr to stdout, which tests that read the two apart then miss.
+- CLAUDE_CODE_REMOTE is removed: in a cloud session it says that no browser can open, and sign-ins stop there.
 - Secrets go to a throw-away file store, never the macOS Keychain, libsecret or
   ~/.config/strategy-automate. Tests that need other values set them with mock.patch.dict.
 """
@@ -14,7 +15,7 @@ import os
 import shutil
 import tempfile
 
-for _key in [k for k in os.environ if k.startswith("MSTR_") or k == "MOSAIC_PLAIN_OUTPUT"
+for _key in [k for k in os.environ if k.startswith("MSTR_") or k in ("MOSAIC_PLAIN_OUTPUT", "CLAUDE_CODE_REMOTE")
              or k.lower() in ("http_proxy", "https_proxy", "all_proxy", "no_proxy")]:
     del os.environ[_key]
 

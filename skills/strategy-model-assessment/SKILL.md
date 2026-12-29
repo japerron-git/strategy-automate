@@ -64,7 +64,8 @@ user. Numbers that need an outside comparator go to `skills/strategy-validation/
 
    It tries both sign-ins, says whether the connector lists the model (it must be **certified**), finds the model's object id
    and saves the model export. **Tell the user before you run it:** a browser window may open, once per sign-in; they sign in
-   there and click **Allow**, and the command waits for them. Then do what its `next` says. Never conclude from a missing file, setting or variable that there is no sign-in: only this command's answer
+   there and click **Allow**, and the command waits for them. In a cloud session none can open: run it all the same, it knows
+   and says how to go on. Then do what its `next` says. Never conclude from a missing file, setting or variable that there is no sign-in: only this command's answer
    counts. If it fails, the user can sign in from a terminal of their own (`next` has the command); ask them to.
 5. **When the script can't sign in even so,** but this session has the connector's tools: replay mode
    (`references/replay-mode.md`). It takes one connector call per query, so tell the user how many first and wait for their

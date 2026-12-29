@@ -10,6 +10,7 @@ import os
 import sys
 import tempfile
 import threading
+import types
 import unittest
 from unittest import mock
 
@@ -63,6 +64,28 @@ class FileStoreTests(StoreTestCase):
         for t in threads:
             t.join()
         self.assertEqual(len(sa._read_file_store()), 200)
+
+    def test_windows_locks_a_byte_of_the_file(self):
+        """fcntl isn't there; msvcrt is stood in for by one that refuses a second holder, as Windows does."""
+        held, guard, at = set(), threading.Lock(), []
+
+        def locking(fd, mode, size):
+            with guard:
+                at.append((os.lseek(fd, 0, os.SEEK_CUR), size))
+                if mode == 0:
+                    held.discard(fd)
+                elif held:
+                    raise OSError(13, "in use")
+                else:
+                    held.add(fd)
+        fake = types.SimpleNamespace(LK_NBLCK=2, LK_UNLCK=0, locking=locking)
+        with mock.patch.dict(sys.modules, {"fcntl": None, "msvcrt": fake}):
+            self.test_parallel_writers_do_not_lose_entries()
+            self.assertEqual((held, set(at)), (set(), {(0, 1)}))
+            held.add(-1)                                             # another command keeps it
+            with mock.patch.object(sa, "LOCK_WAIT", 0.05):
+                self.assertFalse(sa.secret_set("late", "v"))         # said, not lost in silence
+            self.assertNotIn("late", sa._read_file_store())
 
     def test_no_temp_files_are_left_behind(self):
         sa.secret_set("a", "1")

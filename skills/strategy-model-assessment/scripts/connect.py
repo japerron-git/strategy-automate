@@ -11,6 +11,9 @@ Tries the two sign-ins the assessment uses, changes nothing, and says what to do
 Each sign-in may open the browser once and wait for the user to click Allow; later commands reuse it. Settings come from
 the environment (MSTR_BASE and so on), as for every script here.
 
+In a cloud session no browser can open for the user (CLAUDE_CODE_REMOTE, or MSTR_NO_BROWSER=1): it tries what needs none, a
+saved sign-in, an API token or a password in the environment, and otherwise says how to work without a sign-in.
+
 Exit code: 0 the connector shows the model, so every command runs without --replies; 1 not yet: do what `next` says.
 """
 from __future__ import annotations
@@ -26,7 +29,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import apply_core  # noqa: E402
 import assess_model  # noqa: E402
 import plain_output  # noqa: E402
-from strategy_mcp import REFUSED  # noqa: E402  (assess_model puts its folder on the path)
+from strategy_auth import NO_BROWSER, no_browser_here  # noqa: E402  (assess_model puts its folder on the path)
+from strategy_mcp import REFUSED  # noqa: E402
 
 DATA_MODEL = "779"          # object subtype of a Mosaic data model
 WAIT = "100"                # seconds for the browser: an AI tool's shell often ends a command after two minutes
@@ -93,9 +97,23 @@ def check_connector(project: str, model: str) -> dict[str, Any]:
     return {"ok": True, "model_listed": listed, **({} if listed else {"models": names[:20]})}
 
 
+def without_a_browser(project: str, model: str) -> list[str]:
+    """What to do in a session that nobody can sign in from."""
+    return ["This is a cloud session: no browser can open here, so don't ask the user to sign in for it, nor for a server address. "
+            "If this session has the Mosaic connector's own tools, work in replay mode (references/replay-mode.md): tell the user "
+            "the number of calls first and wait for a yes. If it hasn't, the user connects the Mosaic connector to this tool.",
+            "Ask for the model export: it saves most of the calls and comes with the model's id, which a plan needs. The user runs "
+            "this in their own clone, with MSTR_BASE set, and gives you the file and the model_id it prints: python "
+            f"skills/strategy-model-assessment/scripts/connect.py --project \"{project}\" --model \"{model}\" --export "
+            f"ignore/exports/{assess_model._slug(model)}.json"]
+
+
 def advice(rest: dict, connector: dict, project: str, model: str, export: str) -> list[str]:
     todo = []
-    if REFUSED in str(connector.get("why")):
+    if NO_BROWSER in str(connector.get("why")):
+        cloud = without_a_browser(project, model)
+        todo += cloud[:1] if rest.get("export") else cloud
+    elif REFUSED in str(connector.get("why")):
         todo.append("This server refuses the script's connector sign-in, and no user can change that by signing in again. An "
                     "administrator can allow the address. Until then: replay mode (references/replay-mode.md), after telling the user "
                     "the number of calls and hearing yes. Use the model export: it saves most of them.")
@@ -108,7 +126,10 @@ def advice(rest: dict, connector: dict, project: str, model: str, export: str) -
                     f"certified isn't listed.")
     else:
         todo.append("The connector works: run every command as the instructions show it, without --replies.")
-    if not rest["ok"]:
+    if not rest["ok"] and no_browser_here():
+        if NO_BROWSER not in str(connector.get("why")):
+            todo.append(without_a_browser(project, model)[1])
+    elif not rest["ok"]:
         todo.append("REST didn't work, so there is no model id and no export yet. Ask the user to run `python3 "
                     "skills/strategy-platform/scripts/strategy_auth.py login` in a terminal of their own, then run connect.py again.")
     elif rest.get("export"):
@@ -131,6 +152,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--model", required=True)
     ap.add_argument("--export", default="", help="save the model export to this file (keep it under ignore/)")
     args = ap.parse_args(argv)
+    if not os.environ.get("MSTR_BASE") and no_browser_here():
+        print(json.dumps({"ok": False, "why": NO_BROWSER, "next": without_a_browser(args.project, args.model)}, indent=2,
+                         ensure_ascii=False))
+        return 1
     if not os.environ.get("MSTR_BASE"):
         print(json.dumps({"ok": False, "why": "MSTR_BASE isn't set in this shell", "next": [
             "Ask the user for the address of their Strategy Library (https://<host>/MicroStrategyLibrary), set MSTR_BASE to it in "
@@ -143,7 +168,8 @@ def main(argv: list[str] | None = None) -> int:
         named = False
     else:
         named = True
-    print("Checking both sign-ins. A browser window may open for each: the user signs in there and clicks Allow.", file=sys.stderr, flush=True)
+    print("Checking both sign-ins" + (", without a browser: none can open in a cloud session." if no_browser_here() else
+          ". A browser window may open for each: the user signs in there and clicks Allow."), file=sys.stderr, flush=True)
     connector = check_connector(args.project, args.model)
     rest = check_rest(args.model, args.export)
     if not named:

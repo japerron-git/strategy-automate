@@ -67,7 +67,7 @@ import time
 import urllib.parse
 import webbrowser
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
 
 try:
     import requests
@@ -284,6 +284,9 @@ def sign_in(session: "requests.Session", cfg: AuthConfig) -> SignIn:
     return _sign_in(session, cfg)
 
 
+NO_BROWSER = "no browser can open in this session for the user to sign in"
+
+
 def _sign_in(session: "requests.Session", cfg: AuthConfig) -> SignIn:
     check_base(cfg.base)
     method = cfg.method
@@ -328,6 +331,8 @@ def _sign_in(session: "requests.Session", cfg: AuthConfig) -> SignIn:
         cached = load_cached_session(session, cfg.base) if cfg.cache else None
         if cached is not None and str(cached.get("method", "")) in BROWSER_METHODS:
             return SignIn("cached:" + str(cached.get("method", "")), False, str(cached.get("user", "")))
+        if no_browser_here():
+            raise AuthError(f"{NO_BROWSER}: set MSTR_API_TOKEN (or MSTR_USER + MSTR_PASSWORD) here")
         identity_token, verifier, user = browser_sso(cfg)
         _delegate(session, cfg.base, identity_token, verifier)
         return _finish_browser_sign_in(session, cfg, SignIn("sso", False, user))
@@ -404,10 +409,16 @@ def _delegate(session: "requests.Session", base: str, identity_token: str, code_
     session.headers["X-MSTR-AuthToken"] = token
 
 
+def no_browser_here() -> bool:
+    """A machine no user sits at: a cloud session of an AI tool (Claude Code says so itself, CLAUDE_CODE_REMOTE), or
+    MSTR_NO_BROWSER=1, set by hand for any other. A page opened there reaches nobody, so no sign-in may wait for one."""
+    return os.environ.get("MSTR_NO_BROWSER") == "1" or os.environ.get("CLAUDE_CODE_REMOTE", "").strip().lower() == "true"
+
+
 def _browser_possible() -> bool:
-    """False where a browser sign-in cannot finish: CI runners, MSTR_NO_BROWSER=1, and Linux
+    """False where a browser sign-in cannot finish: CI runners, a cloud session, and Linux
     without a display (the loopback page is reachable from this machine only)."""
-    if os.environ.get("CI") or os.environ.get("MSTR_NO_BROWSER") == "1":
+    if os.environ.get("CI") or no_browser_here():
         return False
     if sys.platform.startswith("linux") and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
         return False
@@ -791,10 +802,23 @@ def _secrets_file() -> str:
     return os.path.join(root, SERVICE, "secrets.json")
 
 
+def _while_in_use(action: Callable[[], Any], tries: int = 40) -> Any:
+    """Windows refuses to open or replace a file for the moment another process has it open: try again for a second."""
+    for left in range(tries, 0, -1):
+        try:
+            return action()
+        except PermissionError:
+            if os.name != "nt" or left == 1:
+                raise
+            time.sleep(0.025)
+
+
 def _read_file_store() -> dict:
-    try:
+    def read() -> Any:
         with open(_secrets_file(), encoding="utf-8") as f:
-            data = json.load(f)
+            return json.load(f)
+    try:
+        data = _while_in_use(read)
         return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return {}
@@ -807,7 +831,7 @@ def _write_file_store(data: dict) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(data, f)
-        os.replace(tmp, path)
+        _while_in_use(lambda: os.replace(tmp, path))
     except BaseException:
         with contextlib.suppress(OSError):
             os.remove(tmp)
@@ -816,19 +840,48 @@ def _write_file_store(data: dict) -> None:
 
 @contextlib.contextmanager
 def _file_store_lock():
-    """Exclusive lock around a read-modify-write of the file store (POSIX; no-op elsewhere)."""
+    """Exclusive lock around a read-modify-write of the file store: flock, or on Windows a lock on the file's first byte."""
     path = _secrets_file() + ".lock"
     os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
     fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
     try:
         try:
             import fcntl
+        except ImportError:
+            unlock = _lock_first_byte(fd)
+        else:
             fcntl.flock(fd, fcntl.LOCK_EX)
-        except ImportError:  # pragma: no cover - Windows
-            pass
-        yield
+            unlock = None       # closing releases it
+        try:
+            yield
+        finally:
+            if unlock:
+                unlock()
     finally:
-        os.close(fd)   # closing releases the lock
+        os.close(fd)
+
+
+LOCK_WAIT = 30.0      # seconds; a holder keeps it for as long as one small file takes to write
+
+
+def _lock_first_byte(fd: int) -> Callable[[], None]:
+    """Windows: wait for the lock, and return what releases it. Its own waiting mode looks once a second and gives up after
+    ten, too coarse for several commands that save at once. TimeoutError (an OSError: the secret isn't saved) at the end."""
+    import msvcrt
+    lock: Any = msvcrt      # its functions exist on Windows only
+
+    def move(mode: int) -> None:
+        os.lseek(fd, 0, os.SEEK_SET)      # it locks from where the file stands
+        lock.locking(fd, mode, 1)
+    end = time.monotonic() + LOCK_WAIT
+    while True:
+        try:
+            move(lock.LK_NBLCK)
+            return lambda: move(lock.LK_UNLCK)
+        except OSError:
+            if time.monotonic() > end:
+                raise TimeoutError("the sign-in file stayed locked by another command") from None
+            time.sleep(0.01)
 
 
 def secret_get(account: str) -> str | None:

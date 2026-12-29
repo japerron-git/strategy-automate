@@ -74,6 +74,28 @@ class ConnectTests(unittest.TestCase):
         self.assertIn("strategy_mcp.py login", doc["next"][0])
         self.assertIn("after the user agrees", doc["next"][0])
 
+    def test_a_cloud_session_isnt_asked_for_an_address_or_a_sign_in(self):
+        code, doc = self.run_it(CLAUDE_CODE_REMOTE="true", MSTR_BASE="")
+        self.assertEqual((code, self.tenant.calls), (1, []))
+        self.assertIn("replay-mode.md", doc["next"][0])
+        self.assertIn('--model "store sales" --export ignore/exports/store_sales.json', doc["next"][1])
+        self.assertFalse(any("MSTR_BASE to it" in n or "login" in n for n in doc["next"]))
+
+    def test_a_cloud_session_opens_no_browser_and_uses_what_needs_none(self):
+        with mock.patch.object(sm.sa.webbrowser, "open", side_effect=AssertionError("a browser")), \
+                mock.patch.object(sm.sa, "_run_loopback", side_effect=AssertionError("a wait")):
+            with mock.patch.dict(os.environ, {"CLAUDE_CODE_REMOTE": "true"}), self.assertRaises(sm.McpError) as stop:
+                sm.login(None, {}, sm.sa.AuthConfig.from_env())
+            refused = stop.exception
+            code, doc = self.run_it(reply=refused, CLAUDE_CODE_REMOTE="true")          # a password is set: REST works
+            self.assertEqual((code, doc["connector"]["ok"], doc["rest"]["model_id"]), (1, False, "A" * 32))
+            self.assertIn("This is a cloud session", doc["next"][0])
+            self.assertFalse(any("login" in n for n in doc["next"]))
+            _, doc = self.run_it(reply=refused, CLAUDE_CODE_REMOTE="true", MSTR_USER="", MSTR_PASSWORD="")
+            self.assertFalse(doc["rest"]["ok"])
+            self.assertFalse(any("login`" in n for n in doc["next"]))
+            self.assertEqual(sum("--export ignore/exports/" in n for n in doc["next"]), 1)
+
     def test_a_server_that_refuses_the_address_is_not_asked_again(self):
         _, doc = self.run_it(reply=sm.McpError(f"{sm.REFUSED} (http://127.0.0.1:8753/)"))
         self.assertIn("administrator", doc["next"][0])
