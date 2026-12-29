@@ -230,7 +230,7 @@ class AnyTableTests(unittest.TestCase):
         self.assertIn("STATUS to the attribute 'Status'", step["manual"])
         self.assertIn("TARGET to the fact metric 'Target'", step["manual"])
         for word in ("<key", "None", "key column", "lookup", "sources file", "import settings"):
-            self.assertNotIn(word, step["manual"])
+            self.assertNotIn(word, step["manual"].replace("/lookups/", "/"))       # the folder its file goes to
         self.assertTrue(any("--replaced" in g["argv"] for g in step["guard_after"]))
 
     def test_it_can_come_from_a_data_source(self):
