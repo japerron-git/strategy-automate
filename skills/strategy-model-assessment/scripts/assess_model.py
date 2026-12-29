@@ -79,7 +79,7 @@ ACTION_KINDS = ("create_conditional_metric", "create_compound_metric", "delete_d
                 "add_lookup_table", "change_column_type", "source_change", "wire_relationships",
                 "create_formula_attribute", "add_column_attribute", "add_time_attributes", "rename_describe",
                 "show_forms", "remove_relationships", "publish", "certify", "manual", "create_time_shift_metric",
-                "add_column_fact_metric", "merge_attributes", "write_ai_descriptions")
+                "add_column_fact_metric", "merge_attributes", "write_ai_descriptions", "replace_table")
 # Mosaic time transformation functions (Strategy One, Dec 2025 - Mar 2026): a derived metric over a date attribute
 TIME_SHIFT_FUNCTIONS = ("PreviousDay", "PreviousWeek", "PreviousMonth", "PreviousQuarter", "PreviousYear",
                         "MonthToDate", "QuarterToDate", "YearToDate")
@@ -3758,7 +3758,7 @@ def count_on_tables(ask: Callable[[str], dict | None], scope: dict, plan: dict[s
     return {"counts": counts, "contradicted": contradicted, "errors": errors, "pending": pending}
 
 
-def correct_distinct_counts(scope: dict, counts: dict[str, dict[str, float]]) -> list[dict[str, Any]]:
+def correct_distinct_counts(scope: dict, counts: dict[str, dict[str, float]], export: dict | None = None) -> list[dict[str, Any]]:
     """Raise each shared attribute's `distinct_values` to the most any one table holds (the bare count stays as
     `distinct_alone`), and list those whose bare count reads low: analysts' COUNT(DISTINCT ...) does too."""
     out = []
@@ -3771,7 +3771,10 @@ def correct_distinct_counts(scope: dict, counts: dict[str, dict[str, float]]) ->
         table = max(per, key=lambda t: per[t])
         if per[table] > alone + 0.5:
             prof.update(distinct_alone=alone, distinct_values=per[table])
-            out.append({"attribute": a["name"], "alone": alone, "most": per[table], "table": table, "by_table": per})
+            shown = {str((x.get("information") or {}).get("name") or "").casefold(): str(x["information"]["name"])
+                     for x in (_export_model(export) or {}).get("attributes") or []}.get(_base_name(a["name"]))
+            out.append({"attribute": a["name"], "alone": alone, "most": per[table], "table": table, "by_table": per,
+                        **({"display": shown} if shown else {})})
     return out
 
 
@@ -4279,7 +4282,7 @@ def fact_structure(runner: Runner | None, project: str, scope: dict, *, export: 
         counted = count_on_tables(ask, scope, table_count_plan(scope, export if res["source"] == "export" else None,
                                                                res["tables"], res["reach"]), res["tables"], where)
         if not counted["pending"]:
-            low = correct_distinct_counts(scope, counted["counts"])
+            low = correct_distinct_counts(scope, counted["counts"], export)
             scope = {**scope, "table_counts": counted["counts"]}
             if res["source"] == "export":
                 res = tables_from_export(scope, export, counted) or res
@@ -4706,17 +4709,28 @@ def undercounted_finding(k: dict[str, Any], scope: dict, round_no: int | None) -
                  if f["table"] == k["table"]), {})
     base = _base_name(k["attribute"])
     others = "; ".join(f"{t}: {n:,.0f}" for t, n in sorted(k["by_table"].items(), key=lambda x: -x[1]))
+    # names and texts people will read: the attribute's own name (the connector shows it in lower case), and no table
+    shown = str(k.get("display") or " ".join("ID" if w == "id" else w[:1].upper() + w[1:] for w in base.split()))
+    count = f"Distinct {shown} Count"
+    says = str(next((a.get("description") for a in scope.get("attributes") or [] if a["name"] == k["attribute"]), "") or "")
+    longer = f"To count different values, use the metric {count}: COUNT(DISTINCT) misses some of them."
+    hint = longer if len(says) + len(longer) + 2 <= DESCRIPTION_LIMIT else f"Count it with {count}."
     return integrity_finding(
         f"K-distinct-{_slug(base)}", f"COUNT(DISTINCT {base}) counts {k['alone']:,.0f} of {k['most']:,.0f}", "missing_metric",
         f"Several tables hold '{base}' ({others}). COUNT(DISTINCT \"{k['attribute']}\") reads one of them, whatever the "
         f"attribute's lookup table is, also next to a metric and when grouped, with no error",
         f"Add a governed count guided by '{home.get('anchor')}' ({k['table']}), so that it counts that table's values in "
         f"every query, and say in the attribute's description to use it. Changing the lookup table doesn't help. Approve, "
-        f"Modify (another table's values meant: name its metric), or Decline.", round_no=round_no, source="probe",
+        f"Modify (another table's values meant: name its metric; another name: it stands in both actions), or Decline.",
+        round_no=round_no, source="probe",
         actions=[{"kind": "create_conditional_metric", "args": {
-            "name": f"distinct {base}", "count_attribute": base, "base_metric": home.get("anchor"),
-            "description": f"Number of different {base} values on {k['table']}. Read with SUM(); use it instead of "
-                           f"COUNT(DISTINCT), which counts one of the tables that hold {base}."}}] if home.get("anchor") else None,
+            "name": count, "count_attribute": base, "base_metric": home.get("anchor"),
+            "description": f"How many different {shown} values there are. Read it with SUM(). Use it instead of "
+                           f"COUNT(DISTINCT) on {shown}, which misses some of them."}},
+                 {"kind": "rename_describe", "args": {"items": [{
+                     "object_type": "attribute", "current_name": base, "append": True,
+                     "description": hint}]}}]
+        if home.get("anchor") else None,
         checks=[{"command": "check", "expect": "no question counts the key with COUNT(DISTINCT)"}])
 
 
@@ -6709,7 +6723,7 @@ def _lookup_line(a: dict, retyped: bool, bits: list[str], kept: Iterable[str] = 
     if not attrs and not forms and not a.get("extends_table"):
         bits.append("new columns: attributes if a metric filters on them, otherwise forms")
     if not retyped:
-        bits.append(f"key column typed like '{key}'")
+        bits.append("columns typed as in the old table" if a.get("any_table") else f"key column typed like '{key}'")
     if a.get("load_format"):
         bits.append(f"load with {_format_text(a['load_format'])}")
     return "; ".join(bits) + "."
@@ -6738,8 +6752,10 @@ def replace_checklist(items: list[tuple[dict, bool]], export: dict | None) -> st
                         f"'{key}'); note the relationships that use '{old}' first, and have the same ones on the new table")
         lines.append(f"({i}) " + _lookup_line(a, retyped, bits, kept))
     files = any(not a.get("source_table") for a, _ in items)
+    shown, lookup = any(a.get("load_format") for a, _ in items), any(not a.get("any_table") for a, _ in items)
     return ("Replace " + (f"these {len(items)} tables" if len(items) > 1 else "this table") + ", in this order: (a) add the new "
-            "table to the model" + (" (a file with the import settings shown; its sources file is not loaded)" if files else "")
+            "table to the model" + ((" (a file with the import settings shown" if shown else " (a file")
+                                    + ("; its sources file is not loaded)" if lookup else ")") if files else "")
             + "; (b) map its columns to the EXISTING attributes and metrics named below, and delete any Studio makes for them "
             "(the columns are named as in the old table; the new one may call them something else); (c) check the relationships "
             "named below are declared on the new table; (d) delete the old table from the model, never an attribute (the derived "
@@ -8849,6 +8865,8 @@ def action_commands(action: dict, model_id: str, python: str = "python3") -> dic
             if otype == "model":
                 if it.get("new_name") or it.get("description") is None:
                     problems.append(f"{kind}: a model item takes only a description")
+                elif it.get("append"):
+                    problems.append(f"{kind}: append is for attributes and metrics: give the model's whole description")
             elif not it.get("current_name") or not (it.get("new_name") or it.get("description") is not None):
                 problems.append(f"{kind}: each item needs current_name and a new_name or description")
         argv = base + ["rename-describe", "--model-id", model_id, "--spec", RENAME_DESCRIBE_SPEC]
@@ -8930,11 +8948,11 @@ def action_commands(action: dict, model_id: str, python: str = "python3") -> dic
         return {"dry_run": argv + ["--dry-run"], "apply": argv, "manual": None, "problems": problems}
     if kind == "add_lookup_table":
         if a.get("source_table"):    # a table of a data source that takes the place of one: its columns may have other names
-            need("key_attribute")
+            need(*([] if a.get("any_table") else ["key_attribute"]))
             source_names()
         else:
-            need("csv", "key_attribute")
-        if a.get("extends_table") and not a.get("source_table"):   # the file must keep every column read from the old table
+            need("csv", *([] if a.get("any_table") else ["key_attribute"]))
+        if a.get("extends_table") and not a.get("source_table") and not (a.get("any_table") and not a.get("keep_columns")):   # the file must keep every column read from the old table
             keep = [str(c) for c in a.get("keep_columns") or []]
             cols = [str(c) for c in a.get("columns") or []] or _csv_header(str(a.get("csv_source") or a.get("csv") or ""), a.get("load_format"))
             if not keep:
@@ -9128,7 +9146,8 @@ def expected_changes(findings: list[dict], phase: int, rels: list[dict]) -> dict
             elif kind == "patch_model_object" and str(args.get("kind") or "").lower() == "attribute":
                 out["lookups"].append(str(args.get("object_name") or args.get("object_id") or ""))
             elif kind == "add_lookup_table":
-                out["lookups"].append(str(args.get("key_attribute") or ""))
+                if args.get("key_attribute"):
+                    out["lookups"].append(str(args["key_attribute"]))
                 if args.get("extends_table"):
                     out["replaced"].append(str(args["extends_table"]))
     again_declared = [(x["parent"].casefold(), x["child"].casefold()) for x in out["retyped"]]
@@ -9292,11 +9311,41 @@ def untokenized_expressions(kind: str, body: dict) -> list[str]:
     return build_mosaic.tokenize_columns(kind, copy.deepcopy(body))[1]
 
 
+def _own_descriptions(model: dict) -> dict[str, dict]:
+    import build_mosaic   # as in untokenized_expressions
+    return build_mosaic.own_descriptions(model)
+
+
+def replaced_by_hand(findings_doc: dict, export: dict | None, statuses: tuple[str, ...]) -> list[str]:
+    """Any table can be replaced, not only a lookup: `replace_table` {table, csv | source_table} becomes the step by hand
+    that a lookup's replacement gets (add_lookup_table with extends_table), without a key attribute. What the new table takes
+    over comes from the model export, so it needs one. Changes the actions in place; returns the problems."""
+    bad = []
+    for f in findings_doc.get("findings") or []:
+        for a in f.get("actions") or []:
+            if a.get("kind") != "replace_table":
+                continue
+            args = a.get("args") or {}
+            facts = reload_facts(export, str(args.get("table") or "")) if args.get("table") else None
+            if f.get("status") in statuses:
+                if not args.get("table") or bool(args.get("csv")) == bool(args.get("source_table")):
+                    bad.append(f"{f.get('id')}: replace_table needs table (the one to replace) and either csv or source_table")
+                elif export is None:
+                    bad.append(f"{f.get('id')}: replace_table: plan with --model-export, which says what reads '{args['table']}'")
+            columns = [str(c) for c in args.get("keep_columns") or []] or list(dict.fromkeys(c for c, _, _ in (facts or {}).get("columns") or []))
+            fmt = args.get("load_format") or load_formats(export).get(_table_key(str(args.get("table") or "")))
+            a.update(kind="add_lookup_table", args={**{k: v for k, v in args.items() if k != "table"}, "any_table": True,
+                                                    "extends_table": args.get("table"), "keep_columns": columns,
+                                                    **({"load_format": fmt} if fmt and args.get("csv") else {})})
+    return bad
+
+
 def build_plan(findings_doc: dict, *, model_id: str = "", statuses: tuple[str, ...] = PLANNED_STATUSES,
                python: str = "python3", quoting: str = "posix", project: str = "",
                bank: str = "question_bank.json", bundle_dir: str | None = None,
                scope: dict | None = None, export: dict | None = None) -> dict[str, Any]:
     findings_doc = copy.deepcopy(findings_doc)    # inline specs become file paths below; leave the input alone
+    replacing = replaced_by_hand(findings_doc, export, statuses)
     moved = objects_by_name(findings_doc, export, statuses) if export else ([], [])
     bundle = default_bundle_dir(str(findings_doc.get("model") or "")) if bundle_dir is None else bundle_dir.rstrip("/")
     copies: dict[str, str] = {}                   # bundle path -> source: lookup CSVs the scripts load
@@ -9312,7 +9361,7 @@ def build_plan(findings_doc: dict, *, model_id: str = "", statuses: tuple[str, .
     declined = tuple(f"{f['id']}:" for f in findings_doc.get("findings") or []
                      if f.get("id") and f.get("status") == "declined" and "declined" not in statuses)
     found = list(check_findings(findings_doc)["problems"])
-    problems: list[str] = [p for p in found if not (declined and p.startswith(declined))] + moved[0]
+    problems: list[str] = [p for p in found if not (declined and p.startswith(declined))] + moved[0] + replacing
     warnings: list[str] = list(moved[1]) + [f"{p} (declined, so not planned)" for p in found if declined and p.startswith(declined)]
     every = findings_doc.get("findings") or []
     by_id = {f.get("id"): f for f in every}
@@ -9471,7 +9520,7 @@ def build_plan(findings_doc: dict, *, model_id: str = "", statuses: tuple[str, .
     if merged["rename_describe"]:
         items = [dict(it, finding=c["finding"]) for c in merged["rename_describe"] for it in c.get("items") or []
                  if isinstance(it, dict)]
-        dup = _dupes([f"{it.get('object_type')}:{str(it.get('current_name') or '').casefold()}" for it in items])
+        dup = _dupes([f"{it.get('object_type')}:{str(it.get('current_name') or '').casefold()}" for it in items if not it.get("append")])
         if dup:
             problems.append(f"rename_describe: {dup} changed twice; merge them into one item")
         # A connector form name ('<attribute>__<form>', '<attribute> (<form>)') stands for its attribute: forms
@@ -9494,11 +9543,20 @@ def build_plan(findings_doc: dict, *, model_id: str = "", statuses: tuple[str, .
                                     f"attribute that covers its forms")
             by_attr.setdefault((base or cur).casefold(), []).append(it)
         for key, group in by_attr.items():
-            texts = {str(it.get("description")) for it in group if it.get("description") is not None}
+            texts = {str(it.get("description")) for it in group if it.get("description") is not None and not it.get("append")}
             if len(group) > 1 and len(texts) > 1:
                 problems.append(f"rename_describe: attribute '{key}' gets {len(texts)} different descriptions "
                                 f"({', '.join(str(it.get('current_name')) for it in group)}); forms share the "
                                 f"attribute's description, so give it one item")
+        if export:       # rename-describe refuses a text over the limit, and with it every name and description of the step
+            texts_now = {str(w["name"] or "").casefold(): [w["desc"], *w["forms"].values()]
+                         for w in _own_descriptions(_export_model(export) or {}).values()}
+            for it in items:
+                now = max((len(t or "") for t in texts_now.get(str(it.get("current_name") or "").casefold(), [])), default=0)
+                size = now + 2 + len(str(it.get("description") or ""))
+                if it.get("append") and size > DESCRIPTION_LIMIT:
+                    problems.append(f"{it['finding']}: '{it.get('current_name')}' would have a description of about {size} characters "
+                                    f"(max {DESCRIPTION_LIMIT}): give it a whole new description instead, without append")
         files[bundle_path(bundle, RENAME_DESCRIBE_SPEC)] = {"items": [{k: v for k, v in it.items() if k != "finding"}
                                                                 for it in items]}
         argv = [python, BUILD_SCRIPT, "rename-describe", "--model-id", mid, "--spec",
@@ -9775,7 +9833,8 @@ def build_plan(findings_doc: dict, *, model_id: str = "", statuses: tuple[str, .
             risks = [r for fid in ids for f in items if f["id"] == fid for r in (f.get("risks") or [])]
             olds = [str(la["extends_table"]) for la, _ in lookups if la.get("extends_table")]
             counts = [f"{word} {k}" for word, k in (("add", len(lookups) - len(olds)), ("replace", len(olds))) if k]
-            title = f"{' and '.join(counts)} lookup table{'s' if len(lookups) > 1 else ''}"
+            what = "table" if any(la.get("any_table") for la, _ in lookups) else "lookup table"
+            title = f"{' and '.join(counts)} {what}{'s' if len(lookups) > 1 else ''}"
             step = {"finding": ", ".join(ids), "title": title[0].upper() + title[1:], "kind": "add_lookup_table",
                     "dry_run": None, "apply": None, "manual": lookups_checklist(lookups, export),
                     "risks": list(dict.fromkeys(risks))}
@@ -9859,7 +9918,7 @@ def build_plan(findings_doc: dict, *, model_id: str = "", statuses: tuple[str, .
             warnings.append(f"phase {ph['phase']}: {ph['manual_steps']} manual step(s)")
         if unanswered.get(ph["phase"]):
             ph["blocked_by"] = unanswered[ph["phase"]]
-            warnings.append(f"phase {ph['phase']}: no script until these findings are answered: "
+            warnings.append(f"phase {ph['phase']}: it can't be applied until these findings are answered: "
                             f"{', '.join(unanswered[ph['phase']])}")
     # spec files that only blocked phases read are held back (not written) until those phases are answered, as the
     # apply command does: a file in the bundle should mean a script that runs reads it

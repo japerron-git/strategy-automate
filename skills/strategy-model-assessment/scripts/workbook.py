@@ -275,7 +275,7 @@ def _action_label(kind: str, args: dict) -> str:
             bits = [f"'{cur}' -> '{it['new_name']}'" if it.get("new_name") else f"'{cur}'"]
             if it.get("description") is not None:
                 d = str(it["description"])
-                bits.append("description: " + (d[:80].rstrip() + "…" if len(d) > 80 else d))
+                bits.append(("adds to the description: " if it.get("append") else "description: ") + (d[:80].rstrip() + "…" if len(d) > 80 else d))
             bits += [_carrier_text(c) for c in (it["carrier"] if isinstance(it.get("carrier"), list) else [it.get("carrier")])
                      if isinstance(c, dict)]
             lines.append(", ".join(bits))

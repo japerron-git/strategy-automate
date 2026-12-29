@@ -1075,9 +1075,10 @@ yet. With `extends_table` it takes that table's place, a step by hand like any r
 `attribute`, `elements`, `and` as a list of lists, `ranges` as a list of `[attribute, between, from, to]` or
 `[attribute, ge | gt | le | lt | eq, value]`, `level_rule`, `level_attribute`, `formula`,
 `join`, `format`, `description`, `replace`, `kind`, `object_id`, `json_file`, `spec`; for
-`add_lookup_table`: `csv`, `key_attribute`, `new_attributes`, `new_forms`; for `change_column_type`:
+`add_lookup_table`: `csv`, `key_attribute`, `new_attributes`, `new_forms`; for `replace_table` (any table, by hand, planned with
+`--model-export`): `table` and `csv` or `source_table`; for `change_column_type`:
 `column`, `type`, `date_format`, `table`; for `source_change`: `table`, `column`, `change`; for
-`wire_relationships`: `relationships`; for `create_formula_attribute`: see above; for `rename_describe`: `items`; for `write_ai_descriptions`: `objects` (none: all); for `patch_fact_metrics`: `spec` or inline `metrics` / `presets`; for `create_level_metric`: `name`, `source_metric`, `entity_attribute`, `inner`, `outer`;
+`wire_relationships`: `relationships`; for `create_formula_attribute`: see above; for `rename_describe`: `items` (an item's `"append": true` adds its text to the object's own description); for `write_ai_descriptions`: `objects` (none: all); for `patch_fact_metrics`: `spec` or inline `metrics` / `presets`; for `create_level_metric`: `name`, `source_metric`, `entity_attribute`, `inner`, `outer`;
 for `create_weighted_average`: `name`, exactly one of `value_attribute` / `value_metric`, `weight_metric`,
 `entity_attribute`, `numerator_name`, `denominator_name`). `entity_attribute` takes a list when the value is stored
 per combination (customer and survey). `patch_model_object` takes its request as `body`: `plan` writes it into the

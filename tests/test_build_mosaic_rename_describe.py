@@ -45,6 +45,42 @@ class ItemTests(unittest.TestCase):
         _dies(bm.rename_describe_items, {"items": []})
 
 
+class AppendTests(unittest.TestCase):
+    """A sentence added to what an object already says."""
+
+    def _writes(self, model, *items):
+        return bm.rename_describe_writes(model, "M1", bm.rename_describe_items(list(items)))
+
+    def _add(self, text="Count it with Region Count.", **kw):
+        return {"object_type": "attribute", "current_name": "region", "description": text, "append": True, **kw}
+
+    def test_the_text_there_stays_and_a_rerun_adds_nothing(self):
+        for old, new in (("Sales region", "Sales region. Count it with Region Count."), ("", "Count it with Region Count."),
+                         ("Sales region.", "Sales region. Count it with Region Count.")):
+            model = {"attributes": [{"information": {"objectId": "A1", "name": "Region", "description": old}}]}
+            writes, _ = self._writes(model, self._add())
+            self.assertEqual(writes[0][2]["information"]["description"], new)
+            model["attributes"][0]["information"]["description"] = new
+            self.assertEqual(self._writes(model, self._add())[0], [])
+
+    def test_it_goes_after_a_new_description_of_the_same_object(self):
+        writes, _ = self._writes(MODEL, self._add(), {"object_type": "attribute", "current_name": "Region", "description": "New."})
+        self.assertEqual(writes[0][2]["information"]["description"], "New. Count it with Region Count.")
+
+    def test_a_form_with_a_text_of_its_own_keeps_it(self):
+        model = {"attributes": [{"information": {"objectId": "A1", "name": "Region", "description": "Sales region."}, "forms": [
+            {"id": "K", "name": "ID", "description": "Region code."}, {"id": "D", "name": "DESC"}]}]}
+        writes, notes = self._writes(model, self._add())
+        self.assertEqual(writes[0][2]["_form_descriptions"], {"K": "Region code. Count it with Region Count."})
+        self.assertTrue(any("added to theirs" in n for n in notes))
+
+    def test_what_gets_too_long_is_refused(self):
+        model = {"attributes": [{"information": {"objectId": "A1", "name": "Region", "description": "x" * 240}}]}
+        _dies(self._writes, model, self._add())
+        _dies(bm.rename_describe_items, [{"object_type": "model", "description": "d", "append": True}])
+        _dies(bm.rename_describe_items, [self._add(text="", new_name="Area")])
+
+
 class WriteTests(unittest.TestCase):
     def test_time_attributes_get_descriptions_and_object_ids_resolve(self):
         # seen 2026-11-18: the connector's month__id / quarter__id are Studio time attributes, smartAttributes of

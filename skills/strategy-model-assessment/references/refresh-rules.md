@@ -22,6 +22,8 @@ every time the workbook is read.
 | A latest-period flag | `period_lookup` with just the period and the flag | Time attributes give no "latest" |
 | Describe codes of a table the model already has | `add_lookup_table` with `extends_table`, `keep_columns`, `columns`: one CSV keyed on its most detailed code | No second table or join; a replacement that drops a column its attributes read is refused |
 | "Replace table X with this file", or with a table of a data source (the user's decision) | The same, with X as `extends_table`; for a data source `source_table` in place of `csv` | Done by hand (the new table added, the same attributes and metrics mapped to it, X deleted) and checked afterwards. For a file, `plan` also checks that it keeps every column read from X |
+| Replace a table that isn't a lookup (a fact table, say) | `replace_table` with `table` (the old one) and `csv` or `source_table` | The same step by hand and the same checks, with no key attribute. Plan with `--model-export`: it says what reads each column |
+| Add a sentence to a description | `rename_describe` with `"append": true` on the item | Keeps what the object says, also when its forms carry the text, and adds nothing twice |
 | Declare parent → child | `wire_relationships` | One command in phase 3; `plan` ships the hints file |
 | Turn sentinels ("not available" written as a number) into blanks | `source_change` | The model has no command for value rewrites |
 | Add a flag or group that depends on one attribute's value | A lookup on that attribute (`new_attributes` for what metrics filter on) | Fast, replaceable, filterable |

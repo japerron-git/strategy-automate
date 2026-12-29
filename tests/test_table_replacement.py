@@ -199,5 +199,58 @@ class ReplacementPlanTests(unittest.TestCase):
         self.assertEqual(step["manual"].count("lookups/region.csv"), 1)
 
 
+class AnyTableTests(unittest.TestCase):
+    """replace_table: a table that is nobody's lookup, here one with a fact metric."""
+
+    TARGETS, NEWER = ({"objectId": i, "name": n} for i, n in (("T8", "targets.csv"), ("T9", "targets_2.csv")))
+
+    def export(self, on):
+        def edit(m):
+            m["information"] = {"name": "Store Sales", "objectId": "M"}
+            m["tables"].append(table(on, "STATUS", "TARGET"))
+            m["attributes"][0]["forms"][0]["expressions"].append({"expression": {"text": "STATUS"}, "tables": [on]})
+            m["factMetrics"].append({"information": {"objectId": "F1", "name": "Target"}, "fact": {"expressions": [
+                {"expression": {"text": "TARGET"}, "tables": [on]}]}})
+        return changed(BEFORE, edit)
+
+    def plan(self, export=True, **args):
+        with contextlib.redirect_stderr(io.StringIO()):
+            return am.build_plan({"version": 1, "model": "Store Sales", "findings": [{
+                "id": "F1", "title": "Newer targets", "category": "table", "impact": "medium", "effort": "small", "status": "approved",
+                "evidence": {"questions": []}, "recommendation": "r", "tests": ["Q1"],
+                "actions": [{"kind": "replace_table", "args": {"table": "targets.csv", **args}}]}]}, model_id="M",
+                export=self.export(self.TARGETS) if export else None)
+
+    def test_it_is_a_step_by_hand_that_names_what_reads_the_table(self):
+        plan = self.plan(csv="targets_2.csv", columns=["STATUS", "TARGET"])
+        self.assertEqual(plan["problems"], [])
+        (step,) = [s for p in plan["phases"] for s in p["steps"]]
+        self.assertEqual((plan["phases"][0]["phase"], step["title"]), (1, "Replace 1 table"))
+        self.assertIn("takes the place of 'targets.csv'", step["manual"])
+        self.assertIn("STATUS to the attribute 'Status'", step["manual"])
+        self.assertIn("TARGET to the fact metric 'Target'", step["manual"])
+        for word in ("<key", "None", "key column", "lookup", "sources file", "import settings"):
+            self.assertNotIn(word, step["manual"])
+        self.assertTrue(any("--replaced" in g["argv"] for g in step["guard_after"]))
+
+    def test_it_can_come_from_a_data_source(self):
+        plan = self.plan(source_table={"datasource": "WH", "namespace": "S", "table": "TARGETS_2027"})
+        self.assertEqual(plan["problems"], [])
+        self.assertIn("table 'TARGETS_2027' (S, data source WH)", plan["phases"][0]["steps"][0]["manual"])
+
+    def test_what_is_missing_is_a_problem(self):
+        self.assertTrue(any("--model-export" in p for p in self.plan(export=False, csv="t.csv")["problems"]))
+        self.assertTrue(any("either csv or source_table" in p for p in self.plan()["problems"]))
+        self.assertTrue(any("drops ['TARGET']" in p for p in self.plan(csv="t.csv", columns=["STATUS"])["problems"]))
+        self.assertTrue(any("no such table" in p for p in self.plan(csv="t.csv", table="other")["problems"]))
+
+    def test_a_metric_left_on_the_old_table_stops_the_phase(self):
+        before = self.export(self.TARGETS)
+        beside = changed(before, lambda m: m["tables"].append(table(self.NEWER, "STATUS", "TARGET")))
+        self.assertTrue(am.relationship_diff(before, beside, {"replaced": ["targets.csv"]})["replaced"][0]["problems"])
+        whole = am.relationship_diff(before, self.export(self.NEWER), {"replaced": ["targets.csv"]})
+        self.assertEqual(whole["replaced"][0]["problems"], [])
+
+
 if __name__ == "__main__":
     unittest.main()

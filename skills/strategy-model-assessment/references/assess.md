@@ -242,7 +242,7 @@ without one skip this, nothing else depends on it). Ask it two or three of the d
   - `M-several-tables` (low): fact metrics reading several tables. `A-unqueryable-columns`: listed columns the
     connector can't query (a name ending in `_`).
   - `K-distinct-<key>`: a key `COUNT(DISTINCT)` counts too low. The fix is a governed count guided by a fact metric, and a
-    line in the key's description; another lookup table doesn't help.
+    line in the key's description (both are in the finding's actions; a new name goes in both); another lookup table doesn't help.
   - `J-through-key-<table>`: attributes of one fact that don't filter the other facts sharing its key. They can, when each
     is declared many to many with the key on that table. Approve it only for attributes people filter other facts by
     ("orders of the customers with a claim of type X"); groups by such an attribute overlap.
@@ -435,7 +435,7 @@ Give each finding:
   `create_level_metric`, `create_weighted_average`, `delete_derived_metric`, `patch_model_object`,
   `patch_fact_metrics`, `add_lookup_table`, `change_column_type`, `source_change`, `wire_relationships`,
   `rename_describe`, `add_column_attribute`, `add_column_fact_metric`, `merge_attributes`,
-  `manual`). Args are listed in the memory note. Give `patch_fact_metrics` its spec inline (`args.metrics`) and
+  `replace_table`, `manual`). Args are listed in the memory note. Give `patch_fact_metrics` its spec inline (`args.metrics`) and
   `patch_model_object` its request (`args.body`): `plan` writes the files. An `object_id` always comes with the object's
   name (`object_name`).
   - Two attributes that mean the same thing (one per table) are one `merge_attributes` (`remove`, `into`): the kept one gets

@@ -217,7 +217,7 @@ def spec_lines(step: Step, files: dict[str, Any]) -> list[str]:
             bits = [f"'{it.get('current_name') or it.get('object_type')}'" + (f" -> '{it['new_name']}'" if it.get("new_name") else "")]
             if it.get("description") is not None:
                 text = str(it["description"])
-                bits.append("description: " + (text[:100].rstrip() + "..." if len(text) > 103 else text))
+                bits.append(("adds to the description: " if it.get("append") else "description: ") + (text[:100].rstrip() + "..." if len(text) > 103 else text))
             out.append(", ".join(bits))
         for r in spec.get("relationships") or []:
             was = f"{r['retype_from']} to " if r.get("retype_from") else ""
@@ -753,12 +753,41 @@ class PhaseRun:
             else:
                 self.apply(s)
 
+    def own_exports(self, s: Step) -> list[dict]:
+        """The exports taken before this step that only its own comparison reads. The phase's (before_phase<N>.json) stands
+        among them when the step is the first to change the structure, and must stay as the model was at first: the phase's
+        last comparisons read it, and find with it what any of the steps lost."""
+        def read_by(commands: Iterable[dict]) -> set[str]:
+            return {_flag(list(c.get("argv") or []), "--before") for c in commands}
+        steps = self.ph.get("steps") or []
+        others = read_by([*(g for st in steps if st is not s.raw for g in st.get("guard_after") or []),
+                          *(a["command"] for a in self.ph.get("after") or [] if a.get("command"))])
+        mine = read_by(s.raw.get("guard_after") or []) - others
+        return [g for g in s.raw.get("guard_before") or [] if _flag(list(g.get("argv") or []), "--out") in mine
+                and not re.search(r"before_phase\d+\.json$", _flag(list(g.get("argv") or []), "--out"))]
+
+    def look_again(self, s: Step) -> None:
+        """A step skipped at first and asked for now: the steps after it have changed the model, as planned, so its own
+        comparison needs the model as it is now. Once only: what is done by hand from here on has to show in it."""
+        entry = self.results["steps"].get(str(s.n)) or {}
+        if entry.get("status") != "skipped" or not entry.get("untouched"):
+            return
+        mine = self.own_exports(s)
+        if mine:
+            self.log.say(f"The model changed since step {s.n} was skipped: it is saved again, to compare this step alone.")
+            self.exports(mine, s)
+        del self.results["steps"][str(s.n)]
+        self.results["compared"] = [n for n in self.results.get("compared") or [] if n != s.n]      # skipped again: look again
+        self.save()
+
     def alone(self, s: Step) -> None:
         guards = self.results["exports"]
         if s.raw.get("guard_before") and s.n not in guards:   # a rerun compares with the model as it was at first
             self.exports(s.raw["guard_before"], s)
             guards.append(s.n)
             self.save()
+        elif s.raw.get("guard_before"):
+            self.look_again(s)
         if self.status(s) not in DONE and not self.held_back(s):
             self.log.say()
             for r in s.raw.get("risks") or []:
@@ -781,6 +810,8 @@ class PhaseRun:
         if s.raw.get("guard_after") and s.n not in (self.results.get("compared") or []):
             self.exports(s.raw["guard_after"], s)
             self.results.setdefault("compared", []).append(s.n)
+            if self.status(s) == "skipped":       # nothing of it is in the model: compared, not only answered
+                self.results["steps"][str(s.n)]["untouched"] = True
             self.save()
 
     def by_hand(self, s: Step) -> None:

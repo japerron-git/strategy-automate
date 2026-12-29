@@ -459,6 +459,99 @@ class ReplacedTableTests(ApplyCase):
         self.assertEqual(run.results["compared"], [1])
 
 
+class SkippedAndDoneLaterTests(ApplyCase):
+    """A table replacement skipped at first, a merge after it in the same phase, and the replacement done on a rerun."""
+
+    LATER = {"objectId": "A5", "name": "Status (1)"}
+
+    def setUp(self):
+        super().setUp()
+        self.replaced, self.merged, self.lost = "", False, False
+        owner = trt.link(trt.ORDERS) | {"parent": {"objectId": "A7", "name": "Region"}, "child": {"objectId": "A1", "name": "Status"}}
+
+        def now():
+            doc = {"": trt.BEFORE, "whole": trt.DONE, "half": trt.changed(
+                trt.DONE, lambda m: m["tables"].append(trt.table(trt.OLD, "STATUS", "status_group")))}[self.replaced]
+
+            def edit(m):
+                m.update(information={"name": "Store Sales", "objectId": MID}, metrics=[])
+                m["attributes"].append(trt.attribute("A7", "Region", "REGION", trt.ORDERS, trt.ORDERS))
+                if not self.merged:
+                    m["attributes"].append(trt.attribute("A5", "Status (1)", "STATUS", trt.ORDERS, trt.ORDERS))
+                if not self.lost:
+                    m["hierarchy"]["relationships"].append(owner)
+            return trt.changed(doc, edit)
+        self.model.export = now
+        build = self.model.build
+
+        def merge(a):
+            if a[0] == "merge-attributes" and "--dry-run" not in a:
+                self.merged, self.lost = True, self.loses
+                return 0, "merged"
+            return (0, "would merge") if a[0] == "merge-attributes" else build(a)
+        self.model.build, self.loses = merge, False
+        with open(os.path.join(self.root, "status_map_2.csv"), "w", encoding="utf-8") as f:
+            f.write("STATUS,status_group\nA,Open\n")
+        self.made = self.plan(
+            finding("F2", [{"kind": "add_lookup_table", "args": {
+                "csv": "status_map_2.csv", "key_attribute": "Status", "extends_table": "status_map.csv",
+                "keep_columns": ["STATUS", "status_group"], "columns": ["STATUS", "status_group"]}}], "lookup"),
+            finding("F3", [{"kind": "merge_attributes", "args": {"remove": "Status (1)", "into": "Status"}}], "lookup"))
+
+    def go(self, by_hand, does=""):
+        """One run: the answer to the step by hand, and what is done in Studio before it is given."""
+        def ask(q):
+            if q.kind == "manual":
+                self.replaced = does or self.replaced
+                return by_hand
+            return "y"
+        self.assertEqual(core.install(self.made, core.phase_of(self.made, 2), self.root, self.root), [])
+        log = core.Log(core.bundle_of(self.made, self.root), 2, self.screen.append)
+        run = core.PhaseRun(self.made, 2, root=self.root, ask=ask, log=log, run=self.model)
+        try:
+            run.run_all("Store Sales")
+            return ""
+        except core.Stop as e:
+            return e.text
+        finally:
+            log.close()
+
+    def exported(self, name):
+        return [c[c.index("--out") + 1].rsplit("/", 1)[1] for c in self.model.calls if c[0] == "export-model"].count(name)
+
+    def test_the_other_steps_changes_dont_stop_it(self):
+        self.assertEqual(self.go("s"), "")
+        self.assertEqual(self.go("y", "whole"), "", self.text())
+        self.assertEqual((self.exported("before_phase2_reload.json"), self.exported("before_phase2.json")), (2, 1))
+        self.assertIn("The model changed since step 1 was skipped", self.text())
+
+    def test_skipped_twice_and_done_the_third_time(self):
+        self.assertEqual([self.go("s"), self.go("s"), self.go("y", "whole")], ["", "", ""], self.text())
+        self.assertEqual((self.exported("before_phase2_reload.json"), self.exported("before_phase2.json")), (3, 1))
+
+    def test_a_relationship_a_later_step_lost_still_stops_the_phase(self):
+        self.loses = True
+        self.assertIn("the comparison found something to put right", self.go("s"))
+        self.screen.clear()
+        why = self.go("y", "whole")
+        self.assertIn("Stopped around step 2: the comparison found something to put right", why)      # not step 1's own
+        self.assertIn("STOP: 1 relationship(s) lost: region -> status", self.text())
+        self.assertEqual(self.exported("before_phase2.json"), 1)            # the phase's own export is never taken again
+        self.assertNotIn("publish", [c[0] for c in self.model.calls])
+
+    def test_the_export_is_taken_again_once_not_after_work_in_studio_began(self):
+        self.assertEqual(self.go("s"), "")
+        self.assertIn("Stopped by you", self.go("n", "half"))               # begun, then stopped
+        self.assertIn("around step 1", self.go("y"))
+        self.assertIn("the old table 'status_map.csv' is still in the model", self.text())
+        self.assertEqual(self.exported("before_phase2_reload.json"), 2)
+
+    def test_a_skip_that_left_half_the_work_keeps_the_first_export(self):
+        self.assertIn("around step 1", self.go("s", "half"))
+        self.assertIn("around step 1", self.go("s"))
+        self.assertEqual(self.exported("before_phase2_reload.json"), 1)
+
+
 class RefusalTests(ApplyCase):
     def check(self, plan, findings=None, phase=5):
         return core.check_plan(plan, core.phase_of(plan, phase), self.root, findings)
