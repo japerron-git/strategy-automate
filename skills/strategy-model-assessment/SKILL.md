@@ -1,6 +1,6 @@
 ---
 name: strategy-model-assessment
-description: Assess an existing Strategy Mosaic model against live data and the business it serves, and see the fixes through. Four jobs. Assess - scope the model, research its use cases with cited sources, run a graded question bank through the Mosaic connector, report findings. Review - record the user's approve, decline or modify decisions (in the conversation or an Excel workbook) and write the ordered change plan they apply themselves. Verify - after a phase is applied, ask the same questions again. Blind test - can a newcomer find the right metrics. Use it for "assess this model", "how good is this model", "what's missing", "test the model with business questions", "is it ready for production", "plan the approved changes", "I applied phase 2, check it" or "blind test".
+description: Assess an existing Strategy Mosaic model against live data and the business it serves, and see the fixes through. Four jobs. Assess - scope the model, research its use cases with cited sources, run a graded question bank through the Mosaic connector, report findings. Review - record the user's approve, decline or modify decisions (in the conversation or an Excel workbook) and write the ordered change plan they apply themselves. Verify - after a phase is applied, ask the same questions again. Blind test - can a newcomer find the right metrics. Shorter jobs - a health check in one command, a regression run, adding a few metrics, names and descriptions only. Use it for "assess this model", "how good is this model", "what's missing", "test the model with business questions", "is it ready for production", "plan the approved changes", "I applied phase 2, check it", "blind test", "health check", "did anything break" or "add metrics".
 ---
 
 # Strategy Model Assessment (evidence-based review → change plan → verified fixes)
@@ -17,6 +17,20 @@ schema. Any model, any stage: the same method serves a raw automated build and a
 | "here are my decisions", "plan the approved changes", "I filled in the workbook" | 2 Review | `references/review.md` | a change plan, and one command per phase for the user |
 | "I applied phase N", "did the fixes work", "re-test" | 3 Verify | `references/verify.md` | findings verified or failed, regressions as new findings |
 | "blind test", "could someone new answer these" | 4 Blind test | `references/blind-test.md` | how discoverable the right metrics are |
+
+Shorter jobs, each complete on its own. None needs an assessment first, except the regression, which repeats its questions:
+
+| The user says | Do | Ends with |
+|---|---|---|
+| "a health check", "anything broken in this model?" | `python3 $S/health.py --project "<project>" --model "<model>"` (about 300 queries, 3 minutes; `--estimate` first for a large model) | findings to decide on, a workbook |
+| "did anything break?", "run the regression" | `python3 $S/regression.py --project "<project>"` in the assessment's folder | which answers got worse |
+| "add metrics", "which KPIs are missing" | read `references/add-metrics.md` | up to ten metrics to decide on |
+| "fix the names", "write descriptions" | read `references/names.md` | texts to decide on |
+
+A **health check** reads structure and data only. It can't tell whether a metric means what its name says, and it has no score: on
+a model with a full review it found 12 of 17 findings, and missed those about meaning. Say that when you give its results, and
+never call it an assessment. Its findings are decided and planned with `references/review.md`, in its folder
+(`ignore/health/<model>/`).
 
 ```
 1 assess ──► (4 blind test) ──► 2 review: decisions, plan ──► the user applies a phase ──► 3 verify ──► next phase

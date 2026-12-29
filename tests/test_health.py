@@ -207,6 +207,12 @@ class RunTests(unittest.TestCase):
         self.assertIn("the check 'scope' failed", err)
         self.assertFalse(os.path.exists(os.path.join(self.dir, "findings.json")))
 
+    def test_the_estimate_asks_nothing_after_the_scope(self):
+        code, out, _ = self._run("--estimate")
+        self.assertEqual((code, os.listdir(self.dir)), (0, ["scope.json"]))
+        self.assertIn("The scope took 1 calls", out)
+        self.assertRegex(out, r"at least [1-9]\d* more")
+
     def test_replay_mode_says_which_replies_are_missing(self):
         with tempfile.TemporaryDirectory() as replies, contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
             code = health.main(["--project", "p", "--model", "m", "--dir", self.dir, "--replies", replies])

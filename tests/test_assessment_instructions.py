@@ -16,7 +16,8 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 SKILL = ROOT / "skills" / "strategy-model-assessment"
 TEXTS = [SKILL / "SKILL.md", *sorted((SKILL / "references").glob("*.md"))]
 WRITTEN = {"ontology_notes.md"}          # files a job writes, not files of the skill
-SCRIPTS = ("connect.py", "assess_model.py", "workbook.py", "decisions.py", "apply_plan.py")
+SCRIPTS = ("connect.py", "assess_model.py", "workbook.py", "decisions.py", "apply_plan.py", "batch_check.py", "health.py", "regression.py")
+OPTIONS_ONLY = ("connect.py", "health.py", "regression.py")
 CALL = re.compile(r"(?:python3? )?(?:\$S/|skills/strategy-model-assessment/scripts/)?\b(" + "|".join(map(re.escape, SCRIPTS))
                   + r")\s+([^`]*?)(?=`|\n```|\n\n|\n\s*python3 |#)")
 
@@ -34,7 +35,7 @@ def calls():
             words = m.group(2).replace("\\\n", " ").split()
             while words and words[0].startswith("--"):          # options before the command (--replies <folder>)
                 words = words[2:]
-            if m.group(1) == "connect.py":                         # it has options only
+            if m.group(1) in OPTIONS_ONLY:                         # it has options only
                 if "--project" in m.group(2):
                     yield path.name, m.group(1), "", re.findall(r"(?<![\w-])--[a-z][a-z-]*", m.group(2))
             elif words and re.fullmatch(r"[a-z][a-z-]*", words[0]):

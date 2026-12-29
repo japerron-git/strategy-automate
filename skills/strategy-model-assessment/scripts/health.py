@@ -2,7 +2,7 @@
 """A health check of a model in one command, with no AI: what the structure and the data show by themselves.
 
   health.py --project "<project>" --model "<model>"            signs in, saves the model export, runs the checks, writes findings
-  health.py --project ... --model ... --estimate               how many queries it would make at most, after the scope
+  health.py --project ... --model ... --estimate               reads the scope, then says how many more calls it would make
 
 It runs the assessment's own checks (scope, relationships, column roles, join paths, probe, lookups), turns what they show into
 findings in the usual format, and writes a workbook. It only reads. The findings can be decided and planned like any others
@@ -25,6 +25,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 import time
 from typing import Any, Callable, Iterable
 
@@ -448,16 +449,39 @@ def _say(text: str) -> None:
     print(f"[health] {text}", file=sys.stderr, flush=True)
 
 
-def run_stage(argv: list[str], out: str, runner: Counted) -> None:
+def run_command(argv: list[str], runner_factory: Any) -> tuple[int, str]:
+    """(exit code, what it printed) of one of the assessment's commands."""
     printed = io.StringIO()
     with contextlib.redirect_stdout(printed):
-        code = am.main([*argv, "--out", out], runner_factory=lambda _: runner)
+        code = am.main(argv, runner_factory=runner_factory)
+    return code, printed.getvalue()
+
+
+def run_stage(argv: list[str], out: str, runner: Counted) -> None:
+    code, printed = run_command([*argv, "--out", out], lambda _: runner)
     if code == 3:
-        doc = connect._first_json(printed.getvalue())
+        doc = connect._first_json(printed)
         raise Halt(3, f"{doc.get('pending', 'Some')} replies are missing: make the calls listed in {doc.get('pending_file', 'pending.json')}, "
                       f"save them, and run the same command again")
     if code:
-        raise Halt(2, f"the check '{argv[0]}' failed" + (f": {printed.getvalue().strip()[-300:]}" if printed.getvalue().strip() else ""))
+        raise Halt(2, f"the check '{argv[0]}' failed" + (f": {printed.strip()[-300:]}" if printed.strip() else ""))
+
+
+def dry_count(todo: list[tuple[str, str, list[str]]], folder: str) -> int:
+    """How many calls the checks would make first, asking nothing: replay mode without a reply. Files go to a temporary folder."""
+    total = 0
+    with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stderr(io.StringIO()):
+        for name, out, argv in todo:
+            if name not in ("relationships", "roles", "join_paths", "probes"):      # lookups needs what the others found: a few calls
+                continue
+            runner = am.ReplayRunner(os.path.join(tmp, name))
+            argv = [os.path.join(tmp, os.path.basename(x)) if x.startswith(folder) and not os.path.exists(x) else x for x in argv]
+            if name == "roles":                                                # it reads the relationships
+                am._write_json(os.path.join(tmp, "relationships.json"), {})
+                argv = [os.path.join(tmp, "relationships.json") if x.endswith("relationships.json") else x for x in argv]
+            run_command([*argv, "--out", os.path.join(tmp, os.path.basename(out))], lambda _, r=runner: r)
+            total += len(runner.pending)
+    return total
 
 
 def get_export(project: str, model: str, path: str) -> tuple[str, str]:
@@ -498,7 +522,7 @@ def main(argv: list[str] | None = None, runner_factory: Callable[[], Any] | None
     ap.add_argument("--where", default="", help="only these rows: a SQL condition, for a large model")
     ap.add_argument("--replies", default="", help="replay mode: the folder with the connector's saved replies")
     ap.add_argument("--no-workbook", action="store_true")
-    ap.add_argument("--estimate", action="store_true", help="stop after the scope and say how many queries the largest check would make")
+    ap.add_argument("--estimate", action="store_true", help="stop after the scope and say how many calls the rest would make")
     args = ap.parse_args(argv)
     folder = args.dir or os.path.join(apply_core.ROOT, "ignore", "health", am._slug(args.model))
     os.makedirs(folder, exist_ok=True)
@@ -516,8 +540,9 @@ def main(argv: list[str] | None = None, runner_factory: Callable[[], Any] | None
             _say(f"{name.replace('_', ' ')} ...")
             run_stage(stage, out, runner)
             if args.estimate:
-                est = am.join_path_plan(_load(out), _load(export) if export else None, filter_sample=FILTER_SAMPLE if export else 8)
-                print(json.dumps({"scope": runner.calls.get("scope", 0), "join_paths_up_to": est["queries"] + est.get("repeat_tests_up_to", 0)}))
+                count = dry_count(stages(args.project, args.model, folder, export, args.where)[1:], folder)
+                print(f"The scope took {runner.calls.get('scope', 0)} calls. The other checks make at least {count} more, and follow up on "
+                      f"what they find: expect 1.5 to 2 times that.")
                 return 0
         runner.stage = "zeros"
         zeros = ratio_zeros(runner, args.project, _load(os.path.join(folder, "scope.json")), _load(os.path.join(folder, "probes.json")), args.where)
