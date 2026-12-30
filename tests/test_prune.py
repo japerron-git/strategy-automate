@@ -197,7 +197,7 @@ class PruneTests(unittest.TestCase):
             self.assertIn("Return Rate: can be deleted\n", self._run()[0])
 
     def test_dependents_found_or_unknown_stop_every_deletion(self):
-        for uses, words in (({"state": "found", "found": [{"kind": "agent", "name": "Helper"}], "problems": []}, "Dependents of the model, found: agent: Helper. Nothing says"),
+        for uses, words in (({"state": "found", "found": [{"kind": "agent", "name": "Helper"}], "problems": []}, "Dependents of the model, found: agent: Helper. Which metrics they read isn't checked"),
                             ({"state": "unknown", "found": [], "problems": ["quick search failed"]}, "Dependents of the model, unknown: quick search failed.")):
             text, doc = self._run(uses)
             self.assertIn(f"Return Rate: can't be deleted. dependents {uses['state']}\n", text)

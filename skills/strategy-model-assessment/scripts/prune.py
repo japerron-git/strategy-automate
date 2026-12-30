@@ -138,7 +138,7 @@ def report(name: str, bank: dict | None, meta: dict, rows: list[dict], problem: 
                                         "nothing found in the way, but not proposed (see above)" if problem else "can be deleted")]
     if uses:
         lines.append(f"Dependents of the model, {uses['state']}: {dependents.told(uses)}." + (
-            " Nothing says which metrics they read, so none is proposed." if uses["state"] == dependents.FOUND else ""))
+            " Which metrics they read isn't checked, so none is proposed." if uses["state"] == dependents.FOUND else ""))
     elif rows:
         lines.append("Dependents of the model weren't searched: none of these could be deleted anyway.")
     return "\n".join(lines)
