@@ -54,6 +54,13 @@ def unused(bank: dict, model: dict) -> list[dict[str, Any]]:
             for n in names if n.casefold() not in used]
 
 
+def added_by(findings: dict | None) -> dict[str, str]:
+    """Metric (lower case) -> the finding of this assessment that added it. Seen on a real one: 20 metrics the user had approved
+    were read by no question, because the questions went on computing the same number themselves."""
+    return {str((a.get("args") or {}).get("name")).casefold(): str(f.get("id")) for f in (findings or {}).get("findings") or []
+            if f.get("status") in ("applied", "verified") for a in f.get("actions") or [] if a.get("kind") in batch_check.METRIC_KINDS}
+
+
 def bank_problem(bank: dict | None, meta: dict, model: dict, scope: dict | None) -> str:
     """Why this bank can't carry a deletion, or ''."""
     name = _info(model)[0]
@@ -79,17 +86,16 @@ def in_the_way(m: dict, uses: dict | None) -> list[str]:
     out = [FACT] if m["fact"] else []
     if m["read_by"]:
         out.append(f"another metric reads it: {', '.join(m['read_by'])}")
-    if uses and uses["state"] == dependents.FOUND:
-        out.append(f"dependents found: {dependents.told(uses)}. Nothing says which metrics they read")
-    elif uses and uses["state"] == dependents.UNKNOWN:
-        out.append(f"dependents unknown: {dependents.told(uses)}")
+    if uses and uses["state"] != dependents.NONE:
+        out.append(f"dependents {uses['state']}")
     return out
 
 
 def finding(n: int, m: dict, questions: int) -> dict[str, Any]:
+    added = f" It was added by {m['added_by']} of this assessment, which was approved." if m.get("added_by") else ""
     return {"id": f"P{n:03d}", "title": f"No question reads the metric '{m['name']}'", "category": "metric_defect", "impact": "low", "effort": "small",
             "evidence": {"questions": [], "observed": f"None of the {questions} questions with SQL reads it, and no other metric does. No dashboard, "
-                                                      f"report, agent or ontology was found that uses the model.",
+                                                      f"report, agent or ontology was found that uses the model.{added}",
                          "expected": "Every metric in the model's description is one that somebody uses"},
             "recommendation": f"Delete '{m['name']}', if you know of nobody who uses it. Each session with the model reads every metric before its first question.",
             "actions": [{"kind": "delete_derived_metric", "args": {"name": m["name"]}}],
@@ -110,9 +116,13 @@ def report(name: str, bank: dict | None, meta: dict, rows: list[dict], problem: 
     for m in rows:
         why = in_the_way(m, uses)
         lines += [f"  {m['name']}: " + (f"can't be deleted. {'; '.join(why)}" if why else
-                                        "nothing found in the way, but not proposed (see above)" if problem else "can be deleted")]
-    if rows and not uses:
-        lines.append("What uses the model wasn't searched: none of these could be deleted anyway.")
+                                        "nothing found in the way, but not proposed (see above)" if problem else "can be deleted")
+                  + (f" (added by {m['added_by']} of this assessment, which you approved)" if m.get("added_by") else "")]
+    if uses:
+        lines.append(f"Dependents of the model, {uses['state']}: {dependents.told(uses)}." + (
+            " Nothing says which metrics they read, so none is proposed." if uses["state"] == dependents.FOUND else ""))
+    elif rows:
+        lines.append("Dependents of the model weren't searched: none of these could be deleted anyway.")
     return "\n".join(lines)
 
 
@@ -142,7 +152,8 @@ def main(argv: list[str] | None = None, look: Any = None) -> int:
         return 2
     bank, meta = beside("question_bank.json"), beside("meta.json") or {}
     problem = bank_problem(bank, meta, model, beside("scope.json"))
-    rows = unused(bank or {}, model) if am.names_in_bank(bank or {}) else []
+    added = added_by(beside("findings.json"))
+    rows = [{**m, "added_by": added.get(m["name"].casefold(), "")} for m in unused(bank or {}, model)] if am.names_in_bank(bank or {}) else []
     free = [m for m in rows if not in_the_way(m, None)]
     uses = (look or dependents.look)(args.project, name, model_id, [m["name"] for m in free]) if free else None
     print(report(name, bank, meta, rows, problem, uses, len(model.get("metrics") or []) + len(model.get("factMetrics") or [])))

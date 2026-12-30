@@ -169,11 +169,22 @@ class PruneTests(unittest.TestCase):
                          [("proposed", {"name": "Margin Share"}), ("proposed", {"name": "Return Rate"})])
         self.assertEqual(am.check_findings(doc), {"problems": [], "warnings": []})
 
+    def test_a_metric_this_assessment_added_is_named_as_such(self):
+        am._write_json(os.path.join(self.dir, "findings.json"), {"findings": [
+            {"id": "F007", "status": "verified", "actions": [{"kind": "create_compound_metric", "args": {"name": "return rate"}}]},
+            {"id": "F008", "status": "declined", "actions": [{"kind": "create_compound_metric", "args": {"name": "Margin Share"}}]}]})
+        text, doc = self._run()
+        self.assertIn("Return Rate: can be deleted (added by F007 of this assessment, which you approved)", text)
+        self.assertIn("Margin Share: can be deleted\n", text)
+        self.assertIn("added by F007", doc["findings"][1]["evidence"]["observed"])
+        self.assertNotIn("added by", doc["findings"][0]["evidence"]["observed"])
+
     def test_dependents_found_or_unknown_stop_every_deletion(self):
-        for uses, words in (({"state": "found", "found": [{"kind": "agent", "name": "Helper"}], "problems": []}, "dependents found: agent: Helper"),
-                            ({"state": "unknown", "found": [], "problems": ["quick search failed"]}, "dependents unknown: quick search failed")):
+        for uses, words in (({"state": "found", "found": [{"kind": "agent", "name": "Helper"}], "problems": []}, "Dependents of the model, found: agent: Helper. Nothing says"),
+                            ({"state": "unknown", "found": [], "problems": ["quick search failed"]}, "Dependents of the model, unknown: quick search failed.")):
             text, doc = self._run(uses)
-            self.assertIn(f"Return Rate: can't be deleted. {words}", text)
+            self.assertIn(f"Return Rate: can't be deleted. dependents {uses['state']}\n", text)
+            self.assertEqual(text.count(words), 1)
             self.assertIsNone(doc)
 
     def test_a_quick_bank_lists_and_proposes_nothing(self):
