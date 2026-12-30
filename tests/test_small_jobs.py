@@ -14,6 +14,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "skills", "strategy-model-assessment", "scripts"))
@@ -28,6 +29,7 @@ SCOPE = {"model": "Store Sales", "attributes": [{"name": "Region", "type": "varc
          "metrics": [{"name": "Sales", "type": "double", "description": "Net of discounts.", "formula": "sum(orders.sales)"},
                      {"name": "Orders", "type": "bigint", "description": "", "formula": "count(orders.id)"},
                      {"name": "Average Order", "type": "double", "description": "d", "formula": "({Sales}/Orders)"}]}
+CASE = {"who": "The buyers, every month", "decides": "which products to drop"}
 THREE = {"questions": ["How much came back?", "Which stores get most returns?", "Is it getting worse?"]}
 
 
@@ -54,8 +56,11 @@ def _plan(findings):
 
 
 class MetricBatchTests(unittest.TestCase):
+    def _check(self, *findings):
+        return batch_check.check_metrics({"findings": list(findings)}, SCOPE)
+
     def _problems(self, *findings):
-        return batch_check.check_metrics({"findings": list(findings)}, SCOPE)["problems"]
+        return self._check(*findings)["problems"]
 
     def test_a_metric_that_earns_its_place(self):
         out = batch_check.check_metrics({"findings": [_metric()]}, SCOPE)
@@ -63,10 +68,49 @@ class MetricBatchTests(unittest.TestCase):
         self.assertGreater(out["adds"]["est_tokens"], 10)
         self.assertRegex(out["adds"]["share_of_description"], r"^\d+\.\d%$")
 
-    def test_it_serves_three_different_questions_or_a_named_use_case(self):
-        self.assertIn("serves 1 question(s)", self._problems(_metric(serves={"questions": ["a?", "a?", " a? "]}))[0])
+    def test_it_serves_three_different_questions_or_a_use_case(self):
+        self.assertIn("serves 1 question(s)", self._problems(_metric(serves={"questions": ["a?", "A?", " a? "]}))[0])
+        self.assertIn("serves 1 question(s)", self._problems(_metric(serves={"questions": "Which stores?"}))[0])
         self.assertIn("serves 0 question(s)", self._problems(_metric(serves=None))[0])
-        self.assertEqual(self._problems(_metric(serves={"use_case": "Monthly returns review"})), [])
+        self.assertEqual(self._problems(_metric(serves={"use_case": CASE})), [])
+
+    def test_a_use_case_says_who_uses_it_and_what_they_decide(self):
+        # seen live 2026-12-30: "<team> needs <thing>" passed as a use case
+        got = self._problems(_metric(serves={"use_case": "Buying needs returns"}))
+        self.assertIn("who uses it and what they decide with it ('Buying needs returns' doesn't)", got[0])
+        for case in ({"who": "Buyers"}, {"who": " ", "decides": "what to drop"}, {}):
+            self.assertEqual(len(self._problems(_metric(serves={"use_case": case}))), 1, case)
+
+    def test_the_script_does_not_judge_what_was_written(self):
+        out = self._check(_metric(serves={"use_case": {"who": "x", "decides": "y"}}))
+        self.assertEqual(out["problems"], [])
+        self.assertIn("  Used by: x. Decides with it: y", out["metrics"][0]["for_the_user"])
+
+    def test_a_metric_shares_the_questions_of_one_it_is_built_on(self):
+        # the shape of a real batch (2026-12-30): three questions between a count and the same count for a period
+        count = _finding("N1", "add_column_fact_metric", {"questions": ["Up or down?"], "use_case": "Buying needs returns"},
+                         name="Returns", column="return id", function="count", description="d")
+        year = _finding("N2", "create_conditional_metric", {"questions": ["How many last year?", "Which stores have most?"]},
+                        name="Returns (12m)", source_metric="returns", ranges=[["Order Date", "between", "2025-01-01", "2025-12-31"]], description="d")
+        out = self._check(count, year)
+        self.assertEqual(out["problems"], [])
+        told = out["metrics"][0]["for_the_user"]
+        self.assertIn("  Question: Up or down?", told)
+        self.assertIn("  Question: How many last year? (of a metric in the same family)", told)
+        self.assertTrue(any("Buying needs returns (not said: who" in x for x in told))
+        rate = _metric("Return Rate", "{Returns (12m)} / Orders", serves=None)
+        self.assertEqual(self._problems(count, year, dict(rate, id="N3")), [])
+        alone = dict(_metric("Margin", serves={"questions": ["a?", "b?"]}), id="N4")
+        self.assertEqual([p[:14] for p in self._problems(count, year, alone)], ["N4: 'Margin' s"])
+
+    def test_an_unclear_term_keeps_the_question_and_the_answer(self):
+        term = {"term": "returns", "asked": "Do exchanges count?", "answer": "no, money back only"}
+        out = self._check(dict(_metric(), terms=[term]))
+        self.assertEqual(out["problems"], [])
+        self.assertIn("  Asked about 'returns': Do exchanges count? You said: no, money back only", out["metrics"][0]["for_the_user"])
+        self.assertIn("  Unclear terms: you were asked about none.", self._check(_metric())["metrics"][0]["for_the_user"])
+        self.assertIn("the term 'returns' has no answer", self._problems(dict(_metric(), terms=[{**term, "answer": ""}]))[0])
+        self.assertIn("terms is a list", self._problems(dict(_metric(), terms="returns"))[0])
 
     def test_it_repeats_no_metric(self):
         self.assertIn("already has a metric called 'Sales'", self._problems(_metric(name="sales"))[0])
@@ -87,6 +131,44 @@ class MetricBatchTests(unittest.TestCase):
     def test_it_plans_from_the_findings_alone(self):
         code, out = _plan([_metric()])
         self.assertEqual((code, out["problems"], out["phases"]), (0, [], [5]))
+
+
+class FolderTests(unittest.TestCase):
+    """A second batch on the same model never overwrites the first, nor what its plan left under ignore/apply/."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = tmp.name
+
+    def _folder(self, job="metrics"):
+        with mock.patch.object(batch_check, "ROOT", self.root), contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(batch_check.main(["folder", "--job", job, "--project", "Retail", "--model", "Store Sales"]), 0)
+        return json.loads(out.getvalue())
+
+    def test_a_second_batch_gets_a_folder_of_its_own(self):
+        first = self._folder()
+        self.assertEqual(os.path.basename(first["folder"]), "store-sales-metrics")
+        self.assertEqual(self._folder()["folder"], first["folder"])        # nothing in it yet
+        kept = os.path.join(first["folder"], "findings.json")
+        am._write_json(kept, {"findings": [_metric()]})
+        second = self._folder()
+        self.assertEqual(os.path.basename(second["folder"]), "store-sales-metrics-2")
+        self.assertIn("holds an earlier batch", second["note"])
+        am._write_json(os.path.join(second["folder"], "findings.json"), {"findings": []})
+        self.assertEqual(os.path.basename(self._folder()["folder"]), "store-sales-metrics-3")
+        self.assertEqual(os.path.basename(self._folder("texts")["folder"]), "store-sales-texts")
+        self.assertEqual(am._load_json(kept)["findings"][0]["id"], "N1")
+
+    def test_their_plans_have_folders_of_their_own_too(self):
+        bundles = []
+        for _ in range(2):
+            folder = self._folder()["folder"]
+            am._write_json(os.path.join(folder, "findings.json"), {"version": 1, "model": "Store Sales", "findings": [_metric()]})
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                am.main(["plan", "--findings", os.path.join(folder, "findings.json"), "--out", os.path.join(folder, "change_plan.json")])
+            bundles.append(json.loads(out.getvalue())["bundle_dir"])
+        self.assertEqual(bundles, ["ignore/apply/store-sales-metrics", "ignore/apply/store-sales-metrics-2"])
 
 
 class TextBatchTests(unittest.TestCase):

@@ -5,7 +5,11 @@ the wrong column". No metric, type or relationship is touched. What you find wro
 
 ## Steps
 
-1. Set up and connect (`SKILL.md`), then:
+1. Set up and connect (`SKILL.md`). Take a folder of this batch's own and work there, so that no other job's `findings.json` is touched:
+   ```bash
+   python3 skills/strategy-model-assessment/scripts/batch_check.py folder --job texts --project "<project>" --model "<model>"
+   ```
+   Then read the model as it is now:
    ```bash
    python3 $S/assess_model.py scope --project "<project>" --model "<model>" --model-export export.json --out scope.json
    ```
