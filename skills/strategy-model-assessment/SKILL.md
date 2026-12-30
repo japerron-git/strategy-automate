@@ -34,7 +34,8 @@ never call it an assessment. Its findings are decided and planned with `referenc
 (`ignore/health/<model>/`).
 
 **Pruning** takes "unused" from the question bank, so it proposes nothing from a quick assessment's bank or without one, nor when
-something was found to use the model or the search for that failed. Show the user the whole list, and say what it can't see: people who
+something was found to use the model or the search for that failed. A metric the user approved earlier is listed, never proposed: when
+no question reads it, the question's SQL is what to bring up to date. Show the user the whole list, and say what it can't see: people who
 query with SQL or a BI tool, and other projects. A deleted metric can't be brought back. `references/review.md` makes the plan.
 
 ```

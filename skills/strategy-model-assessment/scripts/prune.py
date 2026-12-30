@@ -5,8 +5,9 @@
 
 The folder's question bank says which metrics are in use, so without a bank there is nothing to say, and from a quick assessment's
 bank, which is small on purpose, no deletion is proposed. Every unused metric is listed. One can be deleted only when it is a
-derived metric (a fact metric belongs to its table), no other metric reads it, and nothing was found to use the model: dashboards,
-reports, agents and an ontology (dependents.py). A search that failed counts as in the way.
+derived metric (a fact metric belongs to its table), no other metric reads it, the user didn't approve it earlier (in this
+assessment or in a batch of new metrics beside it), and nothing was found to use the model: dashboards, reports, agents and an
+ontology (dependents.py). A search that failed counts as in the way.
 
 For those it writes findings.json in a new folder, one finding per metric with status proposed. The user decides on each, and the
 plan's own dry run refuses a metric that another one reads. A deleted metric doesn't come back: made again, it has another id.
@@ -16,6 +17,7 @@ Exit code: 0 done, with or without proposals; 2 it could not run.
 from __future__ import annotations
 
 import argparse
+import glob
 import json
 import os
 import re
@@ -54,11 +56,27 @@ def unused(bank: dict, model: dict) -> list[dict[str, Any]]:
             for n in names if n.casefold() not in used]
 
 
-def added_by(findings: dict | None) -> dict[str, str]:
-    """Metric (lower case) -> the finding of this assessment that added it. Seen on a real one: 20 metrics the user had approved
-    were read by no question, because the questions went on computing the same number themselves."""
-    return {str((a.get("args") or {}).get("name")).casefold(): str(f.get("id")) for f in (findings or {}).get("findings") or []
-            if f.get("status") in ("applied", "verified") for a in f.get("actions") or [] if a.get("kind") in batch_check.METRIC_KINDS}
+def approved(folder: str, model: str) -> dict[str, str]:
+    """Metric (lower case) -> the finding with which the user approved it: in this assessment, or in another folder beside it that
+    is about the same model (a batch of new metrics). Seen on a real assessment: no question read 20 metrics that had just been
+    approved in it, because the questions went on computing the same numbers themselves."""
+    here = os.path.abspath(folder)
+    out: dict[str, str] = {}
+    renames: list[tuple[str, str]] = []
+    for path in sorted(glob.glob(os.path.join(glob.escape(os.path.dirname(here)), "*", "findings.json"))):
+        doc = am._load_json(path) or {}
+        if os.path.dirname(path) != here and str(doc.get("model") or "").casefold() != model.casefold():
+            continue
+        for f in doc.get("findings") or []:
+            for a in f.get("actions") or [] if (f.get("status") or "proposed") not in ("proposed", "declined") else []:
+                args = a.get("args") or {}
+                if a.get("kind") in batch_check.METRIC_KINDS:
+                    out.setdefault(str(args.get("name")).casefold(), f"{f.get('id')} in {os.path.basename(os.path.dirname(path))}")
+                elif a.get("kind") == "rename_describe":
+                    renames += [(str(i.get("current_name")).casefold(), str(i["new_name"]).casefold()) for i in args.get("items") or [] if i.get("new_name")]
+    for _ in renames:      # one may have been renamed more than once
+        out.update({new: out[was] for was, new in renames if was in out and new not in out})
+    return out
 
 
 def bank_problem(bank: dict | None, meta: dict, model: dict, scope: dict | None) -> str:
@@ -86,16 +104,17 @@ def in_the_way(m: dict, uses: dict | None) -> list[str]:
     out = [FACT] if m["fact"] else []
     if m["read_by"]:
         out.append(f"another metric reads it: {', '.join(m['read_by'])}")
+    if m.get("approved"):
+        out.append(f"you approved it earlier ({m['approved']})")
     if uses and uses["state"] != dependents.NONE:
         out.append(f"dependents {uses['state']}")
     return out
 
 
 def finding(n: int, m: dict, questions: int) -> dict[str, Any]:
-    added = f" It was added by {m['added_by']} of this assessment, which was approved." if m.get("added_by") else ""
     return {"id": f"P{n:03d}", "title": f"No question reads the metric '{m['name']}'", "category": "metric_defect", "impact": "low", "effort": "small",
             "evidence": {"questions": [], "observed": f"None of the {questions} questions with SQL reads it, and no other metric does. No dashboard, "
-                                                      f"report, agent or ontology was found that uses the model.{added}",
+                                                      f"report, agent or ontology was found that uses the model.",
                          "expected": "Every metric in the model's description is one that somebody uses"},
             "recommendation": f"Delete '{m['name']}', if you know of nobody who uses it. Each session with the model reads every metric before its first question.",
             "actions": [{"kind": "delete_derived_metric", "args": {"name": m["name"]}}],
@@ -116,8 +135,7 @@ def report(name: str, bank: dict | None, meta: dict, rows: list[dict], problem: 
     for m in rows:
         why = in_the_way(m, uses)
         lines += [f"  {m['name']}: " + (f"can't be deleted. {'; '.join(why)}" if why else
-                                        "nothing found in the way, but not proposed (see above)" if problem else "can be deleted")
-                  + (f" (added by {m['added_by']} of this assessment, which you approved)" if m.get("added_by") else "")]
+                                        "nothing found in the way, but not proposed (see above)" if problem else "can be deleted")]
     if uses:
         lines.append(f"Dependents of the model, {uses['state']}: {dependents.told(uses)}." + (
             " Nothing says which metrics they read, so none is proposed." if uses["state"] == dependents.FOUND else ""))
@@ -152,8 +170,8 @@ def main(argv: list[str] | None = None, look: Any = None) -> int:
         return 2
     bank, meta = beside("question_bank.json"), beside("meta.json") or {}
     problem = bank_problem(bank, meta, model, beside("scope.json"))
-    added = added_by(beside("findings.json"))
-    rows = [{**m, "added_by": added.get(m["name"].casefold(), "")} for m in unused(bank or {}, model)] if am.names_in_bank(bank or {}) else []
+    known = approved(args.dir, name)
+    rows = [{**m, "approved": known.get(m["name"].casefold(), "")} for m in unused(bank or {}, model)] if am.names_in_bank(bank or {}) else []
     free = [m for m in rows if not in_the_way(m, None)]
     uses = (look or dependents.look)(args.project, name, model_id, [m["name"] for m in free]) if free else None
     print(report(name, bank, meta, rows, problem, uses, len(model.get("metrics") or []) + len(model.get("factMetrics") or [])))

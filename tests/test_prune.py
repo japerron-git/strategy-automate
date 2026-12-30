@@ -169,15 +169,32 @@ class PruneTests(unittest.TestCase):
                          [("proposed", {"name": "Margin Share"}), ("proposed", {"name": "Return Rate"})])
         self.assertEqual(am.check_findings(doc), {"problems": [], "warnings": []})
 
-    def test_a_metric_this_assessment_added_is_named_as_such(self):
-        am._write_json(os.path.join(self.dir, "findings.json"), {"findings": [
-            {"id": "F007", "status": "verified", "actions": [{"kind": "create_compound_metric", "args": {"name": "return rate"}}]},
-            {"id": "F008", "status": "declined", "actions": [{"kind": "create_compound_metric", "args": {"name": "Margin Share"}}]}]})
-        text, doc = self._run()
-        self.assertIn("Return Rate: can be deleted (added by F007 of this assessment, which you approved)", text)
-        self.assertIn("Margin Share: can be deleted\n", text)
-        self.assertIn("added by F007", doc["findings"][1]["evidence"]["observed"])
-        self.assertNotIn("added by", doc["findings"][0]["evidence"]["observed"])
+    def _approved(self, folder, status, name, model="Store Sales", *more):
+        path = os.path.join(os.path.dirname(self.dir), folder, "findings.json")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        am._write_json(path, {"model": model, "findings": [
+            {"id": "F007", "status": status, "actions": [{"kind": "create_compound_metric", "args": {"name": name}}]}, *more]})
+
+    def test_a_metric_the_user_approved_is_listed_and_never_proposed(self):
+        for folder in ("store-sales", "store-sales-metrics"):              # the assessment itself, or a batch of new metrics
+            for status in ("approved", "modified", "applied", "verified", "failed"):
+                self._approved(folder, status, "return rate")
+                text, doc = self._run()
+                self.assertIn(f"Return Rate: can't be deleted. you approved it earlier (F007 in {folder})\n", text)
+                self.assertEqual([f["actions"][0]["args"]["name"] for f in doc["findings"]], ["Margin Share"])
+                os.remove(os.path.join(self.root, "ignore", "assessments", "store-sales-prune", "findings.json"))
+            os.remove(os.path.join(os.path.dirname(self.dir), folder, "findings.json"))
+
+    def test_one_that_was_renamed_since_is_still_the_approved_one(self):
+        rename = {"id": "F008", "status": "applied", "actions": [{"kind": "rename_describe", "args": {"items": [
+            {"object_type": "metric", "current_name": "returned %", "new_name": "Return Rate"}]}}]}
+        self._approved("store-sales", "verified", "Returned %", "Store Sales", rename)
+        self.assertIn("Return Rate: can't be deleted. you approved it earlier (F007 in store-sales)", self._run()[0])
+
+    def test_a_declined_or_open_one_and_another_models_are_not_approved(self):
+        for status, model in (("declined", "Store Sales"), ("proposed", "Store Sales"), ("verified", "Web Shop")):
+            self._approved("web-shop" if model == "Web Shop" else "store-sales-metrics", status, "Return Rate", model)
+            self.assertIn("Return Rate: can be deleted\n", self._run()[0])
 
     def test_dependents_found_or_unknown_stop_every_deletion(self):
         for uses, words in (({"state": "found", "found": [{"kind": "agent", "name": "Helper"}], "problems": []}, "Dependents of the model, found: agent: Helper. Nothing says"),
