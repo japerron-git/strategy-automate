@@ -16,8 +16,9 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 SKILL = ROOT / "skills" / "strategy-model-assessment"
 TEXTS = [SKILL / "SKILL.md", *sorted((SKILL / "references").glob("*.md"))]
 WRITTEN = {"ontology_notes.md"}          # files a job writes, not files of the skill
-SCRIPTS = ("connect.py", "assess_model.py", "workbook.py", "decisions.py", "apply_plan.py", "batch_check.py", "health.py", "regression.py")
-OPTIONS_ONLY = ("connect.py", "health.py", "regression.py")
+SCRIPTS = ("connect.py", "assess_model.py", "workbook.py", "decisions.py", "apply_plan.py", "batch_check.py", "health.py", "regression.py",
+           "prune.py", "dependents.py")
+OPTIONS_ONLY = ("connect.py", "health.py", "regression.py", "prune.py", "dependents.py")
 CALL = re.compile(r"(?:python3? )?(?:\$S/|skills/strategy-model-assessment/scripts/)?\b(" + "|".join(map(re.escape, SCRIPTS))
                   + r")\s+([^`]*?)(?=`|\n```|\n\n|\n\s*python3 |#)")
 

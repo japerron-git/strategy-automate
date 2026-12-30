@@ -73,7 +73,7 @@ Page `createSearch` results with `searchObjectList` in the same session. Run thi
 
 What each search shows for a Mosaic model (live, 2026-12-23):
 - **Agents show only with `usesRecursive=true`:** they reach the model through their AI data collection. The quick search, a direct search and `getDependentCount` list the collection and the dashboards, not the agents.
-- **Ontologies show in none of them.** Check the project's committed ontology separately (`strategy-ai`).
+- **Ontologies show in none of them.** The Mosaic connector tells: `resolve_columns_using_ontology` with `models: ["<model>"]` and the names of its metrics returns columns only when the ontology covers that model (live, 2026-12-30). `skills/strategy-model-assessment/scripts/dependents.py` runs the searches and asks this.
 - **Not covered:** connector, SQL and BI-tool users, other projects, and objects this account can't see. Ask the owner.
 - **A failed or cut-short search means "unknown", not "no dependents".** Compare the rows you paged with `totalItems`.
 

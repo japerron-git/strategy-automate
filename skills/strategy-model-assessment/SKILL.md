@@ -26,11 +26,16 @@ Shorter jobs, each complete on its own. None needs an assessment first, except t
 | "did anything break?", "run the regression" | `python3 $S/regression.py --project "<project>"` in the assessment's folder | which answers got worse |
 | "add metrics", "which KPIs are missing" | read `references/add-metrics.md` | up to ten metrics to decide on |
 | "fix the names", "write descriptions" | read `references/names.md` | texts to decide on |
+| "which metrics does nobody use", "prune the metrics" | `python3 $S/prune.py --project "<project>" --model "<model>"` in the assessment's folder | every unused metric with what stands in the way of deleting it; deletions to decide on, one by one |
 
 A **health check** reads structure and data only. It can't tell whether a metric means what its name says, and it has no score: on
 a model with a full review it found 12 of 17 findings, and missed those about meaning. Say that when you give its results, and
 never call it an assessment. Its findings are decided and planned with `references/review.md`, in its folder
 (`ignore/health/<model>/`).
+
+**Pruning** takes "unused" from the question bank, so it proposes nothing from a quick assessment's bank or without one, nor when
+something was found to use the model or the search for that failed. Show the user the whole list, and say what it can't see: people who
+query with SQL or a BI tool, and other projects. A deleted metric can't be brought back. `references/review.md` makes the plan.
 
 ```
 1 assess ──► (4 blind test) ──► 2 review: decisions, plan ──► the user applies a phase ──► 3 verify ──► next phase
@@ -55,7 +60,7 @@ user. Numbers that need an outside comparator go to `skills/strategy-validation/
 
 ## Set up (every job)
 
-1. **Working folder:** `ignore/assessments/<model-slug>/` in this clone. Git never commits `ignore/`: these files name the
+1. **Working folder:** `ignore/assessments/<model-slug>/` in this clone (adding metrics and names: a folder of their own, see there). Git never commits `ignore/`: these files name the
    model and hold its data. Run every command from that folder, with
 
    ```bash

@@ -26,6 +26,10 @@ type: reference
     concepts to columns. Optional: many tenants and projects have none, and a graph can cover other models than the one
     in hand (each column names its model). Its rule lines are filters someone wrote: test them against a governed metric
     before trusting either.
+    **Which models a graph covers** (live, 2026-12-30): `list_ontologies` doesn't say. `resolve_columns_using_ontology` does: every
+    column carries its model's name and object id, and asked with `models: ["<model>"]` for metrics by name it returned all five of
+    a covered model and `Columns (0)` for copies of it that the graph doesn't cover. A model that isn't listed is refused
+    (`MOSAIC_MODEL_NOT_FOUND`); a project without a graph gets a sentence instead of columns.
   - `COUNT(*)` gave wrong values with some groupings; use a governed count metric.
   - **`COUNT(DISTINCT <key>)` counts the key in one table Mosaic picks** when several tables hold it (verified
     2026-12-17 on two tenants: 972 of 1,495 and 6,840 of 110,289, no error). The key's lookup table doesn't decide
