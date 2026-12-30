@@ -118,6 +118,22 @@ class CommandTests(unittest.TestCase):
                                   "formula": "Sum(PreviousMonth({Order Date} (ID),1,Sales))",
                                   "expected": "Sum(PreviousMonth({Order Date} (ID),1,Sales))"})
 
+    def test_the_id_form_is_read_back_under_its_own_name(self):
+        """Seen live 2026-12-30: the service shows the form's name, and an ID form can be called something else than ID."""
+        shown = "Sum(PreviousMonth({Order Date} ({Order Date ID}),1,Sales))"
+        attribute = f"{MP}/attributes/{DATE['objectId']}"
+
+        def routes(read_back):
+            out = _routes(read_back=read_back)
+            body = out[("GET", attribute)].json()
+            out[("GET", attribute)] = _Resp(200, {**body, "forms": [{"id": "0" * 32, "name": "Label"}, {"id": bm.ID_FORM, "name": "Order Date ID"}]})
+            return out
+        result = _run(_FakeMSTR(routes(shown)))
+        self.assertEqual((result["ok"], result["expected"]), (True, shown))
+        self.assertEqual(_run(_FakeMSTR(routes(shown)), dry_run=True)["formula"], shown)
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+            bm.cmd_create_time_shift_metric(_FakeMSTR(routes("Sum(PreviousMonth({Order Date} (Label),1,Sales))")), _args())
+
     def test_a_different_read_back_fails_after_commit(self):
         fake = _FakeMSTR(_routes(read_back="Sum(Sales)"))
         err = io.StringIO()

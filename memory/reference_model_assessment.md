@@ -979,6 +979,7 @@ label column is listed as an attribute that no metric filters on.
   - A text written to the AI descriptions (`GET` / `PATCH /api/cubes/{id}/aiDescriptions`, what Studio's AI
     Description dialog sends) shows word for word at once, and stays through later AI runs, even after the model's
     description changed. So the two must be written together from then on. The endpoint is internal in the spec.
+    A blank text can be written too, and stays blank (seen live 2026-12-30).
   - The model's own description (`get_models`) and the names are never rewritten.
   `rename-describe` therefore writes both and reports `ai_descriptions`; the action `write_ai_descriptions`
   (`build_mosaic.py ai-descriptions --from-model`, phase 6; `args.objects` limits it) puts the model's own texts over

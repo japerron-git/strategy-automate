@@ -357,7 +357,8 @@ QuarterToDate | YearToDate (<date attribute>, <metric>)` (Strategy One Dec 2025 
 classic project-level transformation object (`/api/model/transformations`) that `create-transformation` /
 `attach-transformation` build; those stay classic-only and unverified. Studio writes, for example,
 `Sum(PreviousMonth({Order Date} (ID),1,Sales))`: the base date attribute's ID form (not the interval
-attribute), the period count, the base metric, wrapped in an outer Sum.
+attribute), the period count, the base metric, wrapped in an outer Sum. The service shows that form under its own name: an
+ID form called "Order Date ID" reads back as `({Order Date ID})` (seen live 2026-12-30; the metric is the same).
 
 Read live through the connector on a scratch model (in-memory) whose date attribute had only REST-added
 month/quarter/year time attributes (no day or 15-minute interval), with a Studio-built PreviousMonth metric:

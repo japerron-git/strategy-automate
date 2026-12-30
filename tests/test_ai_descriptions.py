@@ -106,6 +106,34 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(_run(t, restore=self.saved)["written"], ["Region", "Orders"])
         self.assertEqual(t.ai, _ai())
 
+    def test_the_saved_copy_puts_a_blank_text_back_too(self):
+        """A blank AI description is a text the service keeps (seen live 2026-12-30)."""
+        was = _ai()
+        was["objects"][0]["forms"][0]["desc"] = was["objects"][1]["desc"] = ""
+        t = _Tenant(json.loads(json.dumps(was)))
+        _run(t, from_model=True, before_out=self.saved)
+        self.assertEqual(t.ai["objects"][1]["desc"], "Orders, returns included.")
+        self.assertEqual(_run(t, restore=self.saved)["written"], ["Region", "Orders"])
+        self.assertEqual(t.ai, was)
+        self.assertEqual(_run(t, restore=self.saved)["unchanged"], 3)
+
+    def test_a_description_set_to_blank_is_blank_in_both(self):
+        for name, oid, kind in (("Orders", "M1", "fact_metric"), ("Region", "A1", "attribute")):
+            wanted: dict = {}
+            model = json.loads(json.dumps(MODEL))
+            model["attributes"][0]["forms"][1].pop("description")
+            bm.rename_describe_writes(model, "MID", [{"object_type": kind, "current_name": name, "new_name": None, "description": ""}], wanted)
+            t = _Tenant(_ai())
+            self.assertEqual(bm.write_ai_descriptions(t, "MID", wanted)["written"], [name])
+            self.assertEqual(bm._ai_texts(next(o for o in t.ai["objects"] if o["id"] == oid)), [])
+
+    def test_an_attribute_described_only_on_a_form_blanks_nothing(self):
+        model = {"attributes": [{"information": {"objectId": "A1", "name": "Region", "description": ""},
+                                 "forms": [{"id": "F1"}, {"id": "F2", "description": "Region name."}]}]}
+        t = _Tenant(_ai())
+        bm.write_ai_descriptions(t, "MID", bm.own_descriptions(model))
+        self.assertEqual([f["desc"] for f in t.ai["objects"][0]["forms"]], ["Stores an identifier.", "Region name."])
+
     def test_one_object_a_dry_run_and_the_copy_it_asks_for(self):
         t = _Tenant(_ai())
         self.assertEqual(_run(t, from_model=True, dry_run=True, object=["orders"])["would_write"], ["Orders"])
