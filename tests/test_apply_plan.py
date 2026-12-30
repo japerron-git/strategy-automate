@@ -56,6 +56,7 @@ class Model:
         self.metrics = {"sales", "returns", "orders"}
         self.attributes = {"region": "a1", "region (1)": "a2", "customer": "c1", "order date": "d1"}
         self.relationships = {("order date", "customer"): ["one_to_many", ""]}
+        self.used_by: dict = {}      # metric -> the metrics that read it
         self.fail_apply, self.lose_on, self.invalid_after_publish = set(), "", False
         self.calls, self.writes = [], []
 
@@ -124,6 +125,9 @@ class Model:
                 self.writes.append(name)
             return 0, json.dumps({"ok": True, "dry_run": dry, "warnings": ["a constant in the formula"] if "100" in flag("--formula") else []})
         if cmd == "delete-derived-metric":
+            users = sorted(self.used_by.get(name, set()) & self.metrics)
+            if users:
+                return 1, json.dumps({"ok": False, "dependents": [{"name": u} for u in users]}) + f"\nFATAL: '{name}' is used by {users}"
             if not dry:
                 self.metrics.discard(name)
                 self.writes.append(f"-{name}")
@@ -342,6 +346,28 @@ class RunTests(ApplyCase):
         plan = self.plan(finding("F1", [{"kind": "delete_derived_metric", "args": {"name": "orders"}}]))
         self.run_phase(plan, 5)
         self.assertIn("DELETE the metric orders", self.text())
+
+    def test_a_metric_another_one_reads_is_never_offered_for_deletion(self):
+        self.model.used_by = {"orders": {"sales"}}
+        plan = self.plan(finding("F1", [{"kind": "delete_derived_metric", "args": {"name": "orders"}}]))
+        self.run_phase(plan, 5, "ys")
+        self.assertEqual([a[0] for a in self.asked][:2], ["begin", "failed"])
+        self.assertIn("'orders' is used by ['sales']", self.text())
+        self.assertIn("orders", self.model.metrics)
+
+    def test_a_preview_knows_that_an_earlier_step_deletes_the_reader(self):
+        self.model.used_by = {"orders": {"sales"}}
+        drop = [{"kind": "delete_derived_metric", "args": {"name": n}} for n in ("sales", "orders")]
+        for steps, failed in ((drop, 0), (drop[::-1], 1)):
+            plan = self.plan(finding("F1", steps))
+            self.assertEqual(core.install(plan, core.phase_of(plan, 5), self.root, self.root), [])
+            log = core.Log(core.bundle_of(plan, self.root), 5, self.screen.append, "preview")
+            run = core.PhaseRun(plan, 5, root=self.root, ask=lambda q: "n", log=log, run=self.model)
+            self.assertEqual(run.preview(), failed)
+            log.close()
+            shutil.rmtree(self.bundle())
+        self.assertIn("only after step 1: it is used there", self.text())
+        self.assertEqual(self.model.writes, [])
 
 
 class StructureTests(ApplyCase):

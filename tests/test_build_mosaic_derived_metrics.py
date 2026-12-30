@@ -455,11 +455,24 @@ class DeleteDerivedMetricTests(unittest.TestCase):
                                          ("POST", "/api/model/changesets/CS1/commit")])
         self.assertEqual([d["name"] for d in out["dependents"]], ["AOV Index"])
 
-    def test_name_in_expression_text_counts_as_a_dependent(self):
+    def test_the_dry_run_fails_where_the_delete_would(self):
         fake = _FakeMSTR(_delete_routes(dependent_mentions_aov=False))
-        out = _run(bm.cmd_delete_derived_metric, fake, _delete_args(name="Order Count", dry_run=True, yes=False))
+        out, err = io.StringIO(), io.StringIO()
+        with self.assertRaises(SystemExit), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            bm.cmd_delete_derived_metric(fake, _delete_args(name="Order Count", dry_run=True, yes=False))
 
-        self.assertEqual(sorted(d["name"] for d in out["dependents"]), ["AOV Index", "Average Order Value"])
+        said = json.loads(out.getvalue())
+        self.assertFalse(said["ok"])
+        self.assertEqual(sorted(d["name"] for d in said["dependents"]), ["AOV Index", "Average Order Value"])
+        self.assertIn("used by 2 derived metric(s)", err.getvalue())
+        self.assertEqual(_writes(fake), [])
+
+    def test_the_dry_run_of_a_forced_delete_names_what_uses_it(self):
+        fake = _FakeMSTR(_delete_routes())
+        out = _run(bm.cmd_delete_derived_metric, fake, _delete_args(force=True, dry_run=True, yes=False))
+
+        self.assertTrue(out["ok"])
+        self.assertIn("AOV Index", out["warnings"][0])
         self.assertEqual(_writes(fake), [])
 
     def test_no_dependents_deletes_by_object_id(self):

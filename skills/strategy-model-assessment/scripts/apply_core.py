@@ -538,6 +538,16 @@ Ask = Callable[[Question], str]
 Execute = Callable[[list[str], str, Callable[[str], None]], tuple[int, str]]
 
 
+def still_used_by(output: str) -> set[str]:
+    """The metrics that a deletion's dry run names as using the one to delete."""
+    start = output.find("{")
+    try:
+        doc = json.JSONDecoder().raw_decode(output[start:])[0] if start >= 0 else {}
+    except ValueError:
+        return set()
+    return {_name(d.get("name")) for d in doc.get("dependents") or [] if isinstance(d, dict)}
+
+
 def told(output: str) -> list[str]:
     """The lines of a command's output the user should see: warnings, notes and refusals."""
     out = []
@@ -921,6 +931,12 @@ class PhaseRun:
         else:
             self.log.say("Nothing was applied, so there is nothing to publish or certify.")
 
+    def deleted_first(self, s: Step) -> list[Step]:
+        """The earlier steps that delete everything still using what this one deletes: then its failed dry run is no news."""
+        users = still_used_by(self.outputs.get(s.n, "")) if s.kind == "delete_derived_metric" else set()
+        before = [e for e in self.steps if e.n < s.n and e.kind == s.kind and self.status(e) not in DONE and e.writes & users]
+        return before if users and users <= {w for e in before for w in e.writes} else []
+
     def preview(self) -> int:
         """Every dry run that can work before anything is applied. Changes nothing. Returns how many failed."""
         failed = 0
@@ -941,6 +957,8 @@ class PhaseRun:
                     self.show_step(s)
                     if s.kind == "patch_model_object":
                         self.log.say("     ! Only reads the object: the change itself is checked when it is applied.")
+                elif first := self.deleted_first(s):
+                    self.log.say(f"  {s.label}\n       can be dry-run only after step {', '.join(str(e.n) for e in first)}: it is used there")
                 else:
                     failed += 1
                     self.log.say(f"  FAILED: {s.label}")

@@ -8085,13 +8085,26 @@ def carry_results(bank: dict, results: dict, earlier: list[dict]) -> dict[str, A
     return {**results, "results": rows, **({"not_carried": left} if left else {})}
 
 
+_SQL_NAME = re.compile(r"""'(?:[^']|'')*'|--[^\n]*|/\*.*?\*/|"((?:[^"]|"")*)"|([A-Za-z_]\w*)""", re.S)
+
+
+def names_in_sql(sql: str) -> set[str]:
+    """Every name a query can mean, in lower case: SQL takes a one-word name without quotes. Keywords and aliases come
+    along, so a metric called like one counts as read. Text values and comments name nothing."""
+    return {(m.group(1).replace('""', '"') if m.group(1) is not None else m.group(2)).casefold()
+            for m in _SQL_NAME.finditer(sql or "") if m.group(1) is not None or m.group(2)}
+
+
+def names_in_bank(bank: dict) -> set[str]:
+    """What the bank's questions read: the names in their SQL and in their best answers."""
+    return {n for q in bank.get("questions") or [] for sql in (q.get("sql"), (q.get("best_answer") or {}).get("sql"))
+            for n in names_in_sql(sql or "")}
+
+
 def metrics_in_bank(bank: dict, scope: dict) -> dict[str, Any]:
     """Which of the model's metrics the bank's questions read: what a set of metrics costs (every analyst session reads
-    its names and descriptions) against what it answers. A question reads what its SQL or its best answer reads."""
-    used: set[str] = set()
-    for q in bank.get("questions") or []:
-        for sql in (q.get("sql"), (q.get("best_answer") or {}).get("sql")):
-            used |= {x.casefold() for x in re.findall(r'"([^"]+)"', _SQL_LITERAL.sub("''", sql or ""))}
+    its names and descriptions) against what it answers."""
+    used = names_in_bank(bank)
     names = [str(m.get("name")) for m in scope.get("metrics") or []]
 
     def formula(m: dict) -> str:      # an export writes [Name] where the connector writes {Name}
@@ -8813,8 +8826,8 @@ def action_commands(action: dict, model_id: str, python: str = "python3") -> dic
             problems.append(f"{kind}: missing args.name or args.object_id")
         argv = base + ["delete-derived-metric", "--model-id", model_id]
         argv += ["--object-id", str(a["object_id"])] if a.get("object_id") else ["--name", str(a.get("name", ""))]
-        apply = argv + ["--yes"] + (["--force"] if a.get("force") else [])
-        return {"dry_run": argv + ["--dry-run"], "apply": apply, "manual": None, "problems": problems}
+        argv += ["--force"] if a.get("force") else []      # the dry run refuses what the delete would
+        return {"dry_run": argv + ["--dry-run"], "apply": argv + ["--yes"], "manual": None, "problems": problems}
     if kind == "patch_model_object":
         need("kind")
         if not a.get("json_file"):   # plan writes args.body into the bundle and sets json_file

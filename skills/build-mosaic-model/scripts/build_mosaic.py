@@ -6610,7 +6610,7 @@ def cmd_delete_derived_metric(m: MSTR, args):
     Before deleting, reads every other derived metric of the model and lists the ones that
     refer to it; refuses when there are any, unless --force. (What the service does to a
     dependent metric when its operand is deleted has not been verified.) Requires --yes;
-    --dry-run reports the target and its dependents and writes nothing.
+    --dry-run reports the target and its dependents, writes nothing, and fails where the delete would.
     """
     key = getattr(args, "object_id", None) or getattr(args, "name", None)
     if not key: die("pass --name or --object-id")
@@ -6639,13 +6639,16 @@ def cmd_delete_derived_metric(m: MSTR, args):
         if not r.ok: die(f"read '{info.get('name')}' to check dependents: {format_mstr_error(r)}")
         if _metric_references(_json_or(r, {}), target):
             dependents.append({"objectId": oid, "name": info.get("name")})
-    report = {"target": target, "dependents": dependents}
+    used_by = f"'{target['name']}' is used by {len(dependents)} derived metric(s): {[d['name'] for d in dependents]}"
+    refused = bool(dependents) and not getattr(args, "force", False)
     if dry_run:
-        print(json.dumps({"ok": True, "dry_run": True, **report}, indent=2))
+        print(json.dumps({"ok": not refused, "dry_run": True, "target": target, "dependents": dependents,
+                          **({"warnings": [f"{used_by}; --force deletes it all the same"]} if dependents and not refused else {})},
+                         indent=2))
+    if refused:
+        die(f"{used_by}. Delete or rewrite those first, or pass --force.")
+    if dry_run:
         return
-    if dependents and not getattr(args, "force", False):
-        die(f"'{target['name']}' is used by {len(dependents)} derived metric(s): "
-            f"{[d['name'] for d in dependents]}. Delete or rewrite those first, or pass --force.")
     cs = open_cs(m)
     try:
         r = m.delete(f"{mp}/metrics/{target['objectId']}")

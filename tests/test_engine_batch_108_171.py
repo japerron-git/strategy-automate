@@ -718,6 +718,13 @@ class PartialRunTests(unittest.TestCase):
         self.assertEqual((cov["read_by_questions"], cov["only_inside_other_metrics"], cov["unused"]),
                          (1, ["net"], ["margin", "margin %"]))
 
+    def test_a_metric_named_without_quotes_is_read(self):
+        scope = scope_of("region", metrics=("sales", "margin", "returns", "men's sales", "cost"))
+        sqls = ["SELECT region, SUM(Sales) AS n FROM m GROUP BY 1",
+                """SELECT SUM("men's sales"), MAX(margin) FROM m WHERE region = 'returns' -- cost comes later"""]
+        cov = am.metrics_in_bank({"questions": [{"id": "Q", "sql": s} for s in sqls]}, scope)
+        self.assertEqual((cov["read_by_questions"], cov["unused"]), (3, ["returns", "cost"]))
+
     def test_an_answer_to_earlier_sql_is_not_carried(self):
         self.q[2]["sql"] += " ORDER BY 1"
         out = am.grade_bank(self.bank, am.carry_results(self.bank, {"results": []}, [self.old]))

@@ -643,8 +643,8 @@ class PlanTests(unittest.TestCase):
                                              "--formula", "[A] - [B]", "--join", "outer", "--replace"])
 
         dele = am.action_commands({"kind": "delete_derived_metric", "args": {"name": "Old", "force": True}}, mid)
-        self.assertEqual(dele["apply"][-2:], ["--yes", "--force"])
-        self.assertEqual(dele["dry_run"][-1], "--dry-run")
+        self.assertEqual(dele["apply"][-2:], ["--force", "--yes"])
+        self.assertEqual(dele["dry_run"][-2:], ["--force", "--dry-run"])
 
         patch = am.action_commands({"kind": "patch_model_object", "args": {
             "kind": "attribute", "object_id": "AID", "json_file": "form_type.json"}}, mid)
